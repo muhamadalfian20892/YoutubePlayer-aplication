@@ -381,7 +381,7 @@ FEATURE_REGISTRY = {
         "category": CATEGORY_ADVANCED,
         "description": "Read comments on the currently playing video.",
         "default": False,
-        "dependencies": [FEATURE_VIDEO_PLAYER],
+        "dependencies": [],
         "tab_key": None,
         "requires_restart": False,
         "is_core": False,
@@ -591,6 +591,7 @@ def is_feature_enabled(settings, feature_id):
 def set_feature_enabled(settings, feature_id, enabled):
     """
     Sets a feature's enabled state in settings, enforcing dependencies.
+    Core features (is_core=True) cannot be disabled.
     Disabling a dependency will automatically disable dependent features.
     Enabling a dependent feature will automatically enable required dependencies.
     """
@@ -599,21 +600,27 @@ def set_feature_enabled(settings, feature_id, enabled):
     
     if "enabled_features" not in settings or not isinstance(settings["enabled_features"], dict):
         settings["enabled_features"] = get_default_features()
-        
+
+    spec = FEATURE_REGISTRY.get(feature_id, {})
     enabled = bool(enabled)
+    if not enabled and spec.get("is_core", False):
+        enabled = True
+
     settings["enabled_features"][feature_id] = enabled
 
     # Enforce dependencies
     if enabled:
         # If enabling this feature, ensure all parents are enabled
-        deps = FEATURE_REGISTRY.get(feature_id, {}).get("dependencies", [])
+        deps = spec.get("dependencies", [])
         for dep in deps:
-            set_feature_enabled(settings, dep, True)
+            if not settings["enabled_features"].get(dep):
+                set_feature_enabled(settings, dep, True)
     else:
-        # If disabling this feature, disable any feature that depends on it
-        for other_id, spec in FEATURE_REGISTRY.items():
-            if feature_id in spec.get("dependencies", []):
-                set_feature_enabled(settings, other_id, False)
+        # If disabling this feature, disable any non-core feature that depends on it
+        for other_id, other_spec in FEATURE_REGISTRY.items():
+            if feature_id in other_spec.get("dependencies", []) and not other_spec.get("is_core", False):
+                if settings["enabled_features"].get(other_id):
+                    set_feature_enabled(settings, other_id, False)
 
     # Sync with legacy settings where applicable
     _sync_legacy_setting(settings, feature_id, enabled)
@@ -653,44 +660,60 @@ def get_enabled_tab_keys(settings):
 def sync_all_features(settings):
     """
     Ensures that all features in the registry are present in settings['enabled_features'],
-    migrating from existing legacy settings if not present.
+    migrating from existing legacy settings if not present, enforcing core features
+    and multi-hop dependencies, and turning off disabled audio/capability toggles.
     """
+    if not isinstance(settings, dict):
+        return
+
     if "enabled_features" not in settings or not isinstance(settings["enabled_features"], dict):
-        settings["enabled_features"] = get_default_features()
-        
-    for fid in FEATURE_REGISTRY:
+        settings["enabled_features"] = {}
+
+    for fid, spec in FEATURE_REGISTRY.items():
         if fid not in settings["enabled_features"]:
             legacy_val = _get_legacy_setting_value(settings, fid)
             if legacy_val is not None:
-                settings["enabled_features"][fid] = legacy_val
+                settings["enabled_features"][fid] = bool(legacy_val)
             else:
-                settings["enabled_features"][fid] = FEATURE_REGISTRY[fid]["default"]
+                settings["enabled_features"][fid] = spec["default"]
 
-    # Validate dependencies across all
+    # Always enforce core features as enabled
     for fid, spec in FEATURE_REGISTRY.items():
-        if settings["enabled_features"].get(fid):
-            for dep in spec.get("dependencies", []):
-                if not settings["enabled_features"].get(dep):
-                    settings["enabled_features"][dep] = True
+        if spec.get("is_core", False):
+            settings["enabled_features"][fid] = True
+
+    # Multi-pass dependency resolution (handles transitive dependencies)
+    changed = True
+    while changed:
+        changed = False
+        for fid, spec in FEATURE_REGISTRY.items():
+            if settings["enabled_features"].get(fid):
+                for dep in spec.get("dependencies", []):
+                    if not settings["enabled_features"].get(dep):
+                        settings["enabled_features"][dep] = True
+                        changed = True
+
+    # Ensure disabled feature capabilities turn off their active runtime toggles
+    for fid in FEATURE_REGISTRY:
+        if not settings["enabled_features"].get(fid):
+            _sync_legacy_setting(settings, fid, False)
 
 def _get_legacy_setting_value(settings, feature_id):
     """Maps existing legacy settings to feature flags."""
     if feature_id == FEATURE_SEARCH_SUGGESTIONS:
         return settings.get("enable_search_suggestions")
     elif feature_id == FEATURE_CLIPBOARD_DETECTION:
-        return settings.get("monitor_clipboard_for_urls")
+        return True if settings.get("monitor_clipboard_for_urls") else None
     elif feature_id == FEATURE_AUTO_LYRICS:
         return settings.get("auto_fetch_lyrics")
     elif feature_id == FEATURE_AUDIO_NORMALIZATION:
-        return settings.get("audio_normalization")
+        return True if settings.get("audio_normalization") else None
     elif feature_id == FEATURE_SPONSORBLOCK:
         return settings.get("enable_sponsorblock")
     elif feature_id == FEATURE_SOUND_EFFECTS:
         return settings.get("sound_effects_enabled")
     elif feature_id == FEATURE_SYSTEM_TRAY:
-        return settings.get("minimize_to_tray")
-    elif feature_id == FEATURE_GLOBAL_HOTKEYS:
-        return settings.get("enable_player_shortcuts")
+        return True if settings.get("minimize_to_tray") else None
     return None
 
 def _sync_legacy_setting(settings, feature_id, enabled):
@@ -698,11 +721,13 @@ def _sync_legacy_setting(settings, feature_id, enabled):
     if feature_id == FEATURE_SEARCH_SUGGESTIONS:
         settings["enable_search_suggestions"] = enabled
     elif feature_id == FEATURE_CLIPBOARD_DETECTION:
-        settings["monitor_clipboard_for_urls"] = enabled
+        if not enabled:
+            settings["monitor_clipboard_for_urls"] = False
     elif feature_id == FEATURE_AUTO_LYRICS:
         settings["auto_fetch_lyrics"] = enabled
     elif feature_id == FEATURE_AUDIO_NORMALIZATION:
-        settings["audio_normalization"] = enabled
+        if not enabled:
+            settings["audio_normalization"] = False
     elif feature_id == FEATURE_SPONSORBLOCK:
         settings["enable_sponsorblock"] = enabled
     elif feature_id == FEATURE_MONO_AUDIO:
@@ -717,6 +742,5 @@ def _sync_legacy_setting(settings, feature_id, enabled):
     elif feature_id == FEATURE_SOUND_EFFECTS:
         settings["sound_effects_enabled"] = enabled
     elif feature_id == FEATURE_SYSTEM_TRAY:
-        settings["minimize_to_tray"] = enabled
-    elif feature_id == FEATURE_GLOBAL_HOTKEYS:
-        settings["enable_player_shortcuts"] = enabled
+        if not enabled:
+            settings["minimize_to_tray"] = False

@@ -52,8 +52,13 @@ class StatsPanel(wx.Panel):
         # 4. Habits / Insights
         self.habits_box = wx.StaticBox(self, label=_("Listening Habits"))
         habits_sizer = wx.StaticBoxSizer(self.habits_box, wx.VERTICAL)
-        self.habits_label = wx.StaticText(self, label=_("Not enough data yet."))
-        habits_sizer.Add(self.habits_label, 1, wx.ALL | wx.EXPAND, 10)
+        self.habits_label = wx.TextCtrl(
+            self,
+            value=_("Not enough data yet."),
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.BORDER_NONE,
+        )
+        self.habits_label.SetName(_("Listening Habits"))
+        habits_sizer.Add(self.habits_label, 1, wx.ALL | wx.EXPAND, 5)
         stats_sizer.Add(habits_sizer, pos=(2, 0), span=(1, 2), flag=wx.EXPAND)
 
         stats_sizer.AddGrowableCol(0)
@@ -80,6 +85,7 @@ class StatsPanel(wx.Panel):
         self.top_tracks_box.SetLabel(_("Top Tracks"))
         self.top_tracks_list.SetName(_("Top Tracks"))
         self.habits_box.SetLabel(_("Listening Habits"))
+        self.habits_label.SetName(_("Listening Habits"))
         self.refresh_btn.SetLabel(_("Refresh Stats"))
         self.refresh_btn.SetName(_("Refresh Stats"))
         self.calculate_stats()
@@ -93,42 +99,55 @@ class StatsPanel(wx.Panel):
         nvda.speak(_("Statistics refreshed."))
 
     def calculate_stats(self):
-        history = self.main_frame.settings.get("play_history", [])
-        if not history:
+        settings = getattr(self.main_frame, 'settings', {}) or {}
+        history = settings.get("play_history", [])
+        listening_stats = settings.get("listening_stats", {}) or {}
+        tracked_total = listening_stats.get("total_seconds", 0) or 0
+
+        if not history and tracked_total <= 0:
             self.stats_text_ctrl.SetValue(_("No history yet."))
             self.top_artists_list.Clear()
             self.top_tracks_list.Clear()
-            self.habits_label.SetLabel(_("Not enough data yet."))
+            self.habits_label.SetValue(_("Not enough data yet."))
             return
 
         # 2. Stats
+        ignored_artists = {
+            "", "direct link", "youtube", "unknown", "unknown artist", "unknown uploader",
+            "local file", "local audio", "local video",
+            _("Direct Link").lower(), _("Unknown Artist").lower(), _("Unknown").lower(),
+            _("Local Audio").lower(), _("Local Video").lower(),
+        }
         artists = []
         tracks = []
-        total_seconds = 0
-        music_seconds = 0
-        video_seconds = 0
+        est_total_seconds = 0
+        est_music_seconds = 0
+        est_video_seconds = 0
         
         for item in history:
             if not isinstance(item, dict): continue
             
             # Artist
-            uploader = item.get('uploader')
-            if not uploader: uploader = _('Unknown Artist')
-            artists.append(uploader)
+            raw_uploader = (item.get('uploader') or '').strip()
+            if raw_uploader and raw_uploader.lower() not in ignored_artists:
+                artists.append(raw_uploader)
+            display_uploader = raw_uploader if raw_uploader else _('Unknown Artist')
             
             # Track
-            title = item.get('title')
-            if not title: title = _('Unknown Track')
-            tracks.append(f"{title} - {uploader}")
+            title = item.get('title') or _('Unknown Track')
+            if raw_uploader and raw_uploader.lower() != "direct link":
+                tracks.append(f"{title} - {display_uploader}")
+            else:
+                tracks.append(title)
             
             # Time
             dur = item.get('duration')
-            if dur and isinstance(dur, (int, float)):
+            if dur and isinstance(dur, (int, float)) and dur > 0:
                 item_dur = dur
             else:
-                 item_dur = 210 # fallback 3.5 mins
+                item_dur = 210 # fallback 3.5 mins
             
-            total_seconds += item_dur
+            est_total_seconds += item_dur
             
             # Classify as Music or Video
             source = item.get('source', 'youtube')
@@ -137,21 +156,28 @@ class StatsPanel(wx.Panel):
             if source == 'ytmusic':
                 is_music = True
             else:
-                # Heuristics for standard YouTube items
-                # If short, or has keywords -> Music. Else -> Video (Regular)
                 lower_title = title.lower()
-                lower_uploader = uploader.lower()
+                lower_uploader = display_uploader.lower()
                 keywords = ['audio', 'lyrics', 'official', 'mv', 'music', 'album', 'soundtrack', 'ost', 'topic', 'vevo']
                 
                 if item_dur < 600 and (any(k in lower_title for k in keywords) or any(k in lower_uploader for k in keywords)):
                     is_music = True
-                elif item_dur < 300: # Very short items likely songs
+                elif item_dur < 300:
                     is_music = True
             
             if is_music:
-                music_seconds += item_dur
+                est_music_seconds += item_dur
             else:
-                video_seconds += item_dur
+                est_video_seconds += item_dur
+
+        if tracked_total > 0:
+            total_seconds = tracked_total
+            music_seconds = listening_stats.get("music_seconds", 0) or 0
+            video_seconds = listening_stats.get("video_seconds", 0) or 0
+        else:
+            total_seconds = est_total_seconds
+            music_seconds = est_music_seconds
+            video_seconds = est_video_seconds
         
         # Helper to format time
         def get_time_str(secs):
@@ -185,4 +211,4 @@ class StatsPanel(wx.Panel):
         else:
              msg = _("Just getting started!")
              
-        self.habits_label.SetLabel(msg)
+        self.habits_label.SetValue(msg)

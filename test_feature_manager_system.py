@@ -123,25 +123,31 @@ class TestFeatureManagerCore(unittest.TestCase):
         self.assertFalse(feature_manager.is_feature_enabled(s, feature_manager.FEATURE_AUTO_LYRICS))
         self.assertFalse(feature_manager.is_feature_enabled(s, feature_manager.FEATURE_SAVE_LYRICS))
 
-        # Video Comments depends on Video Player
+        # Video Comments works independently of the video playback window
         feature_manager.set_feature_enabled(s, feature_manager.FEATURE_VIDEO_COMMENTS, True)
-        self.assertTrue(feature_manager.is_feature_enabled(s, feature_manager.FEATURE_VIDEO_PLAYER))
         feature_manager.set_feature_enabled(s, feature_manager.FEATURE_VIDEO_PLAYER, False)
-        self.assertFalse(feature_manager.is_feature_enabled(s, feature_manager.FEATURE_VIDEO_COMMENTS))
+        self.assertTrue(feature_manager.is_feature_enabled(s, feature_manager.FEATURE_VIDEO_COMMENTS))
 
     def test_legacy_settings_sync(self):
-        """Verify legacy settings are synchronized when feature manager changes."""
+        """Verify legacy settings follow capability-only off-sync or bidirectional sync rules."""
         s = {}
         feature_manager.sync_all_features(s)
 
         feature_manager.set_feature_enabled(s, feature_manager.FEATURE_SEARCH_SUGGESTIONS, False)
         self.assertFalse(s.get("enable_search_suggestions"))
 
+        # Capability-only features must not force runtime toggles ON, but disabling turns them OFF
         feature_manager.set_feature_enabled(s, feature_manager.FEATURE_CLIPBOARD_DETECTION, True)
-        self.assertTrue(s.get("monitor_clipboard_for_urls"))
+        self.assertFalse(s.get("monitor_clipboard_for_urls", False))
+        s["monitor_clipboard_for_urls"] = True
+        feature_manager.set_feature_enabled(s, feature_manager.FEATURE_CLIPBOARD_DETECTION, False)
+        self.assertFalse(s.get("monitor_clipboard_for_urls"))
 
         feature_manager.set_feature_enabled(s, feature_manager.FEATURE_AUDIO_NORMALIZATION, True)
-        self.assertTrue(s.get("audio_normalization"))
+        self.assertFalse(s.get("audio_normalization", False))
+        s["audio_normalization"] = True
+        feature_manager.set_feature_enabled(s, feature_manager.FEATURE_AUDIO_NORMALIZATION, False)
+        self.assertFalse(s.get("audio_normalization"))
 
         feature_manager.set_feature_enabled(s, feature_manager.FEATURE_MONO_AUDIO, True)
         # Enabling mono_audio capability must not force mono playback on automatically

@@ -18,8 +18,25 @@ class HistoryPanel(wx.Panel):
         self.main_frame = main_frame
         self.full_history_data = []
         self.current_search_query = ""
+        self._pending_prefetch_url = None
+        self._prefetch_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._on_prefetch_timer, self._prefetch_timer)
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
         self.InitUI()
         self.load_history()
+
+    def _on_destroy(self, event):
+        if event.GetEventObject() is self and hasattr(self, '_prefetch_timer') and self._prefetch_timer.IsRunning():
+            self._prefetch_timer.Stop()
+        event.Skip()
+
+    def _on_prefetch_timer(self, event):
+        if not self or not self._pending_prefetch_url:
+            return
+        url = self._pending_prefetch_url
+        self._pending_prefetch_url = None
+        if hasattr(self.main_frame, 'audio_player_panel'):
+            self.main_frame.audio_player_panel.prefetch_stream_url(url)
 
     def InitUI(self):
         vbox = wx.BoxSizer(wx.VERTICAL)
@@ -155,8 +172,12 @@ class HistoryPanel(wx.Panel):
                 self.history_list.Append(_("No history items match '{}'.").format(query))
             else:
                 self.history_list.Append(_("Play history is empty."))
+            focus = wx.Window.FindFocus()
+            if focus in (self.history_list, self.play_button, self.copy_link_button, self.remove_button, self.export_button) or (focus == self.clear_button and not self.full_history_data):
+                self.search_ctrl.SetFocus()
             self.history_list.Disable()
             self.play_button.Disable()
+            self.copy_link_button.Disable()
             self.remove_button.Disable()
             self.export_button.Disable()
         else:
@@ -182,6 +203,12 @@ class HistoryPanel(wx.Panel):
             self.history_list.SetSelection(wx.NOT_FOUND)
             self.on_selection_change(None)
 
+        self.play_button.Disable()
+        self.copy_link_button.Disable()
+        self.remove_button.Disable()
+        if not self.full_history_data:
+            self.export_button.Disable()
+
         self.export_button.Enable(bool(history_to_display))
         self.clear_button.Enable(bool(self.full_history_data))
 
@@ -198,7 +225,8 @@ class HistoryPanel(wx.Panel):
             new_selections = [i for i in range(self.history_list.GetCount()) if self.history_list.GetString(i) in current_sel_strings]
             for idx in new_selections:
                 self.history_list.SetSelection(idx, True)
-        self.on_selection_change(None)
+        if self.history_list.IsEnabled():
+            self.on_selection_change(None)
 
     def on_copy_link(self, url=None):
         if not url and self.history_list.IsEnabled():
@@ -244,10 +272,11 @@ class HistoryPanel(wx.Panel):
         if num_sel == 1 and event is not None:
             try:
                 utils.play_sound(self.main_frame.settings, "list_navigate")
-                nvda.speak(self.history_list.GetString(self.history_list.GetSelections()[0]))
+                nvda.speak(self.history_list.GetString(self.history_list.GetSelections()[0]), constants.NVDA_VERBOSITY_VERBOSE)
                 data = self.history_list.GetClientData(self.history_list.GetSelections()[0])
-                if data and isinstance(data, dict) and data.get('url') and hasattr(self.main_frame, 'audio_player_panel'):
-                    self.main_frame.audio_player_panel.prefetch_stream_url(data['url'])
+                if data and isinstance(data, dict) and data.get('url'):
+                    self._pending_prefetch_url = data['url']
+                    self._prefetch_timer.StartOnce(300)
             except Exception:
                 pass
 
@@ -255,7 +284,18 @@ class HistoryPanel(wx.Panel):
 
     def on_context_menu(self, event):
         if not self.history_list.IsEnabled(): return
-        
+
+        pos = event.GetPosition()
+        if pos != wx.DefaultPosition:
+            hit_idx = self.history_list.HitTest(self.history_list.ScreenToClient(pos))
+            if hit_idx == wx.NOT_FOUND:
+                return
+            if hit_idx not in self.history_list.GetSelections():
+                for i in self.history_list.GetSelections():
+                    self.history_list.Deselect(i)
+                self.history_list.SetSelection(hit_idx)
+                self.on_selection_change(None)
+
         sel_indices = self.history_list.GetSelections()
         if not sel_indices: return
 
@@ -306,7 +346,12 @@ class HistoryPanel(wx.Panel):
                 entry = self.history_list.GetClientData(sel[0])
                 if entry and isinstance(entry, dict) and 'url' in entry:
                     nvda.speak(_("Playing from history: {}").format(entry.get('title', 'video')))
-                    self.main_frame.request_audio_play(entry['url'], entry.get('title'), entry.get('uploader'), index=None)
+                    self.main_frame.request_audio_play(
+                        entry['url'], entry.get('title'), entry.get('uploader'),
+                        index=None, upload_date=entry.get('upload_date'),
+                        media_source=entry.get('source', 'youtube'),
+                        duration=entry.get('duration')
+                    )
                 else:
                     utils.show_error_dialog(self, _("Error retrieving history item data."), _("History Error"))
             except Exception as e:

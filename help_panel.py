@@ -15,7 +15,6 @@ class HelpPanel(wx.Panel):
         self.main_window = main_frame
         
         self.make_the_widgets()
-        self.grab_the_text()
 
     def make_the_widgets(self):
         # basically sets up the ui

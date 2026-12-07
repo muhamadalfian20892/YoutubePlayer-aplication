@@ -1,158 +1,56 @@
-"""Lightweight spatial audio DSP and event-driven Windows WinMM waveOut output."""
+"""Lightweight 32-bit float spatial audio DSP and event-driven Windows WinMM waveOut output."""
 
 import array
 import ctypes
 from ctypes import wintypes
+import math
+import struct
 import sys
 import threading
 import time
-import warnings
-
-try:
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        import audioop as _audioop
-except ImportError:
-    _audioop = None
 
 
-def _py_tomono(data: bytes, left_factor: float, right_factor: float) -> bytes:
-    src = array.array("h")
-    src.frombytes(data)
-    out = array.array("h")
-    for i in range(0, len(src) - 1, 2):
-        val = int(src[i] * left_factor + src[i + 1] * right_factor)
-        out.append(32767 if val > 32767 else (-32768 if val < -32768 else val))
-    return out.tobytes()
-
-
-def _py_tostereo(data: bytes, left_factor: float, right_factor: float) -> bytes:
-    src = array.array("h")
-    src.frombytes(data)
-    out = array.array("h")
-    for sample in src:
-        lv = int(sample * left_factor)
-        rv = int(sample * right_factor)
-        out.append(32767 if lv > 32767 else (-32768 if lv < -32768 else lv))
-        out.append(32767 if rv > 32767 else (-32768 if rv < -32768 else rv))
-    return out.tobytes()
-
-
-def _py_mul(data: bytes, factor: float) -> bytes:
-    src = array.array("h")
-    src.frombytes(data)
-    out = array.array("h")
-    for sample in src:
-        val = int(sample * factor)
-        out.append(32767 if val > 32767 else (-32768 if val < -32768 else val))
-    return out.tobytes()
-
-
-def _py_add(data1: bytes, data2: bytes) -> bytes:
-    s1 = array.array("h")
-    s2 = array.array("h")
-    s1.frombytes(data1)
-    s2.frombytes(data2)
-    out = array.array("h")
-    for a, b in zip(s1, s2):
-        val = a + b
-        out.append(32767 if val > 32767 else (-32768 if val < -32768 else val))
-    return out.tobytes()
-
-
-def _py_rms(data: bytes) -> int:
-    src = array.array("h")
-    src.frombytes(data)
-    if not src:
-        return 0
-    total = sum(s * s for s in src)
-    return int((total / len(src)) ** 0.5)
-
-
-def _py_max_abs(data: bytes) -> int:
-    src = array.array("h")
-    src.frombytes(data)
-    if not src:
-        return 0
-    return max(abs(s) for s in src)
-
-
-def _tomono(data: bytes, lf: float, rf: float) -> bytes:
-    return _audioop.tomono(data, 2, lf, rf) if _audioop else _py_tomono(data, lf, rf)
-
-
-def _tostereo(data: bytes, lf: float, rf: float) -> bytes:
-    return _audioop.tostereo(data, 2, lf, rf) if _audioop else _py_tostereo(data, lf, rf)
-
-
-def _mul(data: bytes, factor: float) -> bytes:
-    return _audioop.mul(data, 2, factor) if _audioop else _py_mul(data, factor)
-
-
-def _add(data1: bytes, data2: bytes) -> bytes:
-    return _audioop.add(data1, data2, 2) if _audioop else _py_add(data1, data2)
-
-
-def _rms(data: bytes) -> int:
-    return _audioop.rms(data, 2) if _audioop else _py_rms(data)
-
-
-def _max_abs(data: bytes) -> int:
-    return _audioop.max(data, 2) if _audioop else _py_max_abs(data)
-
-
-def _apply_ramped_gain(pcm: bytes, g0: float, g1: float) -> bytes:
-    """Applies gain cleanly, interpolating across 4 stereo-aligned slices if gain changes."""
-    if not pcm:
-        return pcm
-    if abs(g1 - g0) <= 0.004:
-        if g1 <= 0.0005:
-            return b"\x00" * len(pcm)
-        if abs(g1 - 1.0) <= 0.002:
-            return pcm
-        return _mul(pcm, g1)
-
-    n = len(pcm)
-    step = ((n // 4) // 4) * 4
-    if step <= 0:
-        return _mul(pcm, g1)
-
-    bounds = (0, step, step * 2, step * 3, n)
-    parts = []
-    for idx in range(4):
-        seg = pcm[bounds[idx] : bounds[idx + 1]]
-        g = g0 + (g1 - g0) * ((idx + 1) / 4.0)
-        if g <= 0.0005:
-            parts.append(b"\x00" * len(seg))
-        elif abs(g - 1.0) <= 0.002:
-            parts.append(seg)
-        else:
-            parts.append(_mul(seg, g))
-    return b"".join(parts)
+def _soft_clip(x: float) -> float:
+    """Smooth C1 soft-clipper above 0.92; bit-transparent within [-0.92, 0.92], strictly bounded in (-1, 1)."""
+    if x > 0.92:
+        d = x - 0.92
+        return 0.92 + 0.08 * d / (0.08 + d)
+    if x < -0.92:
+        d = -0.92 - x
+        return -0.92 - 0.08 * d / (0.08 + d)
+    return x
 
 
 class SpatialAudioProcessor:
-    """Real-time 48 kHz Mid-Side spatial widener, bass/vocal/night DSP, NVDA ducking, mono, and RMS normalizer."""
+    """Real-time 32-bit float 48 kHz Mid-Side spatial widener, true low-pass bass, vocal/night DSP, NVDA ducking, mono, and smooth loudness leveler."""
 
     def __init__(self, sample_rate: int = 48000):
         self.sample_rate = max(8000, int(sample_rate))
         # State lock is only held between process_chunk and reset; configure stays lock-free.
         self._state_lock = threading.Lock()
 
-        # Fixed-size history rings (~120 ms per channel) prevent heap growth.
-        self._hist_bytes = int(self.sample_rate * 0.12) * 2
-        self._ring_l = bytearray(self._hist_bytes)
-        self._ring_r = bytearray(self._hist_bytes)
-        # Small fixed stereo history (64 bytes = 16 frames) for continuous C-speed bass/vocal filtering.
-        self._lp_hist_bytes = 64
-        self._lp_ring = bytearray(self._lp_hist_bytes)
-        self._prev_mid_frame = b"\x00\x00"
+        # Fixed-size float history rings (~120 ms per channel) prevent heap growth.
+        self._hist_frames = max(64, int(self.sample_rate * 0.12))
+        self._ring_l = [0.0] * self._hist_frames
+        self._ring_r = [0.0] * self._hist_frames
 
-        # Prime-spaced tap delays in bytes (even-aligned for 16-bit mono samples).
-        self._d1 = max(2, int(self.sample_rate * 0.011) * 2)
-        self._d2 = max(2, int(self.sample_rate * 0.019) * 2)
-        self._d3 = max(2, int(self.sample_rate * 0.031) * 2)
-        self._d4 = max(2, int(self.sample_rate * 0.047) * 2)
+        # Prime-spaced tap delays in frames.
+        self._d1 = max(1, int(self.sample_rate * 0.011))
+        self._d2 = max(1, int(self.sample_rate * 0.019))
+        self._d3 = max(1, int(self.sample_rate * 0.031))
+        self._d4 = max(1, int(self.sample_rate * 0.047))
+
+        # Stateful low-pass filter (~135 Hz) for true sub/bass boost without comb aliasing.
+        self._bass_alpha = 1.0 - math.exp(-2.0 * math.pi * 135.0 / float(self.sample_rate))
+        self._bass_lp1_l = 0.0
+        self._bass_lp1_r = 0.0
+        self._bass_lp2_l = 0.0
+        self._bass_lp2_r = 0.0
+
+        # Stateful 1-pole high-pass filter (~200 Hz) for Vocal Clarity Mid channel.
+        self._vc_hp_r = math.exp(-2.0 * math.pi * 200.0 / float(self.sample_rate))
+        self._vc_prev_in = 0.0
+        self._vc_prev_out = 0.0
 
         self.spatial_enabled = False
         self.width = 175
@@ -236,10 +134,14 @@ class SpatialAudioProcessor:
     def reset(self):
         """Clears delay history, filter state, and cached volume ramp on seek or stop."""
         with self._state_lock:
-            self._ring_l = bytearray(self._hist_bytes)
-            self._ring_r = bytearray(self._hist_bytes)
-            self._lp_ring = bytearray(self._lp_hist_bytes)
-            self._prev_mid_frame = b"\x00\x00"
+            self._ring_l = [0.0] * self._hist_frames
+            self._ring_r = [0.0] * self._hist_frames
+            self._bass_lp1_l = 0.0
+            self._bass_lp1_r = 0.0
+            self._bass_lp2_l = 0.0
+            self._bass_lp2_r = 0.0
+            self._vc_prev_in = 0.0
+            self._vc_prev_out = 0.0
             self._norm_gain = 1.0
             self._last_norm_gain = 1.0
             self._night_gain = 1.0
@@ -248,14 +150,12 @@ class SpatialAudioProcessor:
             self._was_spatial = False
             self._duck_until = 0.0
 
-    def process_chunk(self, pcm_bytes: bytes) -> bytes:
-        """Processes 16-bit signed little-endian stereo PCM bytes."""
-        if not pcm_bytes:
-            return b""
-        aligned_len = len(pcm_bytes) - (len(pcm_bytes) % 4)
-        if aligned_len <= 0:
-            return b""
-        pcm = pcm_bytes[:aligned_len] if aligned_len != len(pcm_bytes) else pcm_bytes
+    def _process_float_samples(self, samples) -> list:
+        """Runs the entire DSP pipeline in unified 32-bit float precision."""
+        n_samples = len(samples)
+        n_frames = n_samples // 2
+        if n_frames <= 0:
+            return []
 
         spatial, width, room_size, depth, mono, normalize, vol_pct, bass_boost, vocal_clarity, night_mode, base_duck = self._params
         active_duck = self._duck_level if time.monotonic() < self._duck_until else base_duck
@@ -266,152 +166,293 @@ class SpatialAudioProcessor:
             self._last_gain = target_vol
 
             if target_vol <= 0.0005 and prev_vol <= 0.0005:
-                return b"\x00" * aligned_len
+                return [0.0] * (n_frames * 2)
 
+            ls = [v if math.isfinite(v) else 0.0 for v in samples[0 : n_frames * 2 : 2]]
+            rs = [v if math.isfinite(v) else 0.0 for v in samples[1 : n_frames * 2 : 2]]
+
+            # 1. Smooth Loudness Leveler (multi-second time constant, no beat pumping)
             if normalize:
-                cur_rms = _rms(pcm)
-                cur_peak = _max_abs(pcm)
+                sq_sum = 0.0
+                cur_peak = 0.0
+                for l, r in zip(ls, rs):
+                    sq_sum += l * l + r * r
+                    al = l if l >= 0.0 else -l
+                    ar = r if r >= 0.0 else -r
+                    if al > cur_peak:
+                        cur_peak = al
+                    if ar > cur_peak:
+                        cur_peak = ar
+                cur_rms = math.sqrt(sq_sum / (n_frames * 2))
                 target_norm = self._norm_gain
-                if cur_rms > 60:
-                    target_norm = max(0.5, min(1.8, 4500.0 / cur_rms))
-                if cur_peak > 0:
-                    target_norm = min(target_norm, 28000.0 / cur_peak)
-                alpha = 0.12 if target_norm < self._norm_gain else 0.025
+                if cur_rms > 0.002:
+                    target_norm = max(0.7, min(1.5, 0.16 / cur_rms))
+                if cur_peak > 0.0:
+                    target_norm = min(target_norm, 0.88 / cur_peak)
+                dt = n_frames / float(self.sample_rate)
+                tau = 0.8 if target_norm < self._norm_gain else 2.0
+                alpha = 1.0 - math.exp(-dt / tau)
                 self._norm_gain += (target_norm - self._norm_gain) * alpha
-                if cur_peak > 0:
-                    self._norm_gain = min(self._norm_gain, 29000.0 / cur_peak)
                 prev_norm = self._last_norm_gain
                 self._last_norm_gain = self._norm_gain
-                pcm = _apply_ramped_gain(pcm, prev_norm, self._norm_gain)
+                norm_step = (self._norm_gain - prev_norm) / n_frames
             else:
                 self._norm_gain = 1.0
                 self._last_norm_gain = 1.0
+                prev_norm = 1.0
+                norm_step = 0.0
 
-            # Bass Boost: 3-stage frame-shifted C-speed low-pass average using audioop
+            # 2. True 135 Hz Low-Pass Bass Boost (continuous state across chunks)
             if bass_boost > 0:
-                bb_amt = (bass_boost / 100.0) * 0.65
-                self._lp_ring.extend(pcm)
-                keep_lp = self._lp_hist_bytes + aligned_len
-                if len(self._lp_ring) > keep_lp:
-                    del self._lp_ring[:-keep_lp]
-                end_lp = len(self._lp_ring)
-                s4 = bytes(self._lp_ring[end_lp - aligned_len - 16 : end_lp - 16])
-                s8 = bytes(self._lp_ring[end_lp - aligned_len - 32 : end_lp - 32])
-                s16 = bytes(self._lp_ring[end_lp - aligned_len - 64 : end_lp - 64])
-                low = _add(_mul(pcm, 0.28), _mul(s4, 0.28))
-                low = _add(low, _mul(s8, 0.24))
-                low = _add(low, _mul(s16, 0.20))
-                headroom_bb = 1.0 / (1.0 + bb_amt * 0.55)
-                pcm = _add(_mul(pcm, headroom_bb), _mul(low, bb_amt * headroom_bb))
+                bb_amt = (bass_boost / 100.0) * 0.85
+                hr_bb = 1.0 / (1.0 + bb_amt * 0.14)
+                b_alpha = self._bass_alpha
+                lp1_l = self._bass_lp1_l
+                lp1_r = self._bass_lp1_r
+                lp2_l = self._bass_lp2_l
+                lp2_r = self._bass_lp2_r
             else:
-                self._lp_ring[:] = b"\x00" * self._lp_hist_bytes
+                self._bass_lp1_l = 0.0
+                self._bass_lp1_r = 0.0
+                self._bass_lp2_l = 0.0
+                self._bass_lp2_r = 0.0
+                bb_amt = 0.0
+                hr_bb = 1.0
 
             if mono:
-                self._prev_mid_frame = b"\x00\x00"
+                self._vc_prev_in = 0.0
+                self._vc_prev_out = 0.0
                 if self._was_spatial:
-                    self._ring_l[:] = b"\x00" * self._hist_bytes
-                    self._ring_r[:] = b"\x00" * self._hist_bytes
+                    self._ring_l = [0.0] * self._hist_frames
+                    self._ring_r = [0.0] * self._hist_frames
                     self._was_spatial = False
-                mono_ch = _tomono(pcm, 0.5, 0.5)
-                out = _tostereo(mono_ch, 1.0, 1.0)
+
+            if not mono and vocal_clarity:
+                vc_r = self._vc_hp_r
+                vc_in = self._vc_prev_in
+                vc_out = self._vc_prev_out
             else:
-                if vocal_clarity:
-                    # Center-vocal clarity: gentle 1-frame high-pass on Mid, boost Mid, tame Side background.
-                    mid = _tomono(pcm, 0.5, 0.5)
-                    side = _tomono(pcm, 0.5, -0.5)
-                    mid_delayed = self._prev_mid_frame + mid[:-2] if len(mid) >= 2 else mid
-                    if len(mid) >= 2:
-                        self._prev_mid_frame = mid[-2:]
-                    mid_hp = _add(mid, _mul(mid_delayed, -0.32))
-                    mid_boost = _mul(mid_hp, 1.18)
-                    side_tame = _mul(side, 0.45)
-                    l_vc = _add(mid_boost, side_tame)
-                    r_vc = _add(mid_boost, _mul(side_tame, -1.0))
-                    pcm = _add(_tostereo(l_vc, 1.0, 0.0), _tostereo(r_vc, 0.0, 1.0))
+                self._vc_prev_in = 0.0
+                self._vc_prev_out = 0.0
+
+            # 3. Spatial Audio setup (safe headroom for out-of-phase stereo even at 225% Ultra Wide)
+            use_spatial = (not mono) and spatial
+            if use_spatial:
+                self._was_spatial = True
+                w = width / 100.0
+                r = room_size / 100.0
+                d = depth / 100.0
+                headroom_sp = 1.0 / (1.0 + 0.42 * max(0.0, w - 1.0) + 0.22 * d + 0.20 * r)
+                use_reverb = (r > 0.01 or d > 0.01)
+            elif self._was_spatial:
+                self._ring_l = [0.0] * self._hist_frames
+                self._ring_r = [0.0] * self._hist_frames
+                self._was_spatial = False
+
+            # Per-frame processing up through spatial stage
+            proc_l = []
+            proc_r = []
+            append_l = proc_l.append
+            append_r = proc_r.append
+            cur_norm = prev_norm
+
+            for l, r_val in zip(ls, rs):
+                if normalize:
+                    cur_norm += norm_step
+                    l *= cur_norm
+                    r_val *= cur_norm
+
+                if bass_boost > 0:
+                    lp1_l += b_alpha * (l - lp1_l)
+                    lp1_r += b_alpha * (r_val - lp1_r)
+                    l = (l + lp1_l * bb_amt) * hr_bb
+                    r_val = (r_val + lp1_r * bb_amt) * hr_bb
+
+                if mono:
+                    m = 0.5 * (l + r_val)
+                    l = m
+                    r_val = m
                 else:
-                    self._prev_mid_frame = b"\x00\x00"
+                    if vocal_clarity:
+                        m = 0.5 * (l + r_val)
+                        s = 0.5 * (l - r_val)
+                        vc_out = vc_r * (vc_out + m - vc_in)
+                        vc_in = m
+                        m_boost = 0.78 * m + 0.40 * vc_out
+                        s_tame = s * 0.45
+                        l = m_boost + s_tame
+                        r_val = m_boost - s_tame
 
-                if spatial:
-                    self._was_spatial = True
-                    clen = aligned_len // 2
-                    mid = _tomono(pcm, 0.5, 0.5)
-                    side = _tomono(pcm, 0.5, -0.5)
+                    if use_spatial:
+                        m = 0.5 * (l + r_val)
+                        s = 0.5 * (l - r_val)
+                        m_sc = m * headroom_sp
+                        s_sc = s * (w * headroom_sp)
+                        l = m_sc + s_sc
+                        r_val = m_sc - s_sc
 
-                    w = width / 100.0
-                    r = room_size / 100.0
-                    d = depth / 100.0
+                append_l(l)
+                append_r(r_val)
 
-                    headroom = 1.0 / (1.0 + max(0.0, w - 1.0) * 0.42 + r * 0.35 + d * 0.15)
-                    m_scaled = _mul(mid, headroom)
-                    s_scaled = _mul(side, w * headroom)
+            if bass_boost > 0:
+                self._bass_lp1_l = lp1_l
+                self._bass_lp1_r = lp1_r
+                self._bass_lp2_l = lp2_l
+                self._bass_lp2_r = lp2_r
 
-                    l_dry = _add(m_scaled, s_scaled)
-                    r_dry = _add(m_scaled, _mul(s_scaled, -1.0))
+            if not mono and vocal_clarity:
+                self._vc_prev_in = vc_in
+                self._vc_prev_out = vc_out
 
-                    self._ring_l.extend(l_dry)
-                    self._ring_r.extend(r_dry)
-                    max_ring = self._hist_bytes + clen
-                    if len(self._ring_l) > max_ring:
-                        del self._ring_l[:-max_ring]
-                        del self._ring_r[:-max_ring]
+            if use_spatial:
+                self._ring_l.extend(proc_l)
+                self._ring_r.extend(proc_r)
+                max_ring = self._hist_frames + n_frames
+                if len(self._ring_l) > max_ring:
+                    del self._ring_l[:-max_ring]
+                    del self._ring_r[:-max_ring]
 
-                    if (r > 0.01 or d > 0.01) and len(self._ring_l) >= clen + self._d4:
-                        end = len(self._ring_l)
-                        t1_r = bytes(self._ring_r[end - clen - self._d1 : end - self._d1])
-                        t1_l = bytes(self._ring_l[end - clen - self._d1 : end - self._d1])
-                        t2_l = bytes(self._ring_l[end - clen - self._d2 : end - self._d2])
-                        t2_r = bytes(self._ring_r[end - clen - self._d2 : end - self._d2])
-                        t3_r = bytes(self._ring_r[end - clen - self._d3 : end - self._d3])
-                        t3_l = bytes(self._ring_l[end - clen - self._d3 : end - self._d3])
-                        t4_l = bytes(self._ring_l[end - clen - self._d4 : end - self._d4])
-                        t4_r = bytes(self._ring_r[end - clen - self._d4 : end - self._d4])
+                if use_reverb and len(self._ring_l) >= n_frames + self._d4:
+                    end = len(self._ring_l)
+                    ring_l = self._ring_l
+                    ring_r = self._ring_r
+                    c1 = 0.32 * d
+                    c2 = 0.24 * r
+                    c3 = 0.20 * r
+                    c4 = 0.15 * r
+                    t1_r = ring_r[end - n_frames - self._d1 : end - self._d1]
+                    t1_l = ring_l[end - n_frames - self._d1 : end - self._d1]
+                    t2_l = ring_l[end - n_frames - self._d2 : end - self._d2]
+                    t2_r = ring_r[end - n_frames - self._d2 : end - self._d2]
+                    t3_r = ring_r[end - n_frames - self._d3 : end - self._d3]
+                    t3_l = ring_l[end - n_frames - self._d3 : end - self._d3]
+                    t4_l = ring_l[end - n_frames - self._d4 : end - self._d4]
+                    t4_r = ring_r[end - n_frames - self._d4 : end - self._d4]
+                    for i in range(n_frames):
+                        proc_l[i] += t1_r[i] * c1 + t2_l[i] * c2 - t3_r[i] * c3 + t4_l[i] * c4
+                        proc_r[i] += -t1_l[i] * c1 + t2_r[i] * c2 + t3_l[i] * c3 - t4_r[i] * c4
 
-                        wet_l = _add(_mul(t1_r, 0.32 * d), _mul(t2_l, 0.24 * r))
-                        wet_l = _add(wet_l, _mul(t3_r, -0.20 * r))
-                        wet_l = _add(wet_l, _mul(t4_l, 0.15 * r))
-
-                        wet_r = _add(_mul(t1_l, -0.32 * d), _mul(t2_r, 0.24 * r))
-                        wet_r = _add(wet_r, _mul(t3_l, 0.20 * r))
-                        wet_r = _add(wet_r, _mul(t4_r, -0.15 * r))
-
-                        l_out = _add(l_dry, wet_l)
-                        r_out = _add(r_dry, wet_r)
-                    else:
-                        l_out = l_dry
-                        r_out = r_dry
-
-                    pcm = _add(_tostereo(l_out, 1.0, 0.0), _tostereo(r_out, 0.0, 1.0))
-                elif self._was_spatial:
-                    self._ring_l[:] = b"\x00" * self._hist_bytes
-                    self._ring_r[:] = b"\x00" * self._hist_bytes
-                    self._was_spatial = False
-
-                out = pcm
-
+            # 4. Night Listening Mode smooth peak limiter/leveler
             if night_mode:
-                n_rms = _rms(out)
-                n_peak = _max_abs(out)
+                sq_sum = 0.0
+                n_peak = 0.0
+                for l, r_val in zip(proc_l, proc_r):
+                    sq_sum += l * l + r_val * r_val
+                    al = l if l >= 0.0 else -l
+                    ar = r_val if r_val >= 0.0 else -r_val
+                    if al > n_peak:
+                        n_peak = al
+                    if ar > n_peak:
+                        n_peak = ar
+                n_rms = math.sqrt(sq_sum / (n_frames * 2))
                 target_night = self._night_gain
-                if n_rms > 50:
-                    target_night = max(0.35, min(1.6, 3600.0 / n_rms))
-                if n_peak > 0:
-                    target_night = min(target_night, 15000.0 / n_peak)
-                n_alpha = 0.20 if target_night < self._night_gain else 0.04
+                if n_rms > 0.0015:
+                    target_night = max(0.35, min(1.5, 0.11 / n_rms))
+                if n_peak > 0.0:
+                    target_night = min(target_night, 0.46 / n_peak)
+                dt = n_frames / float(self.sample_rate)
+                tau_n = 0.12 if target_night < self._night_gain else 1.2
+                n_alpha = 1.0 - math.exp(-dt / tau_n)
                 self._night_gain += (target_night - self._night_gain) * n_alpha
-                if n_peak > 0:
-                    self._night_gain = min(self._night_gain, 16000.0 / n_peak)
+                if n_peak > 0.0:
+                    self._night_gain = min(self._night_gain, 0.49 / n_peak)
                 prev_ng = self._last_night_gain
                 self._last_night_gain = self._night_gain
-                out = _apply_ramped_gain(out, prev_ng, self._night_gain)
+                ng_step = (self._night_gain - prev_ng) / n_frames
             else:
                 self._night_gain = 1.0
                 self._last_night_gain = 1.0
+                prev_ng = 1.0
+                ng_step = 0.0
 
-            return _apply_ramped_gain(out, prev_vol, target_vol)
+            # 5. Master Volume Ramp + Smooth C1 Soft-Clipper
+            out = []
+            append_out = out.append
+            vol_step = (target_vol - prev_vol) / n_frames
+            cur_vol = prev_vol
+            cur_ng = prev_ng
+
+            for l, r_val in zip(proc_l, proc_r):
+                cur_vol += vol_step
+                if night_mode:
+                    cur_ng += ng_step
+                    g = cur_vol * cur_ng
+                else:
+                    g = cur_vol
+                sl = l * g
+                sr = r_val * g
+                if not math.isfinite(sl):
+                    sl = 0.0
+                if not math.isfinite(sr):
+                    sr = 0.0
+                if sl > 0.92:
+                    d_s = sl - 0.92
+                    sl = 0.92 + 0.08 * d_s / (0.08 + d_s)
+                elif sl < -0.92:
+                    d_s = -0.92 - sl
+                    sl = -0.92 - 0.08 * d_s / (0.08 + d_s)
+                if sr > 0.92:
+                    d_s = sr - 0.92
+                    sr = 0.92 + 0.08 * d_s / (0.08 + d_s)
+                elif sr < -0.92:
+                    d_s = -0.92 - sr
+                    sr = -0.92 - 0.08 * d_s / (0.08 + d_s)
+                append_out(sl)
+                append_out(sr)
+
+            return out
+
+    def process_chunk(self, pcm_bytes: bytes) -> bytes:
+        """Processes 16-bit signed little-endian stereo PCM bytes using 32-bit float internal DSP."""
+        if not pcm_bytes:
+            return b""
+        aligned_len = len(pcm_bytes) - (len(pcm_bytes) % 4)
+        if aligned_len <= 0:
+            return b""
+        pcm = pcm_bytes[:aligned_len] if aligned_len != len(pcm_bytes) else pcm_bytes
+        n_samples = aligned_len // 2
+        inv_scale = 1.0 / 32768.0
+        in_ints = struct.unpack(f"<{n_samples}h", pcm)
+        in_floats = [s * inv_scale for s in in_ints]
+        out_floats = self._process_float_samples(in_floats)
+        out_ints = [
+            32767 if v >= 1.0 else (-32768 if v <= -1.0 else int(round(v * 32767.0)))
+            for v in out_floats
+        ]
+        return struct.pack(f"<{n_samples}h", *out_ints)
+
+    def process_s16_to_f32(self, pcm_bytes: bytes) -> bytes:
+        """Processes 16-bit signed LE stereo PCM bytes via 32-bit float DSP into 32-bit IEEE float stereo PCM."""
+        if not pcm_bytes:
+            return b""
+        aligned_len = len(pcm_bytes) - (len(pcm_bytes) % 4)
+        if aligned_len <= 0:
+            return b""
+        pcm = pcm_bytes[:aligned_len] if aligned_len != len(pcm_bytes) else pcm_bytes
+        n_samples = aligned_len // 2
+        inv_scale = 1.0 / 32768.0
+        in_ints = struct.unpack(f"<{n_samples}h", pcm)
+        in_floats = [s * inv_scale for s in in_ints]
+        out_floats = self._process_float_samples(in_floats)
+        return struct.pack(f"<{n_samples}f", *out_floats)
+
+    def process_chunk_f32(self, pcm_bytes: bytes) -> bytes:
+        """Processes 32-bit IEEE float little-endian stereo PCM bytes natively."""
+        if not pcm_bytes:
+            return b""
+        aligned_len = len(pcm_bytes) - (len(pcm_bytes) % 8)
+        if aligned_len <= 0:
+            return b""
+        pcm = pcm_bytes[:aligned_len] if aligned_len != len(pcm_bytes) else pcm_bytes
+        n_samples = aligned_len // 4
+        in_floats = struct.unpack(f"<{n_samples}f", pcm)
+        out_floats = self._process_float_samples(in_floats)
+        return struct.pack(f"<{n_samples}f", *out_floats)
 
 
 WAVE_MAPPER = 0xFFFFFFFF
 WAVE_FORMAT_PCM = 1
+WAVE_FORMAT_IEEE_FLOAT = 3
 WHDR_DONE = 0x00000001
 WHDR_PREPARED = 0x00000002
 CALLBACK_EVENT = 0x00050000
@@ -543,11 +584,14 @@ class WinMMOutput:
         self._handle = ctypes.c_void_p()
         self._event = None
         self._is_open = False
+        self._is_float = False
+        self._bits = 16
         self._device_id = WAVE_MAPPER
 
         self._slots = []
         self._slot_in_use = []
         self._slot_bytes = 0
+        self._in_slot_bytes = 0
         self._prebuffer_bytes = 0
         self._max_fifo_bytes = 0
 
@@ -615,6 +659,16 @@ class WinMMOutput:
                 best_id = dev_id
         return WAVE_MAPPER if best_id is None else best_id
 
+    @property
+    def is_float(self) -> bool:
+        with self._lock:
+            return self._is_float
+
+    @property
+    def bits(self) -> int:
+        with self._lock:
+            return self._bits
+
     def is_open(self) -> bool:
         with self._lock:
             return self._is_open
@@ -626,6 +680,8 @@ class WinMMOutput:
         channels: int = 2,
         bits: int = 16,
         processor_fn=None,
+        use_float: bool = False,
+        input_bits: int = None,
     ) -> bool:
         if bits not in (8, 16, 24, 32) or channels not in (1, 2) or sample_rate < 8000:
             return False
@@ -636,32 +692,60 @@ class WinMMOutput:
 
         self.close()
 
-        block_align = (channels * bits) // 8
-        slot_bytes = max(block_align, int(sample_rate * (self.SLOT_MS / 1000.0)) * block_align)
-        prebuffer_bytes = slot_bytes * 2
-        max_fifo_bytes = max(slot_bytes * 8, int(sample_rate * self.MAX_FIFO_SECONDS) * block_align)
-
         evt = k32.CreateEventW(None, False, False, None)
         if not evt:
             return False
 
-        wfx = WAVEFORMATEX()
-        wfx.wFormatTag = WAVE_FORMAT_PCM
-        wfx.nChannels = channels
-        wfx.nSamplesPerSec = sample_rate
-        wfx.wBitsPerSample = bits
-        wfx.nBlockAlign = block_align
-        wfx.nAvgBytesPerSec = sample_rate * block_align
-        wfx.cbSize = 0
+        # Try 32-bit IEEE float first when requested, with automatic fallback to 16-bit PCM.
+        attempts = []
+        if use_float:
+            attempts.append((WAVE_FORMAT_IEEE_FLOAT, 32, True))
+            attempts.append((WAVE_FORMAT_PCM, 16, False))
+        else:
+            attempts.append((WAVE_FORMAT_PCM, bits, False))
 
         handle = ctypes.c_void_p()
-        rc = lib.waveOutOpen(ctypes.byref(handle), wintypes.UINT(device_id), ctypes.byref(wfx), ctypes.c_size_t(evt), 0, CALLBACK_EVENT)
-        if rc != 0 and device_id != WAVE_MAPPER:
-            rc = lib.waveOutOpen(ctypes.byref(handle), wintypes.UINT(WAVE_MAPPER), ctypes.byref(wfx), ctypes.c_size_t(evt), 0, CALLBACK_EVENT)
-            device_id = WAVE_MAPPER
-        if rc != 0:
+        chosen_dev = device_id
+        opened = False
+        actual_bits = bits
+        actual_float = False
+
+        for fmt_tag, cand_bits, cand_float in attempts:
+            block_align = (channels * cand_bits) // 8
+            wfx = WAVEFORMATEX()
+            wfx.wFormatTag = fmt_tag
+            wfx.nChannels = channels
+            wfx.nSamplesPerSec = sample_rate
+            wfx.wBitsPerSample = cand_bits
+            wfx.nBlockAlign = block_align
+            wfx.nAvgBytesPerSec = sample_rate * block_align
+            wfx.cbSize = 0
+
+            rc = lib.waveOutOpen(ctypes.byref(handle), wintypes.UINT(device_id), ctypes.byref(wfx), ctypes.c_size_t(evt), 0, CALLBACK_EVENT)
+            chosen_dev = device_id
+            if rc != 0 and device_id != WAVE_MAPPER:
+                rc = lib.waveOutOpen(ctypes.byref(handle), wintypes.UINT(WAVE_MAPPER), ctypes.byref(wfx), ctypes.c_size_t(evt), 0, CALLBACK_EVENT)
+                chosen_dev = WAVE_MAPPER
+            if rc == 0:
+                opened = True
+                actual_bits = cand_bits
+                actual_float = cand_float
+                break
+
+        if not opened:
             k32.CloseHandle(evt)
             return False
+
+        in_bits = actual_bits if input_bits is None else int(input_bits)
+        if in_bits not in (8, 16, 24, 32):
+            in_bits = actual_bits
+        frames_per_slot = max(1, int(sample_rate * (self.SLOT_MS / 1000.0)))
+        out_block_align = (channels * actual_bits) // 8
+        in_block_align = (channels * in_bits) // 8
+        slot_bytes = frames_per_slot * out_block_align
+        in_slot_bytes = frames_per_slot * in_block_align
+        prebuffer_bytes = in_slot_bytes * 2
+        max_fifo_bytes = max(in_slot_bytes * 8, int(sample_rate * self.MAX_FIFO_SECONDS) * in_block_align)
 
         slots = []
         prep_ok = True
@@ -697,12 +781,15 @@ class WinMMOutput:
         with self._lock:
             self._handle = handle
             self._event = evt
-            self._device_id = device_id
+            self._device_id = chosen_dev
             self._slots = slots
             self._slot_in_use = [False] * self.NUM_SLOTS
             self._slot_bytes = slot_bytes
+            self._in_slot_bytes = in_slot_bytes
             self._prebuffer_bytes = prebuffer_bytes
             self._max_fifo_bytes = max_fifo_bytes
+            self._is_float = actual_float
+            self._bits = actual_bits
             self._is_open = True
 
         t = threading.Thread(target=self._feeder_loop, daemon=True, name="WinMMFeeder")
@@ -787,19 +874,19 @@ class WinMMOutput:
                     break
                 if self._paused:
                     continue
-                need = self._prebuffer_bytes if self._priming else self._slot_bytes
+                need = self._prebuffer_bytes if self._priming else self._in_slot_bytes
                 if len(self._fifo) < need:
                     self._fifo_cond.wait(timeout=0.015)
                     if not self._running or self._paused:
                         continue
-                    need = self._prebuffer_bytes if self._priming else self._slot_bytes
+                    need = self._prebuffer_bytes if self._priming else self._in_slot_bytes
                     if len(self._fifo) < need:
-                        if all_free and len(self._fifo) < self._slot_bytes:
+                        if all_free and len(self._fifo) < self._in_slot_bytes:
                             self._priming = True
                         continue
 
-                chunk = bytes(self._fifo[: self._slot_bytes])
-                del self._fifo[: self._slot_bytes]
+                chunk = bytes(self._fifo[: self._in_slot_bytes])
+                del self._fifo[: self._in_slot_bytes]
                 self._priming = False
                 gen = self._flush_gen
                 self._fifo_cond.notify_all()
@@ -821,8 +908,11 @@ class WinMMOutput:
                         ctypes.memmove(hdr.lpData, out_bytes, copy_len)
                     hdr.dwBufferLength = copy_len
                     hdr.dwFlags &= ~WHDR_DONE
-                    if lib.waveOutWrite(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr)) == 0:
+                    wr_rc = lib.waveOutWrite(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                    if wr_rc == 0:
                         self._slot_in_use[free_idx] = True
+                    else:
+                        print(f"[SpatialAudio] waveOutWrite failed rc={wr_rc}")
             except Exception as e:
                 print(f"[SpatialAudio] Feeder warning: {e}")
 
@@ -907,3 +997,5 @@ class WinMMOutput:
             self._slots = []
             self._slot_in_use = []
             self._is_open = False
+            self._is_float = False
+            self._bits = 16

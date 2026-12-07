@@ -88,98 +88,14 @@ from youtube_panel import YoutubeSearchPanel
 from audio_player_panel import AudioPlayerPanel
 from settings_panel import SettingsPanel
 from help_panel import HelpPanel
-from ui_components import LanguageSelectionDialog, SoundSettingsDialog, KeyboardShortcutsDialog, CommandPaletteDialog, WhatsNewDialog
-
-# --- Theme Management ---
-class ThemeManager:
-    """A simple class to manage color themes for the application."""
-    THEMES = {}
-
-    @classmethod
-    def initialize(cls):
-        """Populates the theme colors with fallback defaults."""
-        try:
-            sys_win_bg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOW)
-            sys_win_fg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOWTEXT)
-            sys_list_bg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_LISTBOX)
-            sys_list_fg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_LISTBOXTEXT)
-            sys_btn_bg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_BTNFACE)
-            sys_btn_fg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_BTNTEXT)
-        except Exception:
-            sys_win_bg = wx.Colour(255, 255, 255)
-            sys_win_fg = wx.Colour(0, 0, 0)
-            sys_list_bg = wx.Colour(255, 255, 255)
-            sys_list_fg = wx.Colour(0, 0, 0)
-            sys_btn_bg = wx.Colour(240, 240, 240)
-            sys_btn_fg = wx.Colour(0, 0, 0)
-
-        cls.THEMES = {
-            constants.THEME_LIGHT: {
-                "bg": sys_win_bg, "fg": sys_win_fg,
-                "list_bg": sys_list_bg, "list_fg": sys_list_fg,
-                "btn_bg": sys_btn_bg, "btn_fg": sys_btn_fg,
-                "text_bg": sys_win_bg, "text_fg": sys_win_fg,
-            },
-            constants.THEME_DARK: {
-                "bg": wx.Colour(45, 45, 45), "fg": wx.Colour(240, 240, 240),
-                "list_bg": wx.Colour(35, 35, 35), "list_fg": wx.Colour(230, 230, 230),
-                "btn_bg": wx.Colour(75, 75, 75), "btn_fg": wx.Colour(240, 240, 240),
-                "text_bg": wx.Colour(60, 60, 60), "text_fg": wx.Colour(230, 230, 230),
-            }
-        }
-
-    @classmethod
-    def apply(cls, window, theme_name):
-        if not cls.THEMES:
-            cls.initialize()
-        if not window:
-            return
-
-        if theme_name == constants.THEME_LIGHT:
-            window.Freeze()
-            try:
-                def reset_colors_recursive(win):
-                    win.SetBackgroundColour(wx.NullColour)
-                    win.SetForegroundColour(wx.NullColour)
-                    for child in win.GetChildren():
-                        reset_colors_recursive(child)
-                reset_colors_recursive(window)
-                window.SetBackgroundColour(wx.SystemSettings.GetColour(wx.SYS_COLOUR_BTNFACE))
-                window.Refresh()
-            except Exception:
-                pass
-            finally:
-                window.Thaw()
-            return
-
-        colors = cls.THEMES.get(theme_name, cls.THEMES.get(constants.THEME_DARK))
-        if not colors:
-            return
-
-        window.Freeze()
-        try:
-            def apply_colors_recursive(win):
-                if isinstance(win, (wx.ListBox, wx.CheckListBox, wx.ListCtrl)):
-                    win.SetBackgroundColour(colors["list_bg"])
-                    win.SetForegroundColour(colors["list_fg"])
-                elif isinstance(win, (wx.TextCtrl, wx.ComboBox, wx.SearchCtrl)):
-                    win.SetBackgroundColour(colors["text_bg"])
-                    win.SetForegroundColour(colors["text_fg"])
-                elif isinstance(win, wx.Button):
-                    win.SetBackgroundColour(colors["btn_bg"])
-                    win.SetForegroundColour(colors["btn_fg"])
-                elif isinstance(win, (wx.StaticBox, wx.CheckBox, wx.RadioBox, wx.StaticText)):
-                    win.SetBackgroundColour(colors["bg"])
-                    win.SetForegroundColour(colors["fg"])
-                else:
-                    win.SetBackgroundColour(colors["bg"])
-                    win.SetForegroundColour(colors["fg"])
-                for child in win.GetChildren():
-                    apply_colors_recursive(child)
-            apply_colors_recursive(window)
-            window.Refresh()
-        finally:
-            window.Thaw()
+from ui_components import (
+    ThemeManager,
+    LanguageSelectionDialog,
+    SoundSettingsDialog,
+    KeyboardShortcutsDialog,
+    CommandPaletteDialog,
+    WhatsNewDialog,
+)
 
 # --- System Tray Icon ---
 class AppTaskBarIcon(wx.adv.TaskBarIcon):
@@ -213,12 +129,49 @@ class AppTaskBarIcon(wx.adv.TaskBarIcon):
             self.frame.is_closing_from_tray = True
             self.frame.Close()
 
+    @staticmethod
+    def _create_fallback_icon(is_playing=False):
+        """Creates a valid programmatic wx.Icon when app.ico is missing on disk."""
+        try:
+            bmp = wx.Bitmap(16, 16, 32)
+            dc = wx.MemoryDC(bmp)
+            bg = wx.Colour(28, 120, 210) if is_playing else wx.Colour(55, 65, 81)
+            dc.SetBackground(wx.Brush(bg))
+            dc.Clear()
+            dc.SetPen(wx.Pen(wx.WHITE, 2))
+            dc.SetBrush(wx.WHITE_BRUSH)
+            if is_playing:
+                dc.DrawPolygon([wx.Point(5, 3), wx.Point(13, 8), wx.Point(5, 13)])
+            else:
+                dc.DrawRectangle(4, 3, 3, 10)
+                dc.DrawRectangle(9, 3, 3, 10)
+            dc.SelectObject(wx.NullBitmap)
+            icon = wx.Icon()
+            icon.CopyFromBitmap(bmp)
+            if icon.IsOk():
+                return icon
+        except Exception:
+            pass
+        try:
+            art_icon = wx.ArtProvider.GetIcon(wx.ART_EXECUTABLE_FILE, wx.ART_OTHER, (16, 16))
+            if art_icon and art_icon.IsOk():
+                return art_icon
+        except Exception:
+            pass
+        return wx.NullIcon
+
     def set_icon(self, is_playing):
         self._is_playing = bool(is_playing)
         try:
+            icon = None
             icon_path = path_utils.get_resource_path('app.ico')
-            if os.path.exists(icon_path):
-                icon = wx.Icon(icon_path, wx.BITMAP_TYPE_ICO)
+            if icon_path and os.path.exists(icon_path):
+                cand = wx.Icon(icon_path, wx.BITMAP_TYPE_ICO)
+                if cand.IsOk():
+                    icon = cand
+            if icon is None or not icon.IsOk():
+                icon = self._create_fallback_icon(self._is_playing)
+            if icon and icon.IsOk():
                 self.SetIcon(icon, f"{constants.APP_NAME} - {_('Playing') if self._is_playing else _('Paused')}")
         except Exception as e:
             print(f"Warning: Could not load taskbar icon: {e}")
@@ -236,7 +189,7 @@ class MainFrame(wx.Frame):
         self.taskbar_icon = None
         self.active_tab_keys = []
         self._ui_ready = False
-        self.last_clipboard_url = ""
+        self.last_clipboard_url = self._read_clipboard_text_safe()
         self.base_title = f"{constants.APP_NAME} v{constants.APP_VERSION}, by {constants.APP_AUTHOR}"
         
         self.InitUI()
@@ -304,15 +257,46 @@ class MainFrame(wx.Frame):
         # Set initial title
         self.SetTitle(self.base_title)
 
+    def _is_win_key_down(self):
+        """Return True if either Windows logo key is currently pressed (e.g. Win+M / Win+D)."""
+        import sys
+        if sys.platform != "win32":
+            return False
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            return bool((user32.GetAsyncKeyState(0x5B) & 0x8000) or (user32.GetAsyncKeyState(0x5C) & 0x8000))
+        except Exception:
+            return False
+
+    def _is_desktop_foreground(self):
+        """Return True if the Windows Desktop shell window is currently focused (e.g. after Win+M/Win+D)."""
+        import sys
+        if sys.platform != "win32":
+            return False
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return False
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, buf, 256)
+            return buf.value in ("Progman", "WorkerW")
+        except Exception:
+            return False
+
     def on_iconize(self, event):
         if event.IsIconized():
-            if feature_manager.is_feature_enabled(self.settings, feature_manager.FEATURE_SYSTEM_TRAY) and self.settings.get("minimize_to_tray", False):
+            win_pressed = self._is_win_key_down()
+            if not win_pressed and feature_manager.is_feature_enabled(self.settings, feature_manager.FEATURE_SYSTEM_TRAY) and self.settings.get("minimize_to_tray", False):
                 self.setup_taskbar_icon()
                 def _hide_if_still_iconized():
                     if self and self.IsIconized() and self.IsShown():
-                        self.Hide()
-                        nvda.speak(_("Tunevia minimized to system tray."), constants.NVDA_VERBOSITY_DEFAULT)
-                wx.CallAfter(_hide_if_still_iconized)
+                        if getattr(self, 'taskbar_icon', None) and self.taskbar_icon.IsIconInstalled() and not self._is_desktop_foreground():
+                            self.Hide()
+                            nvda.speak(_("Tunevia minimized to system tray."), constants.NVDA_VERBOSITY_DEFAULT)
+                wx.CallLater(150, _hide_if_still_iconized)
             wx.CallLater(500, utils.optimize_memory)
         event.Skip()
 
@@ -593,25 +577,35 @@ class MainFrame(wx.Frame):
 
     def rebuild_accelerators_and_hotkeys(self):
         """Builds the accelerator table for keyboard shortcuts like Ctrl+1, Ctrl+2, etc."""
-        # Unregister existing global hotkeys first
+        # Unregister existing global hotkeys and unbind prior local accelerator IDs
         self.unregister_global_hotkeys()
-        
+        for old_id in getattr(self, '_accel_ids', []):
+            try:
+                self.Unbind(wx.EVT_MENU, id=old_id)
+            except Exception:
+                pass
+        self._accel_ids = []
+
         accel_entries = []
-        
+
         # Add notebook tab shortcuts (Ctrl+1 to Ctrl+9, Ctrl+0)
         for i in range(self.notebook.GetPageCount()):
             if i > 9: break
             key_val = i + 1
             if key_val == 10: key_val = 0
-            
+
             tab_id = wx.NewIdRef()
-            accel_entries.append(wx.AcceleratorEntry(wx.ACCEL_CTRL, ord(str(key_val)), tab_id.GetId()))
-            self.Bind(wx.EVT_MENU, lambda event, idx=i: self._select_tab_and_focus(idx, speak=True), id=tab_id.GetId())
+            raw_id = tab_id.GetId()
+            self._accel_ids.append(raw_id)
+            accel_entries.append(wx.AcceleratorEntry(wx.ACCEL_CTRL, ord(str(key_val)), raw_id))
+            self.Bind(wx.EVT_MENU, lambda event, idx=i: self._select_tab_and_focus(idx, speak=True), id=raw_id)
 
         # Command Palette shortcut
         cp_id = wx.NewIdRef()
-        accel_entries.append(wx.AcceleratorEntry(wx.ACCEL_CTRL, ord('K'), cp_id.GetId()))
-        self.Bind(wx.EVT_MENU, self.on_command_palette, id=cp_id.GetId())
+        cp_raw_id = cp_id.GetId()
+        self._accel_ids.append(cp_raw_id)
+        accel_entries.append(wx.AcceleratorEntry(wx.ACCEL_CTRL, ord('K'), cp_raw_id))
+        self.Bind(wx.EVT_MENU, self.on_command_palette, id=cp_raw_id)
 
         # Set the local accelerator table
         self.SetAcceleratorTable(wx.AcceleratorTable(accel_entries))
@@ -643,10 +637,10 @@ class MainFrame(wx.Frame):
 
     def register_single_global_hotkey(self, hk_id, mods, vk):
         try:
-            user32 = ctypes.windll.user32
+            user32 = ctypes.WinDLL('user32', use_last_error=True)
             user32.UnregisterHotKey(self.GetHandle(), hk_id)
-            if not user32.RegisterHotKey(self.GetHandle(), hk_id, mods, vk):
-                err = ctypes.GetLastError()
+            if not user32.RegisterHotKey(self.GetHandle(), hk_id, int(mods) | constants.MOD_NOREPEAT, int(vk)):
+                err = ctypes.get_last_error()
                 print(f"Failed to register global hotkey ID {hk_id} (Win32 Error: {err}).")
         except Exception as e:
             print(f"Error registering global hotkey ID {hk_id}: {e}")
@@ -668,6 +662,8 @@ class MainFrame(wx.Frame):
 
     def _select_tab_and_focus(self, tab_index, speak=False):
         """Switches to a tab and focuses its primary control."""
+        if not self or not getattr(self, 'notebook', None):
+            return
         selection_changed = (self.notebook.GetSelection() != tab_index)
         if selection_changed:
             self.notebook.SetSelection(tab_index)
@@ -743,6 +739,10 @@ class MainFrame(wx.Frame):
     def apply_theme(self):
         theme_name = self.settings.get("theme", constants.DEFAULT_THEME)
         ThemeManager.apply(self, theme_name)
+        if getattr(self, 'ytdl_dialog', None):
+            ThemeManager.apply(self.ytdl_dialog, theme_name)
+        if getattr(self, 'video_frame', None):
+            ThemeManager.apply(self.video_frame, theme_name)
 
     def setup_taskbar_icon(self):
         if not feature_manager.is_feature_enabled(self.settings, feature_manager.FEATURE_SYSTEM_TRAY):
@@ -788,8 +788,20 @@ class MainFrame(wx.Frame):
         if not feature_manager.is_feature_enabled(self.settings, feature_manager.FEATURE_RADIO_MODE):
             return
         next_track = self.youtube_panel.get_next_radio_track(last_played_url)
-        if next_track: self.request_audio_play(next_track['url'], next_track['title'], next_track['uploader'], is_radio=True)
-        else: nvda.speak(_("Radio finished or could not find more songs."))
+        if next_track == "REFILLING":
+            return
+        if next_track and isinstance(next_track, dict):
+            self.request_audio_play(
+                next_track['url'],
+                next_track.get('title'),
+                next_track.get('uploader'),
+                is_radio=True,
+                upload_date=next_track.get('upload_date'),
+                media_source=next_track.get('source', 'youtube'),
+                duration=next_track.get('duration'),
+            )
+        else:
+            nvda.speak(_("Radio finished or could not find more songs."))
 
     def request_lyrics_fetch(self, title, artist):
         if not feature_manager.is_feature_enabled(self.settings, feature_manager.FEATURE_AUTO_LYRICS):
@@ -809,8 +821,54 @@ class MainFrame(wx.Frame):
             "duration": duration
         })
         self.settings["play_history"] = history[-constants.MAX_PLAY_HISTORY_ITEMS:]
+        self.save_settings()
         if self.history_panel:
             self.history_panel.refresh_list()
+
+    def update_play_history_metadata(self, url, title=None, uploader=None, duration=None, upload_date=None):
+        """Backfills real title, uploader, duration, and upload_date for Direct Link or incomplete history items."""
+        if not url:
+            return
+        history = self.settings.get("play_history", [])
+        changed = False
+        for item in reversed(history):
+            if not isinstance(item, dict) or item.get('url') != url:
+                continue
+            if title and item.get('title') in (None, "", _("Direct Link"), "Direct Link"):
+                item['title'] = title
+                changed = True
+            if uploader and item.get('uploader') in (None, "", "YouTube", _("YouTube"), "Unknown", _("Unknown")):
+                item['uploader'] = uploader
+                changed = True
+            if duration and not item.get('duration'):
+                item['duration'] = duration
+                changed = True
+            if upload_date and not item.get('upload_date'):
+                item['upload_date'] = upload_date
+                changed = True
+            break
+        if changed:
+            self.save_settings()
+            if getattr(self, 'history_panel', None):
+                self.history_panel.refresh_list()
+
+    def record_listening_seconds(self, seconds, is_music=True):
+        """Accumulates actual elapsed playback seconds for StatsPanel."""
+        try:
+            secs = float(seconds)
+        except (TypeError, ValueError):
+            return
+        if secs <= 0:
+            return
+        stats = self.settings.setdefault("listening_stats", {"total_seconds": 0.0, "music_seconds": 0.0, "video_seconds": 0.0})
+        if not isinstance(stats, dict):
+            stats = {"total_seconds": 0.0, "music_seconds": 0.0, "video_seconds": 0.0}
+            self.settings["listening_stats"] = stats
+        stats["total_seconds"] = float(stats.get("total_seconds", 0.0)) + secs
+        if is_music:
+            stats["music_seconds"] = float(stats.get("music_seconds", 0.0)) + secs
+        else:
+            stats["video_seconds"] = float(stats.get("video_seconds", 0.0)) + secs
 
     def request_audio_play_direct_link(self, url):
         """Plays a direct YouTube video link pasted into search or clipboard."""
@@ -831,6 +889,7 @@ class MainFrame(wx.Frame):
             sizer.Add(self.ytdl_panel, 1, wx.EXPAND)
             self.ytdl_dialog.SetSizer(sizer)
             self.ytdl_dialog.Bind(wx.EVT_CLOSE, self.on_ytdl_close)
+            ThemeManager.apply(self.ytdl_dialog, self.settings.get("theme", constants.DEFAULT_THEME))
             self.ytdl_dialog.Show()
         else:
             if initial_urls: self.ytdl_panel.on_add_url(url=initial_urls)
@@ -848,6 +907,7 @@ class MainFrame(wx.Frame):
                 return
         self.ytdl_dialog.Destroy()
         self.ytdl_dialog = None
+        self.ytdl_panel = None
 
     def toggle_favorite(self):
         """Toggles the currently loaded audio track in or out of favorites."""
@@ -880,6 +940,9 @@ class MainFrame(wx.Frame):
         self.save_settings()
         if self.favorites_panel:
             self.favorites_panel.refresh_list()
+        player = getattr(self, 'audio_player_panel', None)
+        if player and getattr(player, 'video_url', None) == track_info.get('url'):
+            player.update_favorite_button(True)
         nvda.speak(_("Added to favorites: {}").format(track_info.get('title')))
         utils.play_sound(self.settings, "bookmark_added")
 
@@ -895,12 +958,17 @@ class MainFrame(wx.Frame):
             settings_manager.save_settings(self.settings)
             if self.favorites_panel:
                 self.favorites_panel.refresh_list()
+            player = getattr(self, 'audio_player_panel', None)
+            if player and getattr(player, 'video_url', None) == url:
+                player.update_favorite_button(False)
             return True
         return False
 
     def save_settings(self): settings_manager.save_settings(self.settings)
 
     def check_for_updates_and_show_whats_new(self):
+        if not self:
+            return
         last_version_str = self.settings.get("last_run_version")
         current_version_str = constants.APP_VERSION
         if not last_version_str:
@@ -920,6 +988,8 @@ class MainFrame(wx.Frame):
 
     def on_check_updates(self, event=None, silent=False):
         """Checks for a newer Tunevia version cleanly without exposing backend infrastructure."""
+        if not self:
+            return
         if getattr(self, "_checking_updates", False):
             if not silent:
                 nvda.speak(_("Getting updates..."))
@@ -931,7 +1001,8 @@ class MainFrame(wx.Frame):
         def _worker():
             import updater
             res = updater.check_for_update(constants.APP_VERSION)
-            wx.CallAfter(self._handle_update_check_result, res, silent)
+            if wx.GetApp() is not None:
+                wx.CallAfter(self._handle_update_check_result, res, silent)
 
         threading.Thread(target=_worker, daemon=True, name="AppUpdateCheckThread").start()
 
@@ -976,53 +1047,78 @@ class MainFrame(wx.Frame):
             return
 
         cancel_evt = threading.Event()
+        active_closer = [None]
+        download_result = [False, ""]
         dlg = UpdateDownloadDialog(self, ver)
         dlg.cancel_event = cancel_evt
+
+        def _set_closer(fn):
+            active_closer[0] = fn
+
+        def _on_cancel_now():
+            closer = active_closer[0]
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+
+        dlg.on_cancel_cb = _on_cancel_now
+
+        def _safe_update_progress(pct):
+            if dlg and not dlg.IsBeingDeleted():
+                dlg.update_progress(pct)
 
         def _download_worker():
             ok, payload = updater.download_and_verify_update(
                 dl_url,
                 asset_name,
                 tempfile.gettempdir(),
-                progress_cb=lambda p: wx.CallAfter(dlg.update_progress, p) if dlg else None,
+                progress_cb=lambda p: wx.CallAfter(_safe_update_progress, p) if wx.GetApp() else None,
                 cancel_event=cancel_evt,
                 sha256_url=sha_url,
+                cancel_closer=_set_closer,
             )
+            download_result[0] = ok
+            download_result[1] = payload
 
-            def _finish():
-                if dlg:
+            def _end_modal():
+                if dlg and not dlg.IsBeingDeleted() and dlg.IsModal():
                     dlg.EndModal(wx.ID_OK if ok else wx.ID_CANCEL)
-                if not self:
-                    return
-                if not ok:
-                    if not cancel_evt.is_set():
-                        nvda.speak(payload, constants.NVDA_VERBOSITY_DEFAULT)
-                        utils.show_error_dialog(self, payload, _("Update Error"))
-                    else:
-                        nvda.speak(_("Update cancelled."))
-                    return
 
-                if getattr(sys, "frozen", False):
-                    app_dir = os.path.dirname(os.path.abspath(sys.executable))
-                    started, install_msg = updater.launch_frozen_update_installer(
-                        payload, app_dir, exe_name=os.path.basename(sys.executable)
-                    )
-                    if started:
-                        nvda.speak(install_msg, constants.NVDA_VERBOSITY_DEFAULT)
-                        utils.show_message_dialog(self, install_msg, _("Installing Update"), wx.OK | wx.ICON_INFORMATION)
-                        self.Close()
-                    else:
-                        utils.show_error_dialog(self, install_msg, _("Update Error"))
-                else:
-                    msg = _("Update package downloaded cleanly to your temporary folder:\n{}").format(payload)
-                    nvda.speak(_("Update downloaded."), constants.NVDA_VERBOSITY_DEFAULT)
-                    utils.show_message_dialog(self, msg, _("Download Complete"), wx.OK | wx.ICON_INFORMATION)
-
-            wx.CallAfter(_finish)
+            if wx.GetApp():
+                wx.CallAfter(_end_modal)
 
         threading.Thread(target=_download_worker, daemon=True, name="AppUpdateDownloadThread").start()
         dlg.ShowModal()
         dlg.Destroy()
+
+        if not self:
+            return
+        ok, payload = download_result
+        if not ok:
+            if not cancel_evt.is_set() and payload:
+                nvda.speak(payload, constants.NVDA_VERBOSITY_DEFAULT)
+                utils.show_error_dialog(self, payload, _("Update Error"))
+            else:
+                nvda.speak(_("Update cancelled."))
+            return
+
+        if getattr(sys, "frozen", False):
+            app_dir = os.path.dirname(os.path.abspath(sys.executable))
+            started, install_msg = updater.launch_frozen_update_installer(
+                payload, app_dir, exe_name=os.path.basename(sys.executable)
+            )
+            if started:
+                nvda.speak(install_msg, constants.NVDA_VERBOSITY_DEFAULT)
+                wx.MessageBox(install_msg, _("Installing Update"), wx.OK | wx.ICON_INFORMATION | wx.CENTRE, self)
+                self.Close()
+            else:
+                utils.show_error_dialog(self, install_msg, _("Update Error"))
+        else:
+            msg = _("Update package downloaded cleanly to your temporary folder:\n{}").format(payload)
+            nvda.speak(_("Update downloaded."), constants.NVDA_VERBOSITY_DEFAULT)
+            utils.show_message_dialog(self, msg, _("Download Complete"), wx.OK | wx.ICON_INFORMATION)
 
     def show_whats_new_dialog(self, force=False):
         current_lang = self.settings.get("language", constants.DEFAULT_PREFERRED_LANGUAGE)
@@ -1045,46 +1141,58 @@ class MainFrame(wx.Frame):
             except Exception as e: content = _("Error reading changelog: {}").format(e)
         with WhatsNewDialog(self, content) as dlg: dlg.ShowModal()
 
-    def on_clipboard_check_timer(self, event):
-        if not self.settings.get("monitor_clipboard_for_urls", False):
-            return
-        if wx.TheClipboard.IsOpened():
-            return
-
-        text_data = ""
-        if wx.TheClipboard.Open():
+    def _read_clipboard_text_safe(self):
+        """Safely read plain Unicode text from the system clipboard without locking or throwing."""
+        try:
+            if not wx.TheClipboard.Open():
+                return ""
             try:
-                if wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_TEXT)):
-                    data_object = wx.TextDataObject()
-                    if wx.TheClipboard.GetData(data_object):
-                        text_data = data_object.GetText().strip()
+                for fmt in (wx.DF_UNICODETEXT, wx.DF_TEXT):
+                    if wx.TheClipboard.IsSupported(fmt):
+                        data = wx.TextDataObject()
+                        if wx.TheClipboard.GetData(data):
+                            return (data.GetText() or "").strip()
             finally:
                 wx.TheClipboard.Close()
+        except Exception:
+            pass
+        return ""
 
+    def on_clipboard_check_timer(self, event):
+        if getattr(self, '_clipboard_dialog_open', False):
+            return
+        if not self.settings.get("monitor_clipboard_for_urls", False):
+            return
+        if not feature_manager.is_feature_enabled(self.settings, feature_manager.FEATURE_CLIPBOARD_DETECTION):
+            return
+
+        text_data = self._read_clipboard_text_safe()
         if text_data and text_data != self.last_clipboard_url:
             youtube_link_pattern = re.compile(r'https?://(?:www\.|m\.|music\.)?(?:youtube\.com/(?:watch\?v=|shorts/|live/|embed/|playlist\?list=)|youtu\.be/)([a-zA-Z0-9_-]+)(?:[?&][^\s]*)?')
             match = youtube_link_pattern.search(text_data)
             if match:
                 self.last_clipboard_url = text_data
                 url = match.group(0)
-                
-                # Bring window to front to show dialog
-                if self.IsIconized():
-                    self.Iconize(False)
-                if not self.IsShown():
-                    self.Show()
-                self.Raise()
+                self._clipboard_dialog_open = True
+                try:
+                    # Bring window to front to show dialog
+                    if self.IsIconized():
+                        self.Iconize(False)
+                    if not self.IsShown():
+                        self.Show()
+                    self.Raise()
 
-                with wx.MessageDialog(self, _("A YouTube URL has been detected in your clipboard:\n\n{url}\n\nWhat would you like to do?").format(url=url), _("YouTube URL Detected"), wx.YES_NO | wx.CANCEL | wx.ICON_QUESTION) as dlg:
-                    dlg.SetYesNoCancelLabels(_("&Play"), _("&Download"), _("&Cancel"))
-                    utils.play_sound(self.settings, "confirm_prompt")
-                    result = dlg.ShowModal()
+                    with wx.MessageDialog(self, _("A YouTube URL has been detected in your clipboard:\n\n{url}\n\nWhat would you like to do?").format(url=url), _("YouTube URL Detected"), wx.YES_NO | wx.CANCEL | wx.ICON_QUESTION) as dlg:
+                        dlg.SetYesNoCancelLabels(_("&Play"), _("&Download"), _("&Cancel"))
+                        utils.play_sound(self.settings, "confirm_prompt")
+                        result = dlg.ShowModal()
 
-                    if result == wx.ID_YES:
-                        self.request_audio_play(url)
-                    elif result == wx.ID_NO:
-                        self.show_ytdl_panel(initial_urls=[url])
-                    # On Cancel, do nothing.
+                        if result == wx.ID_YES:
+                            self.request_audio_play(url)
+                        elif result == wx.ID_NO:
+                            self.show_ytdl_panel(initial_urls=[url])
+                finally:
+                    self._clipboard_dialog_open = False
 
     def on_change_language(self, event):
         current_lang = self.settings.get("language", constants.DEFAULT_PREFERRED_LANGUAGE)
@@ -1106,6 +1214,11 @@ class MainFrame(wx.Frame):
                 self.settings["sound_effects_volume"] = new_sfx_vol
                 self.settings["sound_effects_enabled"] = new_sfx_enabled
                 self.settings["master_volume"] = new_sfx_vol
+                feature_manager.set_feature_enabled(self.settings, feature_manager.FEATURE_SOUND_EFFECTS, bool(new_sfx_enabled))
+                if getattr(self, 'settings_panel', None) and getattr(self.settings_panel, 'fm_checkboxes', None):
+                    cb = self.settings_panel.fm_checkboxes.get(feature_manager.FEATURE_SOUND_EFFECTS)
+                    if cb:
+                        cb.SetValue(bool(new_sfx_enabled))
                 self.save_settings()
 
     def on_customize_shortcuts(self, event):
@@ -1129,6 +1242,7 @@ if __name__ == '__main__':
     try:
         print("Loading settings...")
         settings = settings_manager.load_settings()
+        nvda.refresh_settings_cache(settings)
 
         print("Initializing translation...")
         translation_manager.set_language(settings.get("language"), settings=settings)

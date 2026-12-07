@@ -23,13 +23,19 @@ class LyricsSearchPanel(wx.Panel):
     def __init__(self, parent, main_frame):
         super().__init__(parent)
         self.main_frame = main_frame
-        self.token = os.environ.get("GENIUS_API_TOKEN", "Sw9rbVa7sj1NEP3FB_X7RijVcp11vJhJfrSY1hL5uscyYbt3JmDpNesFVd52xO9d")
-        if self.token == "Sw9rbVa7sj1NEP3FB_X7RijVcp11vJhJfrSY1hL5uscyYbt3JmDpNesFVd52xO9d":
-            print("Warning: Using default placeholder Genius API token. Please set GENIUS_API_TOKEN environment variable or replace in code.")
+        settings = getattr(main_frame, 'settings', {}) if main_frame else {}
+        self.token = (
+            os.environ.get("GENIUS_ACCESS_TOKEN")
+            or os.environ.get("GENIUS_API_TOKEN")
+            or (settings.get("genius_access_token") if isinstance(settings, dict) else "")
+            or (settings.get("genius_api_token") if isinstance(settings, dict) else "")
+            or ""
+        )
 
         self.genius = None
         self.lyrics_cache = None
         self.search_in_progress = False
+        self._search_request_id = 0
         self.current_artist = ""
         self.current_title = ""
 
@@ -44,7 +50,7 @@ class LyricsSearchPanel(wx.Panel):
     def _initialize_genius(self):
         """Initializes the lyricsgenius library instance."""
         global lyricsgenius, LYRICSGENIUS_ENABLED
-        if not LYRICSGENIUS_ENABLED:
+        if not LYRICSGENIUS_ENABLED or not self.token:
             self.genius = None
             return
         try:
@@ -127,7 +133,7 @@ class LyricsSearchPanel(wx.Panel):
         """Updates all translatable text on the panel."""
         self.label_judul.SetLabel(_("Song Title:"))
         self.tc_judul.SetName(_("Song Title"))
-        self.tc_judul.SetToolTip(_("Enter the title of the song. (Ctrl+T to focus)."))
+        self.tc_judul.SetToolTip(_("Enter the title of the song."))
         self.label_artis.SetLabel(_("Artist Name:"))
         self.tc_artis.SetName(_("Artist Name"))
         self.tc_artis.SetToolTip(_("Enter the artist of the song."))
@@ -166,6 +172,8 @@ class LyricsSearchPanel(wx.Panel):
         event.Skip()
 
     def display_lyrics_message(self, message=None):
+        if not self:
+            return
         if message is None:
             message = _("No lyrics loaded. Please search for a song.")
         self.display_area.SetValue(message)
@@ -239,16 +247,15 @@ class LyricsSearchPanel(wx.Panel):
         self.display_area.SetValue(_("Searching lyrics..."))
         self.button_cari.Disable()
         self.search_in_progress = True
+        self._search_request_id += 1
+        req_id = self._search_request_id
         nvda.speak(_("Searching lyrics..."))
         wx.BeginBusyCursor()
-        threading.Thread(target=self.perform_search, args=(artis, judul, no_artist, False), daemon=True).start()
+        threading.Thread(target=self.perform_search, args=(artis, judul, no_artist, False, req_id), daemon=True).start()
 
     def search_lyrics_auto(self, title, artist):
         if (not LYRICSGENIUS_ENABLED and not self.genius) or not title or not artist:
             print("Auto-fetch: Genius not ready or missing title/artist.")
-            return
-        if self.search_in_progress:
-            print("Auto-fetch: Search already in progress, skipping.")
             return
 
         title = utils.clean_title_for_lyrics(title)
@@ -263,10 +270,17 @@ class LyricsSearchPanel(wx.Panel):
         self.display_area.SetValue(_("Auto-fetching lyrics..."))
         self.button_cari.Disable()
         self.search_in_progress = True
+        self._search_request_id += 1
+        req_id = self._search_request_id
         nvda.speak(_("Auto-fetching lyrics..."))
-        threading.Thread(target=self.perform_search, args=(artist, title, False, True), daemon=True).start()
+        threading.Thread(target=self.perform_search, args=(artist, title, False, True, req_id), daemon=True).start()
 
-    def perform_search(self, artist, title, no_artist, is_auto=False):
+    def _safe_show_dialog(self, fn, msg, title, *args, req_id=None):
+        if not self or (req_id is not None and req_id != self._search_request_id):
+            return
+        fn(self, msg, title, *args)
+
+    def perform_search(self, artist, title, no_artist, is_auto=False, req_id=None):
         import requests
         error_message = None
         results = None
@@ -277,52 +291,66 @@ class LyricsSearchPanel(wx.Panel):
 
             genius = self.get_genius()
             if not genius:
-                raise RuntimeError(_("Lyrics component not initialized."))
+                raise RuntimeError(_("Lyrics search requires a Genius access token (set GENIUS_ACCESS_TOKEN)."))
+
+            if req_id is not None and req_id != self._search_request_id:
+                return
 
             if no_artist and not is_auto:
                 response = genius.search_songs(title, per_page=15)
                 results = response.get('hits', []) if response else []
                 results = self._remove_duplicate_results(results)
+                if req_id is not None and req_id != self._search_request_id:
+                    return
                 if results:
-                    wx.CallAfter(self.show_search_results_dialog, results)
+                    wx.CallAfter(self.show_search_results_dialog, results, req_id)
                     return
                 else:
                     error_message = _("Song lyrics not found.")
             else:
                 lyrics = self._fetch_lyrics_direct(artist, title)
+                if req_id is not None and req_id != self._search_request_id:
+                    return
                 if lyrics:
                     speak_msg = _("Auto-fetch complete.") if is_auto else _("Lyrics search complete.")
                     nvda.speak(speak_msg)
-                    wx.CallAfter(self.update_ui, lyrics, artist, title)
+                    wx.CallAfter(self.update_ui, lyrics, artist, title, req_id)
                 else:
                     error_message = _("Auto-fetch: Lyrics not found.") if is_auto else _("Song lyrics not found.")
 
             if error_message:
-                wx.CallAfter(self.handle_error, error_message)
+                if req_id is not None and req_id != self._search_request_id:
+                    return
+                wx.CallAfter(self.handle_error, error_message, req_id)
                 if not is_auto:
-                    wx.CallAfter(lambda: utils.show_message_dialog(self, error_message, _("Not Found"), wx.OK | wx.ICON_INFORMATION))
+                    wx.CallAfter(self._safe_show_dialog, utils.show_message_dialog, error_message, _("Not Found"), wx.OK | wx.ICON_INFORMATION, req_id=req_id)
                 else:
                     nvda.speak(error_message)
 
         except requests.exceptions.ConnectionError as e:
             error_message = _("Internet connection error: ") + str(e)
-            wx.CallAfter(self.handle_error, error_message)
-            if not is_auto: wx.CallAfter(lambda: utils.show_error_dialog(self, error_message, _("Connection Error")))
+            if req_id is None or req_id == self._search_request_id:
+                wx.CallAfter(self.handle_error, error_message, req_id)
+                if not is_auto: wx.CallAfter(self._safe_show_dialog, utils.show_error_dialog, error_message, _("Connection Error"), req_id=req_id)
         except requests.exceptions.Timeout:
             error_message = _("Lyrics search timed out.")
-            wx.CallAfter(self.handle_error, error_message)
-            if not is_auto: wx.CallAfter(lambda: utils.show_error_dialog(self, error_message, _("Timeout")))
+            if req_id is None or req_id == self._search_request_id:
+                wx.CallAfter(self.handle_error, error_message, req_id)
+                if not is_auto: wx.CallAfter(self._safe_show_dialog, utils.show_error_dialog, error_message, _("Timeout"), req_id=req_id)
         except Exception as e:
             error_message = _("An error occurred: ") + str(e)
             print(f"Unexpected lyrics search error: {e}")
-            wx.CallAfter(self.handle_error, error_message)
-            if not is_auto: wx.CallAfter(lambda: utils.show_error_dialog(self, error_message, _("Lyrics Search Error")))
+            if req_id is None or req_id == self._search_request_id:
+                wx.CallAfter(self.handle_error, error_message, req_id)
+                if not is_auto: wx.CallAfter(self._safe_show_dialog, utils.show_error_dialog, error_message, _("Lyrics Search Error"), req_id=req_id)
         finally:
             if not results:
-                wx.CallAfter(self.finalize_search)
+                wx.CallAfter(self.finalize_search, req_id)
 
-    def finalize_search(self):
+    def finalize_search(self, req_id=None):
         if not self:
+            return
+        if req_id is not None and req_id != self._search_request_id:
             return
         self.search_in_progress = False
         if LYRICSGENIUS_ENABLED or self.genius:
@@ -330,12 +358,16 @@ class LyricsSearchPanel(wx.Panel):
         if wx.IsBusy():
             wx.EndBusyCursor()
 
-    def show_search_results_dialog(self, results):
+    def show_search_results_dialog(self, results, req_id=None):
+        if not self or (req_id is not None and req_id != self._search_request_id):
+            return
         top_level_window = wx.GetApp().GetTopWindow()
         with SearchResultsDialog(top_level_window, _("Lyrics Search Results"), results) as dlg:
             result_code = dlg.ShowModal()
             selected_result_data = dlg.GetSelectedResult()
 
+        if not self:
+            return
         if result_code == wx.ID_OK and selected_result_data:
             try:
                 result_details = selected_result_data.get("result", {})
@@ -348,23 +380,23 @@ class LyricsSearchPanel(wx.Panel):
                     self.cb_no_artist.SetValue(False)
                     self.tc_artis.Enable(True)
                     wx.CallAfter(wx.BeginBusyCursor)
-                    wx.CallAfter(self.display_area.SetValue, _("Fetching lyrics for '{}'...").format(song_title))
+                    wx.CallAfter(lambda s=song_title: self.display_area.SetValue(_("Fetching lyrics for '{}'...").format(s)) if self else None)
                     nvda.speak(_("Fetching lyrics for '{}'...").format(song_title))
-                    threading.Thread(target=self._fetch_selected_lyrics, args=(artist_name, song_title), daemon=True).start()
+                    threading.Thread(target=self._fetch_selected_lyrics, args=(artist_name, song_title, req_id), daemon=True).start()
                     return
                 else:
                     raise KeyError(_("Missing artist name or song title in selected result."))
             except KeyError as e:
-                wx.CallAfter(self.handle_error, _("Error processing selected result: {}").format(e))
-                wx.CallAfter(self.finalize_search)
+                wx.CallAfter(self.handle_error, _("Error processing selected result: {}").format(e), req_id)
+                wx.CallAfter(self.finalize_search, req_id)
             except Exception as e:
-                wx.CallAfter(self.handle_error, _("An error occurred: ") + str(e))
-                wx.CallAfter(self.finalize_search)
+                wx.CallAfter(self.handle_error, _("An error occurred: ") + str(e), req_id)
+                wx.CallAfter(self.finalize_search, req_id)
         else:
             wx.CallAfter(self.display_lyrics_message)
-            wx.CallAfter(self.finalize_search)
+            wx.CallAfter(self.finalize_search, req_id)
 
-    def _fetch_selected_lyrics(self, artist, title):
+    def _fetch_selected_lyrics(self, artist, title, req_id=None):
         import requests
         lyrics = None
         error_message = None
@@ -372,31 +404,36 @@ class LyricsSearchPanel(wx.Panel):
             if not utils.is_internet_available():
                 raise requests.exceptions.ConnectionError(_("No internet connection detected."))
             lyrics = self._fetch_lyrics_direct(artist, title)
+            if req_id is not None and req_id != self._search_request_id:
+                return
             if lyrics:
                 nvda.speak(_("Lyrics search complete."))
-                wx.CallAfter(self.update_ui, lyrics, artist, title)
+                wx.CallAfter(self.update_ui, lyrics, artist, title, req_id)
             else:
                 error_message = _("Song lyrics not found.")
-                wx.CallAfter(self.handle_error, error_message)
-                wx.CallAfter(lambda: utils.show_message_dialog(self, error_message, _("Not Found"), wx.OK | wx.ICON_INFORMATION))
+                wx.CallAfter(self.handle_error, error_message, req_id)
+                wx.CallAfter(self._safe_show_dialog, utils.show_message_dialog, error_message, _("Not Found"), wx.OK | wx.ICON_INFORMATION, req_id=req_id)
         except requests.exceptions.ConnectionError as e:
             error_message = _("Internet connection error: ") + str(e)
-            wx.CallAfter(self.handle_error, error_message)
-            wx.CallAfter(lambda: utils.show_error_dialog(self, error_message, _("Connection Error")))
+            if req_id is None or req_id == self._search_request_id:
+                wx.CallAfter(self.handle_error, error_message, req_id)
+                wx.CallAfter(self._safe_show_dialog, utils.show_error_dialog, error_message, _("Connection Error"), req_id=req_id)
         except requests.exceptions.Timeout:
             error_message = _("Lyrics fetch timed out.")
-            wx.CallAfter(self.handle_error, error_message)
-            wx.CallAfter(lambda: utils.show_error_dialog(self, error_message, _("Timeout")))
+            if req_id is None or req_id == self._search_request_id:
+                wx.CallAfter(self.handle_error, error_message, req_id)
+                wx.CallAfter(self._safe_show_dialog, utils.show_error_dialog, error_message, _("Timeout"), req_id=req_id)
         except Exception as e:
             error_message = _("An error occurred: ") + str(e)
             print(f"Unexpected lyrics fetch error: {e}")
-            wx.CallAfter(self.handle_error, error_message)
-            wx.CallAfter(lambda: utils.show_error_dialog(self, error_message, _("Lyrics Fetch Error")))
+            if req_id is None or req_id == self._search_request_id:
+                wx.CallAfter(self.handle_error, error_message, req_id)
+                wx.CallAfter(self._safe_show_dialog, utils.show_error_dialog, error_message, _("Lyrics Fetch Error"), req_id=req_id)
         finally:
-            wx.CallAfter(self.finalize_search)
+            wx.CallAfter(self.finalize_search, req_id)
 
-    def update_ui(self, lyrics, artist, title):
-        if not self:
+    def update_ui(self, lyrics, artist, title, req_id=None):
+        if not self or (req_id is not None and req_id != self._search_request_id):
             return
         self.lyrics_cache = lyrics
         self.current_artist = artist
@@ -406,8 +443,8 @@ class LyricsSearchPanel(wx.Panel):
         has_save = feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_SAVE_LYRICS)
         self.button_save.Enable(has_save)
 
-    def handle_error(self, error_message):
-        if not self:
+    def handle_error(self, error_message, req_id=None):
+        if not self or (req_id is not None and req_id != self._search_request_id):
             return
         self.lyrics_cache = None
         self.current_artist = ""
@@ -435,11 +472,10 @@ class LyricsSearchPanel(wx.Panel):
 
     def _clean_lyrics(self, lyrics):
         if not lyrics: return ""
-        import re
-        lyrics = re.sub(r"^\d*\s*Contributors?.*? Lyrics", "", lyrics, flags=re.IGNORECASE | re.DOTALL)
+        lyrics = re.sub(r"^\d*\s*Contributors?[^\n]*?Lyrics\s*", "", lyrics, flags=re.IGNORECASE)
         lyrics = re.sub(r"\[.*?\]", "", lyrics)
         lyrics = re.sub(r"\d+Embed$", "", lyrics.strip(), flags=re.IGNORECASE)
-        lyrics = re.sub(r"You might also like.*$", "", lyrics.strip(), flags=re.IGNORECASE | re.DOTALL)
+        lyrics = re.sub(r"(?i)\bYou might also like\b", "", lyrics)
         lyrics = "\n".join([line.strip() for line in lyrics.splitlines() if line.strip()])
         return lyrics
 

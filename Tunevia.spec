@@ -26,7 +26,7 @@ datas = [
     ('libs', 'libs'),
     ('sound', 'sound'),
     ('locales', 'locales'),
-] + ytm_datas + cert_datas + ytdlp_datas + genius_datas + bs4_datas + soup_datas
+] + ([('app.ico', '.')] if __import__('os').path.exists('app.ico') else []) + ytm_datas + cert_datas + ytdlp_datas + genius_datas + bs4_datas + soup_datas
 
 binaries = ytm_binaries + cert_binaries + ytdlp_binaries + genius_binaries + bs4_binaries + soup_binaries
 
@@ -73,6 +73,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name='Tunevia',
+    icon='app.ico' if __import__('os').path.exists('app.ico') else None,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

@@ -28,18 +28,10 @@ _stream_url_cache = {}
 _stream_cache_lock = threading.Lock()
 _prefetch_events = {}
 _prefetch_lock = threading.Lock()
-_ydl_local = threading.local()
 
-def _get_thread_ydl(ydl_opts):
-    global _ydl_local
-    inst = getattr(_ydl_local, 'instance', None)
-    if inst is None:
-        import yt_dlp
-        inst = yt_dlp.YoutubeDL(ydl_opts)
-        _ydl_local.instance = inst
-    else:
-        inst.params.update(ydl_opts)
-    return inst
+def _create_ydl(ydl_opts):
+    import yt_dlp
+    return yt_dlp.YoutubeDL(ydl_opts)
 
 def _get_vlc_path():
     """Determines the path to the bundled VLC plugins directory."""
@@ -75,6 +67,13 @@ class AudioPlayerPanel(wx.Panel):
         self._using_dsp_output = False
         self._dsp_backend_failed = False
         self._dsp_callbacks = None
+        self._swap_lock = threading.Lock()
+        self._active_audio_token = 0
+        self._staging_generation = 0
+        self._staging_player = None
+        self._staging_callbacks = None
+        self._staging_events = None
+        self._staging_timeout_timer = None
 
         # Audiophile & Blind-First Playback Enhancements
         self.is_local_file = False
@@ -85,6 +84,8 @@ class AudioPlayerPanel(wx.Panel):
         self._sleep_timer_minutes = 0
         self._sleep_end_time = None
         self._sleep_at_track_end = False
+        self._sleep_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._on_sleep_timer, self._sleep_timer)
 
         # Track Information
         self.video_url = None
@@ -133,6 +134,11 @@ class AudioPlayerPanel(wx.Panel):
         self.sponsor_segments = []
         self._skipped_sponsor_segments = set()
         self._is_refreshing_signed_url = False
+        self._last_url_refresh_attempt = 0.0
+        self._loaded_from_cache = False
+        self._cache_retry_attempted = False
+        self._listening_tick_accum_s = 0.0
+        self._last_listen_tick_time = None
 
         # UI elements
         self.volume_box = None
@@ -578,6 +584,7 @@ class AudioPlayerPanel(wx.Panel):
 
     def load_and_play(self, video_url, video_title, video_uploader, index=None, is_radio=False, upload_date=None):
         if not VLC_ENABLED: return
+        self._abort_staging_swap()
         self.stop_playback(silent=True)
         self.is_local_file = False
         self.local_file_path = None
@@ -593,6 +600,11 @@ class AudioPlayerPanel(wx.Panel):
         self._stream_recovery_count = 0
         self._is_recovering = False
         self._is_seeking = False
+        self._loaded_from_cache = False
+        self._cache_retry_attempted = False
+        self._last_url_refresh_attempt = 0.0
+        self._listening_tick_accum_s = 0.0
+        self._last_listen_tick_time = None
         self.upload_date = upload_date
         self.available_audio_tracks = []
         self.current_audio_format_id = None
@@ -619,10 +631,12 @@ class AudioPlayerPanel(wx.Panel):
         if vid and self.main_frame.settings.get("enable_sponsorblock", True):
             self.fetch_sponsorblock_segments(vid)
 
-        # TurboStream Instant Cache Hit Check:
-        cached_info = self.get_cached_stream_info(video_url)
+        # TurboStream Instant Cache Hit Check (skip audio-only cache when video window is open):
+        video_open = bool(self.main_frame and getattr(self.main_frame, 'video_frame', None))
+        cached_info = None if video_open else self.get_cached_stream_info(video_url)
         if cached_info and cached_info.get('audio_url'):
             print(f"[TurboStream] Instant cache hit for {video_url}! Starting playback immediately.")
+            self._loaded_from_cache = True
             self.audio_url = cached_info['audio_url']
             self.current_audio_format_id = cached_info.get('current_format_id')
             self.current_stream_meta = dict(cached_info.get('stream_meta') or {})
@@ -646,6 +660,13 @@ class AudioPlayerPanel(wx.Panel):
         self.update_status(_("Loading audio stream..."))
         self._fetch_audio_info_and_url(request_id)
 
+    def invalidate_cached_stream(self, video_url):
+        """Removes a broken/expired stream URL from TurboStream cache."""
+        if not video_url:
+            return
+        with _stream_cache_lock:
+            _stream_url_cache.pop(video_url, None)
+
     def get_cached_stream_info(self, video_url):
         if not video_url: return None
         need_lossless = self._is_lossless_active()
@@ -664,12 +685,16 @@ class AudioPlayerPanel(wx.Panel):
         if not video_url or not stream_data: return
         slim_formats = []
         for f in stream_data.get('formats') or []:
-            if f.get('acodec') != 'none' and f.get('format_id'):
+            if f.get('acodec') not in (None, '', 'none') and f.get('format_id'):
                 slim_formats.append({
                     'format_id': f.get('format_id'),
                     'acodec': f.get('acodec'),
+                    'vcodec': f.get('vcodec'),
+                    'ext': f.get('ext'),
                     'language': f.get('language'),
+                    'language_preference': f.get('language_preference'),
                     'format_note': f.get('format_note'),
+                    'audio_channels': f.get('audio_channels'),
                     'abr': f.get('abr'),
                     'asr': f.get('asr'),
                     'url': f.get('url'),
@@ -688,6 +713,7 @@ class AudioPlayerPanel(wx.Panel):
                 'lossless_mode': bool(stream_data.get('lossless_mode', self._is_lossless_active())),
                 'title': stream_data.get('title'),
                 'uploader': stream_data.get('uploader'),
+                'duration': stream_data.get('duration'),
                 'expires_at': time.time() + _STREAM_CACHE_TTL,
             }
 
@@ -710,12 +736,11 @@ class AudioPlayerPanel(wx.Panel):
 
         def _prefetch_worker():
             try:
-                import yt_dlp
                 fast_ydl_opts = self._get_base_ydl_opts()
                 pref_lang = self.main_frame.settings.get("preferred_audio_language", "").lower().strip()
                 fast_ydl_opts['format'] = self._get_audio_format_selector(pref_lang)
-                ydl = self._get_shared_ydl(fast_ydl_opts)
-                info = ydl.extract_info(video_url, download=False)
+                with self._get_shared_ydl(fast_ydl_opts) as ydl:
+                    info = ydl.extract_info(video_url, download=False)
                 if info:
                     audio_url, fmt_id = self._pick_audio_stream(info)
                     if audio_url:
@@ -729,6 +754,7 @@ class AudioPlayerPanel(wx.Panel):
                             'lossless_mode': self._is_lossless_active(),
                             'title': info.get('title'),
                             'uploader': info.get('uploader') or info.get('channel'),
+                            'duration': info.get('duration'),
                         })
                         print(f"[TurboStream] Successfully pre-cached stream for: {video_url}")
             except Exception as e:
@@ -818,23 +844,125 @@ class AudioPlayerPanel(wx.Panel):
             return f"{header} ({', '.join(details)})"
         return header
 
+    @staticmethod
+    def _is_drc_format(fmt):
+        fid = str(fmt.get('format_id') or fmt.get('id') or '').lower()
+        note = str(fmt.get('format_note') or '').lower()
+        return fid.endswith('-drc') or 'drc' in note
+
+    @staticmethod
+    def _is_multichannel_format(fmt):
+        fid = str(fmt.get('format_id') or fmt.get('id') or '')
+        ch = fmt.get('audio_channels')
+        if ch is not None:
+            try:
+                if int(ch) > 2:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return fid in ('256', '258', '328', '380')
+
+    @staticmethod
+    def _is_audio_only_format(fmt):
+        vcodec = fmt.get('vcodec')
+        acodec = fmt.get('acodec')
+        return vcodec in (None, '', 'none') and acodec not in (None, '', 'none')
+
+    @staticmethod
+    def _is_original_track(fmt):
+        note = str(fmt.get('format_note') or '').lower()
+        if 'dub' in note or 'descriptive' in note:
+            return False
+        try:
+            lang_pref = int(fmt.get('language_preference') or 0)
+        except (TypeError, ValueError):
+            lang_pref = 0
+        return 'original' in note or lang_pref >= 5
+
+    def _select_best_audio_candidate(self, candidates, lossless=False, pref_lang="", video_open=False):
+        """Selects the cleanest stereo, non-DRC audio candidate matching language/original priority."""
+        if not candidates:
+            return None
+        pool = list(candidates)
+
+        if not video_open:
+            audio_only = [f for f in pool if self._is_audio_only_format(f)]
+            if audio_only:
+                pool = audio_only
+
+        non_drc = [f for f in pool if not self._is_drc_format(f)]
+        if non_drc:
+            pool = non_drc
+
+        stereo_or_mono = [f for f in pool if not self._is_multichannel_format(f)]
+        if stereo_or_mono:
+            pool = stereo_or_mono
+
+        lang = (pref_lang or "").lower().strip()
+        if lang:
+            lang_matches = [
+                f for f in pool
+                if str(f.get('language') or f.get('lang') or '').lower().startswith(lang)
+            ]
+            if lang_matches:
+                pool = lang_matches
+        else:
+            explicit_orig = [
+                f for f in pool
+                if 'original' in str(f.get('format_note') or '').lower()
+            ]
+            if explicit_orig:
+                pool = explicit_orig
+            else:
+                originals = [f for f in pool if self._is_original_track(f)]
+                if originals:
+                    pool = originals
+                else:
+                    non_dub = [
+                        f for f in pool
+                        if 'dub' not in str(f.get('format_note') or '').lower()
+                    ]
+                    if non_dub:
+                        pool = non_dub
+
+        prefer_high_br = bool(self.main_frame and self.main_frame.settings.get("prefer_high_bitrate_audio", True))
+
+        def _score(f):
+            abr = float(f.get('abr') or f.get('bitrate') or 0)
+            asr = int(f.get('asr') or 0)
+            acodec = str(f.get('acodec') or '').lower()
+            ext = str(f.get('ext') or '').lower()
+            is_opus = 'opus' in acodec
+            if lossless:
+                return (abr, asr, is_opus)
+            if prefer_high_br:
+                return (is_opus, abr, asr)
+            return (ext == 'm4a', abr, asr)
+
+        return max(pool, key=_score)
+
     def _get_audio_format_selector(self, pref_lang=""):
-        """Builds the yt-dlp format selector, prioritizing peak bitrate master audio in Lossless mode."""
+        """Builds the yt-dlp format selector, excluding DRC and >2ch streams and prioritizing original/peak audio."""
         if self.main_frame and getattr(self.main_frame, 'video_frame', None):
             return 'best[ext=mp4][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]/best'
         lang = (pref_lang or "").lower().strip()
+        clean = '[format_id!*=drc][audio_channels<=2]'
         if self._is_lossless_active():
             if lang:
                 return (
-                    f'bestaudio[language={lang}][abr>=200]/bestaudio[language={lang}][acodec*=opus]/'
-                    f'bestaudio[language={lang}]/bestaudio[abr>=200]/bestaudio[acodec*=opus]/bestaudio/best'
+                    f'bestaudio{clean}[language^={lang}][abr>=200]/bestaudio{clean}[language^={lang}][acodec*=opus]/'
+                    f'bestaudio{clean}[language^={lang}]/bestaudio{clean}[abr>=200]/bestaudio{clean}[acodec*=opus]/'
+                    f'bestaudio{clean}/bestaudio[abr>=200]/bestaudio/best'
                 )
-            return 'bestaudio[abr>=200]/bestaudio[acodec*=opus]/bestaudio/best'
+            return f'bestaudio{clean}[abr>=200]/bestaudio{clean}[acodec*=opus]/bestaudio{clean}/bestaudio[abr>=200]/bestaudio/best'
         if lang:
-            return f'bestaudio[ext=m4a][language={lang}]/bestaudio[language={lang}]/bestaudio[ext=m4a]/bestaudio/best[ext=mp4]/best'
+            return (
+                f'bestaudio{clean}[ext=m4a][language^={lang}]/bestaudio{clean}[language^={lang}]/'
+                f'bestaudio{clean}[ext=m4a]/bestaudio{clean}/bestaudio[language^={lang}]/bestaudio/best[ext=mp4]/best'
+            )
         if self.main_frame and self.main_frame.settings.get("prefer_high_bitrate_audio", True):
-            return 'bestaudio[acodec*=opus]/bestaudio[ext=m4a]/bestaudio/best[ext=mp4]/best'
-        return 'bestaudio[ext=m4a]/bestaudio/best[ext=mp4]/best'
+            return f'bestaudio{clean}[acodec*=opus]/bestaudio{clean}[ext=m4a]/bestaudio{clean}/bestaudio/best[ext=mp4]/best'
+        return f'bestaudio{clean}[ext=m4a]/bestaudio{clean}/bestaudio/best[ext=mp4]/best'
 
     def _extract_stream_meta(self, info, fmt_id=None):
         """Extracts codec, bitrate (kbps), and sample rate (Hz) metadata for a selected stream."""
@@ -855,60 +983,143 @@ class AudioPlayerPanel(wx.Panel):
         }
 
     def _pick_audio_stream(self, info):
-        """Returns (url, format_id) for an audio-bearing stream, selecting peak bitrate in Lossless mode."""
+        """Returns (url, format_id) for a clean stereo non-DRC audio stream."""
         if not info or not isinstance(info, dict):
             return None, None
+        video_open = bool(self.main_frame and getattr(self.main_frame, 'video_frame', None))
+        if video_open:
+            direct_url = info.get('url')
+            if direct_url and info.get('vcodec') not in (None, '', 'none') and info.get('acodec') not in (None, '', 'none'):
+                return direct_url, info.get('format_id')
+            muxed = [
+                f for f in (info.get('formats') or [])
+                if f.get('url') and f.get('vcodec') not in (None, '', 'none') and f.get('acodec') not in (None, '', 'none')
+            ]
+            if muxed:
+                muxed.sort(key=lambda f: (f.get('ext') == 'mp4', f.get('height') or 0, f.get('abr') or 0), reverse=True)
+                best = muxed[0]
+                return best.get('url'), best.get('format_id')
+
         lossless = self._is_lossless_active()
+        pref_lang = (self.main_frame.settings.get("preferred_audio_language", "") or "").lower().strip() if self.main_frame else ""
         audio_fmts = [
             f for f in (info.get('formats') or [])
-            if f.get('url') and f.get('acodec') not in (None, 'none')
+            if f.get('url') and f.get('acodec') not in (None, '', 'none')
         ]
-        if lossless and audio_fmts:
-            audio_fmts.sort(
-                key=lambda f: (f.get('abr') or 0, f.get('asr') or 0, 'opus' in str(f.get('acodec') or '').lower()),
-                reverse=True,
-            )
-            best = audio_fmts[0]
-            return best.get('url'), best.get('format_id')
+        if audio_fmts:
+            best = self._select_best_audio_candidate(audio_fmts, lossless=lossless, pref_lang=pref_lang, video_open=video_open)
+            if best:
+                return best.get('url'), best.get('format_id')
+
         direct_url = info.get('url')
-        if direct_url and info.get('acodec') != 'none':
+        if direct_url and info.get('acodec') not in (None, '', 'none'):
             return direct_url, info.get('format_id')
         for f in info.get('requested_formats') or []:
-            if f.get('url') and f.get('acodec') not in (None, 'none'):
+            if f.get('url') and f.get('acodec') not in (None, '', 'none'):
                 return f.get('url'), f.get('format_id')
-        if audio_fmts:
-            audio_fmts.sort(key=lambda f: (f.get('ext') == 'm4a', f.get('abr') or 0), reverse=True)
-            best = audio_fmts[0]
-            return best.get('url'), best.get('format_id')
         return direct_url, info.get('format_id')
 
     def _get_base_ydl_opts(self):
-        """Returns a base dictionary of yt-dlp options, including cookie settings."""
+        """Returns a base dictionary of yt-dlp options using default client resolution, JS runtimes, and optional cookies."""
+        import settings_manager
+        import yt_dlp_manager
+        cookies_path = settings_manager.get_effective_cookies_path(self.main_frame.settings)
+        has_cookies = bool(cookies_path and os.path.isfile(cookies_path))
+
         ydl_opts = {
             'quiet': True,
             'no_warnings': True,
+            'no_color': True,
             'skip_download': True,
             'noprogress': True,
             'noplaylist': True,
             'check_formats': False,
             'forcejson': True,
             'nocheckcertificate': True,
-            'socket_timeout': 6,
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['android'],
-                    'player_skip': ['configs', 'webpage']
-                }
-            },
+            'socket_timeout': 8,
         }
-        import settings_manager
-        cookies_path = settings_manager.get_effective_cookies_path(self.main_frame.settings)
-        if cookies_path and os.path.exists(cookies_path):
+        ydl_opts.update(yt_dlp_manager.get_js_runtime_opts())
+        if has_cookies:
             ydl_opts['cookiefile'] = cookies_path
         return ydl_opts
 
+    @staticmethod
+    def _is_recoverable_ytdlp_error(error_msg: str) -> bool:
+        msg = (error_msg or "").lower()
+        permanent_markers = (
+            "private video",
+            "video has been removed",
+            "account associated with this video has been terminated",
+            "members-only",
+            "join this channel",
+            "copyright claim",
+            "not a valid url",
+        )
+        if any(m in msg for m in permanent_markers):
+            return False
+        recoverable_markers = (
+            "not available",
+            "unavailable",
+            "requested format",
+            "page needs to be reloaded",
+            "n challenge",
+            "sign in",
+            "confirm you",
+            "403",
+            "forbidden",
+            "no audio",
+            "empty",
+        )
+        return any(m in msg for m in recoverable_markers)
+
+    def _extract_audio_info_with_fallback(self, target_url, fast_ydl_opts, request_id=None):
+        """Extract stream info using primary opts with automatic multi-client / cookie-free fallbacks."""
+        attempts = [dict(fast_ydl_opts)]
+        if fast_ydl_opts.get('cookiefile'):
+            no_ck = dict(fast_ydl_opts)
+            no_ck.pop('cookiefile', None)
+            no_ck['format'] = 'bestaudio/best'
+            attempts.append(no_ck)
+
+        web_fb = dict(fast_ydl_opts)
+        web_fb['format'] = 'bestaudio/best'
+        web_fb['extractor_args'] = {'youtube': {'player_client': ['web', 'web_safari', 'mweb']}}
+        attempts.append(web_fb)
+
+        mob_fb = dict(fast_ydl_opts)
+        mob_fb.pop('cookiefile', None)
+        mob_fb['format'] = 'bestaudio/best'
+        mob_fb['extractor_args'] = {'youtube': {'player_client': ['android', 'tv_simply', 'web_embedded']}}
+        attempts.append(mob_fb)
+
+        first_err = None
+        for idx, opts in enumerate(attempts):
+            if request_id is not None and request_id != self._current_request_id:
+                return None
+            try:
+                with self._get_shared_ydl(opts) as ydl:
+                    info = ydl.extract_info(target_url, download=False)
+                if info and self._pick_audio_stream(info)[0]:
+                    if idx > 0:
+                        print(f"[AudioFallback] Recovered stream via strategy #{idx + 1} for {target_url}")
+                    return info
+                err = ValueError(_("Could not extract any playable audio stream."))
+                if first_err is None:
+                    first_err = err
+                print(f"[AudioFallback] Attempt #{idx + 1} returned no playable audio stream; trying next strategy...")
+            except Exception as e:
+                if first_err is None:
+                    first_err = e
+                if not self._is_recoverable_ytdlp_error(str(e)):
+                    raise
+                print(f"[AudioFallback] Attempt #{idx + 1} failed ({e}); trying next client strategy...")
+
+        if first_err is not None:
+            raise first_err
+        raise ValueError(_("Could not extract any media information."))
+
     def _get_shared_ydl(self, ydl_opts):
-        return _get_thread_ydl(ydl_opts)
+        return _create_ydl(ydl_opts)
 
     def _fetch_audio_info_and_url(self, request_id):
         if not self.video_url: return
@@ -919,9 +1130,15 @@ class AudioPlayerPanel(wx.Panel):
 
     def _process_audio_formats(self, formats):
         try:
-            audio_formats = [f for f in formats if f.get('acodec') != 'none' and f.get('format_id')]
-            if not audio_formats:
+            video_open = bool(self.main_frame and getattr(self.main_frame, 'video_frame', None))
+            raw_audio = [f for f in formats if f.get('acodec') not in (None, '', 'none') and f.get('format_id')]
+            if not raw_audio:
                 return
+            if not video_open:
+                audio_only = [f for f in raw_audio if self._is_audio_only_format(f)]
+                audio_formats = audio_only if audio_only else raw_audio
+            else:
+                audio_formats = raw_audio
 
             seen_ids = set()
             new_tracks = []
@@ -941,6 +1158,11 @@ class AudioPlayerPanel(wx.Panel):
                     'lang': lang,
                     'bitrate': bitrate,
                     'acodec': f.get('acodec') or '',
+                    'vcodec': f.get('vcodec') or 'none',
+                    'ext': f.get('ext') or '',
+                    'format_note': f.get('format_note') or '',
+                    'language_preference': f.get('language_preference') or 0,
+                    'audio_channels': f.get('audio_channels'),
                     'asr': int(f.get('asr') or 0) if f.get('asr') else 0,
                 })
 
@@ -952,6 +1174,9 @@ class AudioPlayerPanel(wx.Panel):
                 if t['id'] in existing_map:
                     if not existing_map[t['id']].get('url') and t.get('url'):
                         existing_map[t['id']]['url'] = t.get('url')
+                    for extra_k in ('audio_channels', 'format_note', 'language_preference', 'vcodec', 'ext'):
+                        if t.get(extra_k) is not None and not existing_map[t['id']].get(extra_k):
+                            existing_map[t['id']][extra_k] = t.get(extra_k)
                 else:
                     self.available_audio_tracks.append(t)
 
@@ -965,6 +1190,28 @@ class AudioPlayerPanel(wx.Panel):
         except Exception as e:
             print(f"Error processing audio formats: {e}")
 
+    def _update_direct_link_metadata(self, target_url, info_title, info_uploader, info_duration=None, info_upload_date=None):
+        """Updates UI and play_history when real metadata resolves for a Direct Link or unpopulated entry."""
+        updated = False
+        if info_title and self.video_title in (None, "", _("Direct Link")):
+            self.video_title = info_title
+            self.video_uploader = info_uploader or self.video_uploader
+            updated = True
+        if info_upload_date and not self.upload_date:
+            self.upload_date = info_upload_date
+        if updated and self:
+            wx.CallAfter(self.title_text.SetValue, f"{self.video_title} - {self.video_uploader or '...'}")
+            wx.CallAfter(self.main_frame.update_window_title, "Playing" if self.is_playing else None, self.video_title)
+        if self.main_frame and hasattr(self.main_frame, 'update_play_history_metadata'):
+            wx.CallAfter(
+                self.main_frame.update_play_history_metadata,
+                target_url,
+                info_title or self.video_title,
+                info_uploader or self.video_uploader,
+                info_duration,
+                info_upload_date or self.upload_date,
+            )
+
     def _fetch_audio_info_thread(self, request_id):
         """
         Fast-path thread for immediate playback. Fetches only the best audio stream URL.
@@ -972,20 +1219,21 @@ class AudioPlayerPanel(wx.Panel):
         if request_id != self._current_request_id:
             wx.CallAfter(lambda: wx.EndBusyCursor() if wx.IsBusy() else None)
             return
-        import yt_dlp
         target_url = self.video_url
+        video_open = bool(self.main_frame and getattr(self.main_frame, 'video_frame', None))
         try:
             # Check if this URL is currently being pre-cached by the background prefetcher
             prefetch_evt = None
             with _prefetch_lock:
                 prefetch_evt = _prefetch_events.get(target_url)
-            if prefetch_evt:
+            if prefetch_evt and not video_open:
                 print(f"[TurboStream] Awaiting in-flight prefetch for {target_url}...")
                 prefetch_evt.wait(timeout=5.0)
                 if request_id != self._current_request_id: return
                 cached = self.get_cached_stream_info(target_url)
                 if cached and cached.get('audio_url'):
                     print(f"[TurboStream] Picked up stream from completed prefetch: {target_url}")
+                    self._loaded_from_cache = True
                     self.audio_url = cached['audio_url']
                     self.current_audio_format_id = cached.get('current_format_id')
                     self.current_stream_meta = dict(cached.get('stream_meta') or {})
@@ -995,12 +1243,13 @@ class AudioPlayerPanel(wx.Panel):
                     else:
                         wx.CallAfter(self.chapters_button.Hide)
                     wx.CallAfter(self.Layout)
-                    if not self.upload_date:
-                        self.upload_date = cached.get('upload_date')
-                    if cached.get('title') and self.video_title in (None, "", _("Direct Link")):
-                        self.video_title = cached['title']
-                        self.video_uploader = cached.get('uploader') or self.video_uploader
-                        wx.CallAfter(self.title_text.SetValue, f"{self.video_title} - {self.video_uploader or '...'}")
+                    self._update_direct_link_metadata(
+                        target_url,
+                        cached.get('title'),
+                        cached.get('uploader'),
+                        cached.get('duration'),
+                        cached.get('upload_date'),
+                    )
                     if cached.get('formats'):
                         self._process_audio_formats(cached['formats'])
                     wx.CallAfter(self._play_media_with_vlc, request_id)
@@ -1010,43 +1259,46 @@ class AudioPlayerPanel(wx.Panel):
             fast_ydl_opts = self._get_base_ydl_opts()
             pref_lang = self.main_frame.settings.get("preferred_audio_language", "").lower().strip()
             fast_ydl_opts['format'] = self._get_audio_format_selector(pref_lang)
-            
-            ydl = self._get_shared_ydl(fast_ydl_opts)
-            info = ydl.extract_info(target_url, download=False)
-            
+
+            info = self._extract_audio_info_with_fallback(target_url, fast_ydl_opts, request_id=request_id)
+
             if request_id != self._current_request_id: return
             if not info:
                 raise ValueError(_("Could not extract any media information."))
-            
+
             self.chapters = info.get('chapters', [])
             if self.chapters:
                 wx.CallAfter(self.chapters_button.Show)
             else:
                 wx.CallAfter(self.chapters_button.Hide)
             wx.CallAfter(self.Layout)
-            
-            self.upload_date = info.get('upload_date')
-            if info.get('title') and self.video_title in (None, "", _("Direct Link")):
-                self.video_title = info.get('title')
-                self.video_uploader = info.get('uploader') or info.get('channel') or self.video_uploader
-                wx.CallAfter(self.title_text.SetValue, f"{self.video_title} - {self.video_uploader or '...'}")
+
+            self._update_direct_link_metadata(
+                target_url,
+                info.get('title'),
+                info.get('uploader') or info.get('channel'),
+                info.get('duration'),
+                info.get('upload_date'),
+            )
 
             self.audio_url, picked_fmt_id = self._pick_audio_stream(info)
 
             if self.audio_url:
                 self.current_audio_format_id = picked_fmt_id
                 self.current_stream_meta = self._extract_stream_meta(info, picked_fmt_id)
-                self.cache_stream_info(target_url, {
-                    'audio_url': self.audio_url,
-                    'chapters': self.chapters,
-                    'upload_date': self.upload_date,
-                    'formats': info.get('formats', []),
-                    'current_format_id': self.current_audio_format_id,
-                    'stream_meta': self.current_stream_meta,
-                    'lossless_mode': self._is_lossless_active(),
-                    'title': self.video_title,
-                    'uploader': self.video_uploader,
-                })
+                if not video_open:
+                    self.cache_stream_info(target_url, {
+                        'audio_url': self.audio_url,
+                        'chapters': self.chapters,
+                        'upload_date': self.upload_date,
+                        'formats': info.get('formats', []),
+                        'current_format_id': self.current_audio_format_id,
+                        'stream_meta': self.current_stream_meta,
+                        'lossless_mode': self._is_lossless_active(),
+                        'title': self.video_title,
+                        'uploader': self.video_uploader,
+                        'duration': info.get('duration'),
+                    })
                 wx.CallAfter(self._play_media_with_vlc, request_id)
                 # Process formats from initial extraction first
                 if 'formats' in info and info['formats']:
@@ -1062,7 +1314,8 @@ class AudioPlayerPanel(wx.Panel):
             is_age_restricted = any(keyword in error_str for keyword in ["age restricted", "login required", "sign in", "confirm your age"])
             
             if is_age_restricted:
-                cookies_path = self.main_frame.settings.get("cookies_file_path", "")
+                import settings_manager
+                cookies_path = settings_manager.get_effective_cookies_path(self.main_frame.settings)
                 if cookies_path and os.path.exists(cookies_path):
                     error_details = _("Playback failed. The video may be private, or your cookies file might be invalid or expired. Please check your cookies file in Settings.")
                 else:
@@ -1080,29 +1333,17 @@ class AudioPlayerPanel(wx.Panel):
     def _fetch_full_formats_thread(self, request_id=None, target_url=None):
         """
         Slow background thread to fetch all available audio formats for the 'Change Track' feature.
-        This runs after playback has already started and does not block the UI.
+        Uses aligned yt-dlp options so URLs match active playback client/cookies.
         """
         import yt_dlp
-        import settings_manager
         url = target_url or self.video_url
         if not url:
             return
         if request_id is not None and request_id != self._current_request_id:
             return
         try:
-            ydl_opts = {
-                'quiet': True,
-                'no_warnings': True,
-                'skip_download': True,
-                'noprogress': True,
-                'noplaylist': True,
-                'check_formats': False,
-                'nocheckcertificate': True,
-                'socket_timeout': 10,
-            }
-            cookies_path = settings_manager.get_effective_cookies_path(self.main_frame.settings)
-            if cookies_path and os.path.exists(cookies_path):
-                ydl_opts['cookiefile'] = cookies_path
+            ydl_opts = self._get_base_ydl_opts()
+            ydl_opts['socket_timeout'] = 10
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
             
@@ -1161,12 +1402,66 @@ class AudioPlayerPanel(wx.Panel):
                 return desc
         return dev_id
 
+    def _build_dsp_callbacks_for_token(self, token_id: int, is_float: bool = False, on_first_frame=None):
+        """Builds ctypes LibVLC audio callbacks bound to a specific swap token for glitch-free hot-swaps."""
+        # LibVLC 3.x amem outputs 16-bit signed LE stereo PCM (s16l, 4 bytes/frame) even when FL32 is requested.
+        frame_bytes = 4
+        first_seen = [False]
+
+        @vlc.CallbackDecorators.AudioPlayCb
+        def _on_play(opaque, samples, count, pts):
+            byte_len = int(count) * frame_bytes
+            if byte_len <= 0 or not samples:
+                return
+            raw = ctypes.string_at(samples, byte_len)
+            with self._swap_lock:
+                if not first_seen[0] and on_first_frame is not None:
+                    first_seen[0] = True
+                    on_first_frame(token_id, raw)
+                    return
+                if token_id != self._active_audio_token:
+                    return
+            self.winmm_output.write(raw)
+
+        @vlc.CallbackDecorators.AudioPauseCb
+        def _on_pause(opaque, pts):
+            with self._swap_lock:
+                if token_id != self._active_audio_token:
+                    return
+            self.winmm_output.pause()
+
+        @vlc.CallbackDecorators.AudioResumeCb
+        def _on_resume(opaque, pts):
+            with self._swap_lock:
+                if token_id != self._active_audio_token:
+                    return
+            self.winmm_output.resume()
+
+        @vlc.CallbackDecorators.AudioFlushCb
+        def _on_flush(opaque, pts):
+            with self._swap_lock:
+                if token_id != self._active_audio_token:
+                    return
+            self.winmm_output.flush()
+            self.spatial_processor.reset()
+
+        @vlc.CallbackDecorators.AudioDrainCb
+        def _on_drain(opaque):
+            pass
+
+        @vlc.CallbackDecorators.AudioSetVolumeCb
+        def _on_volume(opaque, volume, mute):
+            # Volume is controlled directly in SpatialAudioProcessor so VLC startup resets never override saved volume.
+            pass
+
+        return (_on_play, _on_pause, _on_resume, _on_flush, _on_drain, _on_volume)
+
     def _configure_player_audio_backend(self, use_dsp: bool):
         if not self.player or not self.vlc_instance:
             return
         if use_dsp:
             dev_idx = spatial_audio.WinMMOutput.match_device_id(self._get_selected_device_description())
-            if self.winmm_output.is_open() and self.winmm_output._device_id == dev_idx:
+            if self.winmm_output.is_open() and self.winmm_output._device_id == dev_idx and self.winmm_output._in_slot_bytes > 0:
                 self.winmm_output.flush()
                 ok = True
             else:
@@ -1174,8 +1469,10 @@ class AudioPlayerPanel(wx.Panel):
                     device_id=dev_idx,
                     sample_rate=constants.DSP_SAMPLE_RATE,
                     channels=2,
-                    bits=16,
-                    processor_fn=self.spatial_processor.process_chunk,
+                    bits=32,
+                    use_float=True,
+                    input_bits=16,
+                    processor_fn=None,
                 )
             if not ok:
                 print("[SpatialAudio] WinMM waveOut unavailable; falling back to native VLC output.")
@@ -1186,39 +1483,16 @@ class AudioPlayerPanel(wx.Panel):
                 return
             self._dsp_backend_failed = False
 
-            if not self._dsp_callbacks:
-                @vlc.CallbackDecorators.AudioPlayCb
-                def _on_play(opaque, samples, count, pts):
-                    byte_len = int(count) * 4
-                    if byte_len <= 0 or not samples:
-                        return
-                    raw = ctypes.string_at(samples, byte_len)
-                    self.winmm_output.write(raw)
+            use_f32 = self.winmm_output.is_float
+            self.winmm_output._processor_fn = (
+                self.spatial_processor.process_s16_to_f32 if use_f32 else self.spatial_processor.process_chunk
+            )
+            with self._swap_lock:
+                token = self._active_audio_token
 
-                @vlc.CallbackDecorators.AudioPauseCb
-                def _on_pause(opaque, pts):
-                    self.winmm_output.pause()
-
-                @vlc.CallbackDecorators.AudioResumeCb
-                def _on_resume(opaque, pts):
-                    self.winmm_output.resume()
-
-                @vlc.CallbackDecorators.AudioFlushCb
-                def _on_flush(opaque, pts):
-                    self.winmm_output.flush()
-                    self.spatial_processor.reset()
-
-                @vlc.CallbackDecorators.AudioDrainCb
-                def _on_drain(opaque):
-                    pass
-
-                @vlc.CallbackDecorators.AudioSetVolumeCb
-                def _on_volume(opaque, volume, mute):
-                    # Volume is controlled directly in SpatialAudioProcessor so VLC startup resets never override saved volume.
-                    pass
-
-                # Hold references so GC never collects ctypes callbacks.
-                self._dsp_callbacks = (_on_play, _on_pause, _on_resume, _on_flush, _on_drain, _on_volume)
+            if not self._dsp_callbacks or getattr(self, '_dsp_cb_token', None) != (token, use_f32):
+                self._dsp_callbacks = self._build_dsp_callbacks_for_token(token, False)
+                self._dsp_cb_token = (token, use_f32)
 
             cb_play, cb_pause, cb_resume, cb_flush, cb_drain, cb_vol = self._dsp_callbacks
             self.player.audio_set_callbacks(cb_play, cb_pause, cb_resume, cb_flush, cb_drain, None)
@@ -1320,12 +1594,14 @@ class AudioPlayerPanel(wx.Panel):
         wx.CallLater(100, start_playback)
 
     def _playback_failed(self, error_msg):
-        if wx.IsBusy():
-            wx.CallAfter(wx.EndBusyCursor)
+        import re
+        self._is_recovering = False
+        wx.CallAfter(lambda: wx.EndBusyCursor() if wx.IsBusy() else None)
+        clean_error = re.sub(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])', '', str(error_msg or '')).strip()
         self._disable_controls()
-        self.update_status(f"{_('Error')}: {error_msg}")
+        self.update_status(f"{_('Error')}: {clean_error}")
         nvda.speak(_("Error loading media."), constants.NVDA_VERBOSITY_QUIET)
-        utils.show_error_dialog(self.main_frame, f"{_('Could not load audio.')}\n{_('Reason')}: {error_msg}", _("Playback Error"))
+        utils.show_error_dialog(self.main_frame, f"{_('Could not load audio.')}\n{_('Reason')}: {clean_error}", _("Playback Error"))
         self.main_frame.update_window_title()
 
     def vlc_on_playing(self, event):
@@ -1336,6 +1612,7 @@ class AudioPlayerPanel(wx.Panel):
         self._is_recovering = False
         self._is_seeking = False
         self._fallback_audio_stream = None
+        self._last_listen_tick_time = time.monotonic()
         self._set_play_pause_label(_("Pause"))
         tick_ms = 250 if (self.loop_a_ms is not None and self.loop_b_ms is not None) else 500
         if not self.timer.IsRunning(): self.timer.Start(tick_ms)
@@ -1357,7 +1634,7 @@ class AudioPlayerPanel(wx.Panel):
         if self.resume_position_ms:
             target = self.resume_position_ms
             self.resume_position_ms = None
-            self.seek_to(target)
+            self.seek_to(target, announce=False)
 
     def vlc_on_paused(self, event):
         if not self:
@@ -1414,6 +1691,7 @@ class AudioPlayerPanel(wx.Panel):
 
         self.is_playing = False
         self.is_finished = True
+        self._flush_listening_seconds()
         if self.timer.IsRunning(): self.timer.Stop()
         self.update_status(_("Finished."))
         nvda.speak(_("Playback finished."), constants.NVDA_VERBOSITY_DEFAULT)
@@ -1428,6 +1706,10 @@ class AudioPlayerPanel(wx.Panel):
         if self._sleep_at_track_end:
             self._sleep_at_track_end = False
             self._sleep_timer_minutes = 0
+            self._sleep_end_time = None
+            if hasattr(self, '_sleep_timer') and self._sleep_timer.IsRunning():
+                self._sleep_timer.Stop()
+            self._restore_volume_after_sleep()
             self.is_playing = False
             self.is_finished = True
             if self.timer.IsRunning(): self.timer.Stop()
@@ -1441,11 +1723,33 @@ class AudioPlayerPanel(wx.Panel):
             self.play_queue_entry(next_q)
             return
 
-        next_track = None
         if settings.get("repeat_mode") == constants.REPEAT_MODE_ONE:
-            next_track = yt_panel.get_track_info_at_index(self.current_track_index)
-            if next_track: nvda.speak(_("Repeating track."), constants.NVDA_VERBOSITY_DEFAULT)
-        elif self.is_radio_mode:
+            nvda.speak(_("Repeating track."), constants.NVDA_VERBOSITY_DEFAULT)
+            if self.is_local_file and self.local_file_path:
+                self.load_and_play_local(self.local_file_path)
+                return
+            next_track = yt_panel.get_track_info_at_index(self.current_track_index) if self.current_track_index is not None else None
+            if next_track:
+                self.main_frame.request_audio_play(
+                    next_track['url'], next_track['title'], next_track['uploader'],
+                    index=next_track['index'], is_radio=False,
+                    upload_date=next_track.get('upload_date'), duration=next_track.get('duration'),
+                )
+            elif self.video_url:
+                self.main_frame.request_audio_play(
+                    self.video_url, self.video_title, self.video_uploader,
+                    index=self.current_track_index, is_radio=self.is_radio_mode,
+                    upload_date=self.upload_date,
+                )
+            return
+
+        if self.is_local_file:
+            self._set_play_pause_label(_("Replay"))
+            nvda.speak(_("End of playlist."), constants.NVDA_VERBOSITY_DEFAULT)
+            return
+
+        next_track = None
+        if self.is_radio_mode:
             self.main_frame.request_radio_next(self.video_url)
             return
         elif settings.get("shuffle_mode", False):
@@ -1461,7 +1765,8 @@ class AudioPlayerPanel(wx.Panel):
         if next_track:
             self.main_frame.request_audio_play(
                 next_track['url'], next_track['title'], next_track['uploader'],
-                index=next_track['index'], is_radio=False
+                index=next_track['index'], is_radio=False,
+                upload_date=next_track.get('upload_date'), duration=next_track.get('duration'),
             )
         else:
             self._set_play_pause_label(_("Replay"))
@@ -1528,7 +1833,7 @@ class AudioPlayerPanel(wx.Panel):
             # If at timeline start, maybe seeking to 0 is better? 
             # Or just say "First track".
             nvda.speak(_("This is the first track."), constants.NVDA_VERBOSITY_DEFAULT)
-            self.seek_to(0)
+            self.seek_to(0, announce=False)
 
     def vlc_on_error(self, event):
         if not self:
@@ -1546,6 +1851,25 @@ class AudioPlayerPanel(wx.Panel):
                 print(f"[StreamGuard] Upgraded stream failed; restoring previous playable format {prev_fmt}.")
                 self._play_media_with_vlc(self._current_request_id)
                 return
+
+        if not self.is_local_file and self.video_url:
+            self.invalidate_cached_stream(self.video_url)
+
+        # If a cached URL failed immediately at 0s (e.g. HTTP 403 after IP/VPN change), re-fetch fresh URL once.
+        if (
+            self.is_loaded
+            and not self.is_local_file
+            and self.video_url
+            and getattr(self, '_loaded_from_cache', False)
+            and not getattr(self, '_cache_retry_attempted', False)
+            and getattr(self, '_last_valid_pos_ms', 0) <= 0
+        ):
+            self._cache_retry_attempted = True
+            self._loaded_from_cache = False
+            print(f"[StreamGuard] Cached stream failed at 0s for {self.video_url}. Re-fetching fresh URL...")
+            self._fetch_audio_info_and_url(self._current_request_id)
+            return
+
         # StreamGuard: If playback was active and dropped during seek, attempt auto-recovery
         if self.is_loaded and getattr(self, '_last_valid_pos_ms', 0) > 0 and not getattr(self, '_is_recovering', False):
             target = getattr(self, '_pending_seek_pos', None) or getattr(self, '_last_valid_pos_ms', 0)
@@ -1574,8 +1898,11 @@ class AudioPlayerPanel(wx.Panel):
         self._stream_recovery_count = getattr(self, '_stream_recovery_count', 0) + 1
         recovery_count = self._stream_recovery_count
 
+        if not self.is_local_file and self.video_url:
+            self.invalidate_cached_stream(self.video_url)
+
         # If dropped multiple times (or URL token expired on multi-hour video), re-extract fresh stream URL
-        if recovery_count > 2 or not self.audio_url:
+        if not self.is_local_file and (recovery_count > 2 or not self.audio_url):
             print(f"[StreamGuard] Persistent stream drop ({recovery_count}). Re-fetching fresh URL from YouTube...")
             self._stream_recovery_count = 0
             self.resume_position_ms = target_pos_ms
@@ -1583,16 +1910,20 @@ class AudioPlayerPanel(wx.Panel):
             return
 
         def _do_fast_recovery():
-            if not self or not self.player or not self.vlc_instance or not self.audio_url:
+            if not self or not self.player or not self.vlc_instance or (not self.audio_url and not self.local_file_path):
                 self._is_recovering = False
                 return
             try:
                 self._sync_dsp_settings()
                 self.spatial_processor.reset()
                 self._configure_player_audio_backend(self._needs_dsp_pipeline())
-                media = self.vlc_instance.media_new(self.audio_url)
-                media.add_option(":network-caching=500")
-                media.add_option(":http-reconnect")
+                if self.is_local_file and self.local_file_path and os.path.exists(self.local_file_path):
+                    media = self.vlc_instance.media_new_path(self.local_file_path)
+                    media.add_option(":file-caching=500")
+                else:
+                    media = self.vlc_instance.media_new(self.audio_url)
+                    media.add_option(":network-caching=500")
+                    media.add_option(":http-reconnect")
                 if self._should_use_vlc_normvol():
                     media.add_option(":audio-filter=normvol")
                 self.player.set_media(media)
@@ -1604,6 +1935,20 @@ class AudioPlayerPanel(wx.Panel):
                     hwnd = self.hidden_video_panel.GetHandle()
                 if sys.platform == 'win32':
                     self.player.set_hwnd(hwnd)
+
+                if not self._using_dsp_output:
+                    saved_device = self.main_frame.settings.get("audio_output_device", "")
+                    if saved_device:
+                        self.set_audio_device(saved_device)
+
+                rate = self.speed_slider.GetValue() / 100.0
+                self.player.set_rate(rate)
+                eq_settings = {
+                    "enabled": feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_EQUALIZER) and self.main_frame.settings.get("equalizer_enabled", False),
+                    "preamp": self.main_frame.settings.get("equalizer_preamp", constants.DEFAULT_PREAMP_PERCENT),
+                    "bands": self.main_frame.settings.get("equalizer_bands", constants.EQUALIZER_PRESETS["Flat"]),
+                }
+                self.apply_equalizer_settings(eq_settings)
 
                 self.player.play()
                 self.is_playing = True
@@ -1618,7 +1963,10 @@ class AudioPlayerPanel(wx.Panel):
                 print(f"[StreamGuard] Fast recovery failed: {e}. Falling back to URL re-fetch.")
                 self.resume_position_ms = target_pos_ms
                 self._is_recovering = False
-                self._fetch_audio_info_and_url(self._current_request_id)
+                if not self.is_local_file:
+                    self._fetch_audio_info_and_url(self._current_request_id)
+                else:
+                    self._playback_failed(_("Could not recover local file playback."))
 
         wx.CallLater(200, _do_fast_recovery)
 
@@ -1637,6 +1985,7 @@ class AudioPlayerPanel(wx.Panel):
             self.update_status(_("Playing"))
             nvda.speak(_("Replaying"), constants.NVDA_VERBOSITY_DEFAULT)
         elif self.is_playing:
+            self._flush_listening_seconds()
             self.player.set_pause(1)
             self.is_playing = False
             self._set_play_pause_label(_("Play"))
@@ -1646,6 +1995,7 @@ class AudioPlayerPanel(wx.Panel):
             nvda.speak(_("Paused"), constants.NVDA_VERBOSITY_DEFAULT)
             wx.CallAfter(self.save_current_position)
         else:
+            self._last_listen_tick_time = time.monotonic()
             self.player.set_pause(0)
             self.is_playing = True
             self._set_play_pause_label(_("Pause"))
@@ -1661,7 +2011,26 @@ class AudioPlayerPanel(wx.Panel):
         if not self.is_loaded: return
         self.stop_playback()
 
+    def _restore_volume_after_sleep(self):
+        base_vol = self.volume_slider.GetValue() if self.volume_slider else self.main_frame.settings.get("volume", constants.DEFAULT_VOLUME_PERCENT)
+        self.spatial_processor.configure(volume_percent=base_vol)
+        if self.player and not self._using_dsp_output:
+            self.player.audio_set_volume(base_vol)
+
+    def _flush_listening_seconds(self):
+        if self._last_listen_tick_time is not None:
+            dt = max(0.0, min(5.0, time.monotonic() - self._last_listen_tick_time))
+            self._listening_tick_accum_s += dt
+            self._last_listen_tick_time = None
+        if self._listening_tick_accum_s >= 1.0 and self.main_frame and hasattr(self.main_frame, 'record_listening_seconds'):
+            secs = self._listening_tick_accum_s
+            self._listening_tick_accum_s = 0.0
+            is_music = not self.is_local_file and bool(self.video_url)
+            self.main_frame.record_listening_seconds(secs, is_music=is_music)
+
     def stop_playback(self, silent=False):
+        self._abort_staging_swap()
+        self._flush_listening_seconds()
         if not self.player: return
         if not silent: nvda.speak(_("Stopping playback."), constants.NVDA_VERBOSITY_DEFAULT)
         if self.timer.IsRunning(): self.timer.Stop()
@@ -1670,6 +2039,12 @@ class AudioPlayerPanel(wx.Panel):
             self.player.stop()
         self.winmm_output.flush()
         self.spatial_processor.reset()
+        self._restore_volume_after_sleep()
+        if self._sleep_end_time is not None and time.time() >= self._sleep_end_time:
+            self._sleep_end_time = None
+            self._sleep_timer_minutes = 0
+            if hasattr(self, '_sleep_timer') and self._sleep_timer.IsRunning():
+                self._sleep_timer.Stop()
         if self.main_frame.video_frame:
             self.main_frame.video_frame.on_playback_finished()
         self.is_playing = self.is_loaded = self.is_radio_mode = self.is_finished = False
@@ -1677,6 +2052,8 @@ class AudioPlayerPanel(wx.Panel):
         self.local_file_path = None
         self.loop_a_ms = None
         self.loop_b_ms = None
+        self.sponsor_segments = []
+        self._skipped_sponsor_segments.clear()
         self.audio_url = self.video_url = self.video_title = self.video_uploader = self.upload_date = None
         self.current_track_index = self.resume_position_ms = None
         self.current_audio_format_id = None
@@ -1747,7 +2124,7 @@ class AudioPlayerPanel(wx.Panel):
         except Exception as e:
             print(f"Error during seek_by: {e}")
 
-    def seek_to(self, time_ms):
+    def seek_to(self, time_ms, announce=True):
         if not self.player or not self.is_loaded: return
         try:
             length = self.player.get_length()
@@ -1768,7 +2145,8 @@ class AudioPlayerPanel(wx.Panel):
             # 2. Instant visual status update
             length_str = utils.format_time_ms(length) if length > 0 else "--:--"
             self.update_status(f"{utils.format_time_ms(time_ms)} / {length_str}")
-            nvda.speak(_("Seek to {}").format(utils.format_time_ms(time_ms)), constants.NVDA_VERBOSITY_VERBOSE)
+            if announce:
+                nvda.speak(_("Seek to {}").format(utils.format_time_ms(time_ms)), constants.NVDA_VERBOSITY_VERBOSE)
 
             wx.CallLater(800, self._clear_seeking_flag)
         except Exception as e:
@@ -1798,17 +2176,20 @@ class AudioPlayerPanel(wx.Panel):
                 self._vol_speak_timer.Start(70, oneShot=True)
 
     def on_speed_slider_change(self, event):
-        if not self.player: return
         slider_val = self.speed_slider.GetValue()
         rate = slider_val / 100.0
         self.speed_label.SetLabel(_("Speed: {:.2f}x").format(rate))
-        self.player.set_rate(rate)
+        if self.player:
+            self.player.set_rate(rate)
         self.main_frame.settings["playback_rate"] = rate
         nvda.speak(_("Playback speed {:.2f}x").format(rate), constants.NVDA_VERBOSITY_DEFAULT)
 
     def on_autoplay_toggle(self, event):
         is_checked = self.autoplay_checkbox.IsChecked()
         self.main_frame.settings["autoplay_enabled"] = is_checked
+        if hasattr(self.main_frame, 'settings_panel') and getattr(self.main_frame.settings_panel, 'autoplay_check', None):
+            self.main_frame.settings_panel.autoplay_check.SetValue(is_checked)
+        self.main_frame.save_settings()
         nvda.speak(_("Autoplay enabled.") if is_checked else _("Autoplay disabled."), constants.NVDA_VERBOSITY_DEFAULT)
         if is_checked and self.is_radio_mode:
             self.is_radio_mode = False
@@ -1860,6 +2241,9 @@ class AudioPlayerPanel(wx.Panel):
         if not self.is_loaded:
             nvda.speak(_("No video is currently loaded."), constants.NVDA_VERBOSITY_DEFAULT)
             return
+        if self.is_local_file:
+            nvda.speak(_("Video view is not available for local audio files."), constants.NVDA_VERBOSITY_DEFAULT)
+            return
         if self.main_frame.video_frame:
             self.main_frame.video_frame.Close()
         else:
@@ -1901,7 +2285,7 @@ class AudioPlayerPanel(wx.Panel):
         for i, chapter in enumerate(self.chapters):
             start = chapter.get('start_time', 0)
             if start > current_time_sec + 0.5:
-                self.seek_to(int(start * 1000))
+                self.seek_to(int(start * 1000), announce=False)
                 title = chapter.get('title', f"Chapter {i+1}")
                 nvda.speak(_("Chapter {num}: {title}").format(num=i+1, title=title), constants.NVDA_VERBOSITY_DEFAULT)
                 return
@@ -1923,22 +2307,23 @@ class AudioPlayerPanel(wx.Panel):
                 break
         if target_idx is not None and 0 <= target_idx < len(self.chapters):
             chapter = self.chapters[target_idx]
-            self.seek_to(int(chapter.get('start_time', 0) * 1000))
+            self.seek_to(int(chapter.get('start_time', 0) * 1000), announce=False)
             title = chapter.get('title', f"Chapter {target_idx+1}")
             nvda.speak(_("Chapter {num}: {title}").format(num=target_idx+1, title=title), constants.NVDA_VERBOSITY_DEFAULT)
         else:
             if self.chapters:
-                self.seek_to(int(self.chapters[0].get('start_time', 0) * 1000))
+                self.seek_to(int(self.chapters[0].get('start_time', 0) * 1000), announce=False)
                 title = self.chapters[0].get('title', "Chapter 1")
                 nvda.speak(_("Chapter 1: {title}").format(title=title), constants.NVDA_VERBOSITY_DEFAULT)
 
     def fetch_sponsorblock_segments(self, video_id):
+        req_id = self._current_request_id
         def _worker():
             try:
                 import urllib.request
                 import json
                 api_url = f"https://sponsor.ajay.app/api/skipSegments?videoID={video_id}&categories=[\"sponsor\",\"selfpromo\",\"interaction\",\"intro\"]"
-                req = urllib.request.Request(api_url, headers={"User-Agent": "Tunevia/1.5.8"})
+                req = urllib.request.Request(api_url, headers={"User-Agent": f"Tunevia/{constants.APP_VERSION}"})
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     data = json.loads(resp.read().decode('utf-8'))
                     segments = []
@@ -1947,13 +2332,18 @@ class AudioPlayerPanel(wx.Panel):
                         cat = item.get("category", "sponsor")
                         if seg and len(seg) == 2:
                             segments.append((float(seg[0]), float(seg[1]), cat))
-                    self.sponsor_segments = segments
+                    if req_id == self._current_request_id:
+                        self.sponsor_segments = segments
             except Exception:
-                self.sponsor_segments = []
+                if req_id == self._current_request_id:
+                    self.sponsor_segments = []
         threading.Thread(target=_worker, daemon=True).start()
 
     def _refresh_signed_stream_url_background(self):
-        if self._is_refreshing_signed_url or not self.video_url: return
+        now = time.time()
+        if self._is_refreshing_signed_url or not self.video_url or (now - self._last_url_refresh_attempt < 60.0):
+            return
+        self._last_url_refresh_attempt = now
         self._is_refreshing_signed_url = True
         target_url = self.video_url
         def _worker():
@@ -1961,14 +2351,26 @@ class AudioPlayerPanel(wx.Panel):
                 opts = self._get_base_ydl_opts()
                 pref_lang = self.main_frame.settings.get("preferred_audio_language", "").lower().strip()
                 opts['format'] = self._get_audio_format_selector(pref_lang)
-                ydl = self._get_shared_ydl(opts)
-                info = ydl.extract_info(target_url, download=False)
+                with self._get_shared_ydl(opts) as ydl:
+                    info = ydl.extract_info(target_url, download=False)
                 new_url, new_fid = self._pick_audio_stream(info) if info else (None, None)
-                if new_url and new_url != self.audio_url and target_url == self.video_url:
+                if new_url and target_url == self.video_url:
                     self.audio_url = new_url
                     if new_fid:
                         self.current_audio_format_id = new_fid
                     self.current_stream_meta = self._extract_stream_meta(info, new_fid)
+                    self.cache_stream_info(target_url, {
+                        'audio_url': new_url,
+                        'chapters': info.get('chapters', []),
+                        'upload_date': info.get('upload_date'),
+                        'formats': info.get('formats', []),
+                        'current_format_id': new_fid,
+                        'stream_meta': self.current_stream_meta,
+                        'lossless_mode': self._is_lossless_active(),
+                        'title': self.video_title,
+                        'uploader': self.video_uploader,
+                        'duration': info.get('duration'),
+                    })
                     print(f"[ProactiveRefresh] Refreshed stream URL for {target_url}")
             except Exception as e:
                 print(f"[ProactiveRefresh] Error refreshing stream URL: {e}")
@@ -1976,10 +2378,43 @@ class AudioPlayerPanel(wx.Panel):
                 self._is_refreshing_signed_url = False
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _evaluate_sleep_timer(self):
+        if self._sleep_end_time is None:
+            return
+        rem_s = self._sleep_end_time - time.time()
+        base_vol = self.volume_slider.GetValue() if self.volume_slider else self.main_frame.settings.get("volume", constants.DEFAULT_VOLUME_PERCENT)
+        if rem_s <= 0:
+            self._sleep_end_time = None
+            self._sleep_timer_minutes = 0
+            if hasattr(self, '_sleep_timer') and self._sleep_timer.IsRunning():
+                self._sleep_timer.Stop()
+            if self.is_playing:
+                self.on_play_pause(None)
+            self._restore_volume_after_sleep()
+            nvda.speak(_("Sleep timer ended. Playback paused."), constants.NVDA_VERBOSITY_DEFAULT)
+        elif rem_s <= 15.0 and self.is_playing:
+            fade_pct = max(2, int(base_vol * (rem_s / 15.0)))
+            self.spatial_processor.configure(volume_percent=fade_pct)
+            if self.player and not self._using_dsp_output:
+                self.player.audio_set_volume(fade_pct)
+
+    def _on_sleep_timer(self, event):
+        if not self:
+            return
+        self._evaluate_sleep_timer()
+
     def on_timer(self, event):
         if not self:
             return
         if self.player and self.is_loaded and self.is_playing:
+            now_mono = time.monotonic()
+            if self._last_listen_tick_time is not None:
+                dt_listen = max(0.0, min(2.0, now_mono - self._last_listen_tick_time))
+                self._listening_tick_accum_s += dt_listen
+                if self._listening_tick_accum_s >= 10.0:
+                    self._flush_listening_seconds()
+            self._last_listen_tick_time = now_mono
+
             current = self.player.get_time()
             length = self.player.get_length()
             if current >= 0:
@@ -1999,7 +2434,7 @@ class AudioPlayerPanel(wx.Panel):
                             if seg_key not in self._skipped_sponsor_segments:
                                 self._skipped_sponsor_segments.add(seg_key)
                                 target_ms = int(seg_end * 1000)
-                                self.seek_to(target_ms)
+                                self.seek_to(target_ms, announce=False)
                                 cat_name = category.replace('_', ' ').capitalize()
                                 nvda.speak(_("Skipped {category} segment").format(category=cat_name), constants.NVDA_VERBOSITY_DEFAULT)
                                 break
@@ -2016,26 +2451,10 @@ class AudioPlayerPanel(wx.Panel):
                 # A-B Loop
                 if self.loop_a_ms is not None and self.loop_b_ms is not None and not self._is_seeking:
                     if current >= self.loop_b_ms:
-                        self.seek_to(self.loop_a_ms)
+                        self.seek_to(self.loop_a_ms, announce=False)
 
-                # Sleep Timer with 15-second gradual fade-out
-                if self._sleep_end_time is not None:
-                    rem_s = self._sleep_end_time - time.time()
-                    base_vol = self.main_frame.settings.get("volume", constants.DEFAULT_VOLUME_PERCENT)
-                    if rem_s <= 0:
-                        self._sleep_end_time = None
-                        self._sleep_timer_minutes = 0
-                        if self.is_playing:
-                            self.on_play_pause(None)
-                        self.spatial_processor.configure(volume_percent=base_vol)
-                        if self.player and not self._using_dsp_output:
-                            self.player.audio_set_volume(base_vol)
-                        nvda.speak(_("Sleep timer ended. Playback paused."), constants.NVDA_VERBOSITY_DEFAULT)
-                    elif rem_s <= 15.0:
-                        fade_pct = max(2, int(base_vol * (rem_s / 15.0)))
-                        self.spatial_processor.configure(volume_percent=fade_pct)
-                        if self.player and not self._using_dsp_output:
-                            self.player.audio_set_volume(fade_pct)
+                # Sleep Timer evaluation during playback
+                self._evaluate_sleep_timer()
 
     def handle_key_event(self, event):
         if wx.Window.FindFocus() in self.shortcut_disabling_controls:
@@ -2111,6 +2530,8 @@ class AudioPlayerPanel(wx.Panel):
 
     def cleanup_on_exit(self):
         nvda.set_speech_hook(None)
+        self._flush_listening_seconds()
+        self._abort_staging_swap()
         self.save_current_position()
         if self._vlc_init_thread and self._vlc_init_thread.is_alive():
             self._vlc_ready_event.wait(timeout=2.0)
@@ -2119,6 +2540,8 @@ class AudioPlayerPanel(wx.Panel):
             self._seek_timer.Stop()
         if hasattr(self, '_vol_speak_timer') and self._vol_speak_timer.IsRunning():
             self._vol_speak_timer.Stop()
+        if hasattr(self, '_sleep_timer') and self._sleep_timer.IsRunning():
+            self._sleep_timer.Stop()
         if hasattr(self, 'winmm_output') and self.winmm_output:
             self.winmm_output.close()
         if self.equalizer:
@@ -2133,7 +2556,7 @@ class AudioPlayerPanel(wx.Panel):
             self.vlc_instance = None
 
     def save_current_position(self):
-        if not self.main_frame.settings.get("remember_playback_position", False) or not self.video_url or not self.is_loaded or not self.player or self.is_radio_mode:
+        if self.is_local_file or not self.main_frame.settings.get("remember_playback_position", False) or not self.video_url or not self.is_loaded or not self.player or self.is_radio_mode:
             return
         try:
             pos_ms = self.player.get_time()
@@ -2177,6 +2600,11 @@ class AudioPlayerPanel(wx.Panel):
         if cached_url:
             self.current_audio_format_id = new_format_id
             self.audio_url = cached_url
+            self.current_stream_meta = {
+                'acodec': new_track.get('acodec') or '',
+                'abr': float(new_track.get('bitrate') or 0),
+                'asr': int(new_track.get('asr') or 0),
+            }
             self.resume_position_ms = resume_pos
             self.update_status(_("Switched to audio track: {}").format(new_track['label']))
             nvda.speak(_("Switched to track: {}").format(new_track['label']), constants.NVDA_VERBOSITY_DEFAULT)
@@ -2195,28 +2623,47 @@ class AudioPlayerPanel(wx.Panel):
         threading.Thread(target=self._fetch_specific_audio_url_thread, args=(new_track, resume_pos), daemon=True).start()
 
     def switch_to_video_stream(self):
+        if self.is_local_file or not self.video_url:
+            return
         resume_pos = 0
         if self.player and self.is_loaded:
             resume_pos = self.player.get_time()
             if self.is_playing: self.player.pause()
         self.update_status(_("Loading video stream..."))
         self._disable_controls()
-        self.player.stop()
+        if self.player:
+            self.player.stop()
         wx.BeginBusyCursor()
         threading.Thread(target=self._fetch_video_url_thread, args=(resume_pos,), daemon=True).start()
+
+    def switch_to_audio_only_stream(self):
+        """Returns from muxed video+audio stream back to audio-only stream when VideoPlayerFrame closes."""
+        if self.is_local_file or not self.is_loaded or not self.video_url:
+            return
+        pref_lang = (self.main_frame.settings.get("preferred_audio_language", "") or "").lower().strip()
+        candidates = [t for t in self.available_audio_tracks if t.get("url") and self._is_audio_only_format(t)]
+        if candidates:
+            target = self._select_best_audio_candidate(candidates, lossless=self._is_lossless_active(), pref_lang=pref_lang, video_open=False)
+            if target and str(target.get("id")) != str(self.current_audio_format_id):
+                self._start_seamless_stream_swap(target, was_playing=self.is_playing)
+                return
+        # Otherwise re-fetch audio-only stream cleanly
+        cur_time = self.player.get_time() if self.player else 0
+        self.resume_position_ms = cur_time if cur_time > 0 else self._last_valid_pos_ms
+        self._fetch_audio_info_and_url(self._current_request_id)
 
     def _fetch_video_url_thread(self, resume_pos_ms):
         import yt_dlp
         try:
             ydl_opts = self._get_base_ydl_opts()
-            ydl_opts['format'] = 'best'
+            ydl_opts['format'] = 'best[ext=mp4][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]/best'
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(self.video_url, download=False)
-            stream_url = info.get('url') or (info['formats'][0].get('url') if 'formats' in info else None)
+            stream_url = info.get('url') or (info['formats'][0].get('url') if info.get('formats') else None)
             if stream_url:
                 self.audio_url = stream_url
                 self.resume_position_ms = resume_pos_ms
-                wx.CallAfter(self._play_media_with_vlc)
+                wx.CallAfter(self._play_media_with_vlc, self._current_request_id)
             else:
                 raise ValueError(_("Could not extract stream URL for video."))
         except Exception as e:
@@ -2226,23 +2673,11 @@ class AudioPlayerPanel(wx.Panel):
 
     def _fetch_specific_audio_url_thread(self, new_track, resume_pos_ms):
         import yt_dlp
-        import settings_manager
         format_id = str(new_track['id'])
         try:
-            ydl_opts = {
-                'quiet': True,
-                'no_warnings': True,
-                'skip_download': True,
-                'noprogress': True,
-                'noplaylist': True,
-                'check_formats': False,
-                'nocheckcertificate': True,
-                'socket_timeout': 10,
-                'format': format_id,
-            }
-            cookies_path = settings_manager.get_effective_cookies_path(self.main_frame.settings)
-            if cookies_path and os.path.exists(cookies_path):
-                ydl_opts['cookiefile'] = cookies_path
+            ydl_opts = self._get_base_ydl_opts()
+            ydl_opts['socket_timeout'] = 10
+            ydl_opts['format'] = format_id
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(self.video_url, download=False)
@@ -2264,6 +2699,11 @@ class AudioPlayerPanel(wx.Panel):
                 self.audio_url = stream_url
                 self.resume_position_ms = resume_pos_ms
                 self.current_audio_format_id = format_id
+                self.current_stream_meta = self._extract_stream_meta(info, format_id) or {
+                    'acodec': new_track.get('acodec') or '',
+                    'abr': float(new_track.get('bitrate') or 0),
+                    'asr': int(new_track.get('asr') or 0),
+                }
 
                 def _apply_switch():
                     if self.player:
@@ -2382,13 +2822,23 @@ class AudioPlayerPanel(wx.Panel):
         if self._using_dsp_output:
             dev_idx = spatial_audio.WinMMOutput.match_device_id(device_desc)
             if not self.winmm_output.is_open() or self.winmm_output._device_id != dev_idx:
-                self.winmm_output.open(
+                prev_float = self.winmm_output.is_float
+                ok = self.winmm_output.open(
                     device_id=dev_idx,
                     sample_rate=constants.DSP_SAMPLE_RATE,
                     channels=2,
-                    bits=16,
-                    processor_fn=self.spatial_processor.process_chunk,
+                    bits=32,
+                    use_float=True,
+                    input_bits=16,
+                    processor_fn=None,
                 )
+                if ok:
+                    use_f32 = self.winmm_output.is_float
+                    self.winmm_output._processor_fn = (
+                        self.spatial_processor.process_s16_to_f32 if use_f32 else self.spatial_processor.process_chunk
+                    )
+                    if use_f32 != prev_float and self.player:
+                        self._configure_player_audio_backend(True)
         else:
             self.set_audio_device(device_id)
         if speak:
@@ -2438,7 +2888,12 @@ class AudioPlayerPanel(wx.Panel):
             self.player.set_equalizer(None)
             return
         preamp_percent = settings.get("preamp", constants.DEFAULT_PREAMP_PERCENT)
-        preamp_db = constants.EQUALIZER_MIN_GAIN + (preamp_percent / constants.PREAMP_MAX_PERCENT) * (constants.EQUALIZER_MAX_GAIN - constants.EQUALIZER_MIN_GAIN)
+        try:
+            clamped_pct = max(constants.PREAMP_MIN_PERCENT, min(constants.PREAMP_MAX_PERCENT, float(preamp_percent)))
+        except (TypeError, ValueError):
+            clamped_pct = float(constants.DEFAULT_PREAMP_PERCENT)
+        # Map 0..200% (default 100%) safely to [-12.0, +12.0] dB (100% == 0.0 dB).
+        preamp_db = ((clamped_pct - 100.0) / 100.0) * constants.EQUALIZER_PREAMP_MAX_DB
         self.equalizer.set_preamp(preamp_db)
         bands = settings.get("bands", constants.EQUALIZER_PRESETS["Flat"])
         for i, gain in enumerate(bands):
@@ -2627,7 +3082,7 @@ class AudioPlayerPanel(wx.Panel):
             return
         pct = max(0, min(99, int(percent)))
         target_ms = int((pct / 100.0) * length)
-        self.seek_to(target_ms)
+        self.seek_to(target_ms, announce=False)
         nvda.speak(_("Jumped to {pct} percent, {time}").format(pct=pct, time=utils.format_time_ms(target_ms)))
 
     def speak_track_and_audio_info(self):
@@ -2703,6 +3158,7 @@ class AudioPlayerPanel(wx.Panel):
         if not VLC_ENABLED or not file_path or not os.path.exists(file_path):
             nvda.speak(_("Audio file not found."))
             return
+        self._abort_staging_swap()
         self.stop_playback(silent=True)
         self._current_request_id += 1
         request_id = self._current_request_id
@@ -2723,6 +3179,8 @@ class AudioPlayerPanel(wx.Panel):
         self.current_audio_format_id = None
         self.current_stream_meta = {}
         self._fallback_audio_stream = None
+        self.sponsor_segments = []
+        self._skipped_sponsor_segments.clear()
         self.chapters = []
         self.chapters_button.Hide()
         self.title_text.SetValue(f"{self.video_title} - {self.video_uploader}")
@@ -2757,11 +3215,168 @@ class AudioPlayerPanel(wx.Panel):
                     if len(paths) > 1:
                         nvda.speak(_("Playing first file and added {} file(s) to Up-Next queue.").format(len(paths) - 1))
 
+    @staticmethod
+    def _release_vlc_player_async(old_player):
+        """Stops and releases a superseded LibVLC player off the audio/UI thread to prevent deadlocks."""
+        if not old_player:
+            return
+        def _dispose():
+            try:
+                old_player.stop()
+                old_player.release()
+            except Exception:
+                pass
+        threading.Thread(target=_dispose, daemon=True, name="VLCPlayerDispose").start()
+
+    def _abort_staging_swap(self, expected_gen=None):
+        """Silently cancels any in-flight background lossless pre-buffer without disturbing main playback."""
+        with self._swap_lock:
+            if expected_gen is not None and expected_gen != self._staging_generation:
+                return
+            self._staging_generation += 1
+            staging = self._staging_player
+            self._staging_player = None
+            self._staging_callbacks = None
+            self._staging_events = None
+        if self._staging_timeout_timer:
+            try:
+                self._staging_timeout_timer.Stop()
+            except Exception:
+                pass
+            self._staging_timeout_timer = None
+        if staging:
+            self._release_vlc_player_async(staging)
+
+    def _complete_seamless_swap(self, swap_gen, target_track, was_playing):
+        """Completes atomic player swap on the main UI thread after staging PCM is already live."""
+        if not self:
+            return
+        if self._staging_timeout_timer:
+            try:
+                self._staging_timeout_timer.Stop()
+            except Exception:
+                pass
+            self._staging_timeout_timer = None
+
+        with self._swap_lock:
+            if swap_gen != self._staging_generation or not self._staging_player:
+                return
+            staging = self._staging_player
+            staging_cbs = self._staging_callbacks
+            self._staging_player = None
+            self._staging_callbacks = None
+            self._staging_events = None
+
+        old_player = self.player
+        self.player = staging
+        self._dsp_callbacks = staging_cbs
+        self._dsp_cb_token = (swap_gen, self.winmm_output.is_float if self.winmm_output else False)
+        self._bind_vlc_events()
+
+        self.current_audio_format_id = str(target_track["id"])
+        self.audio_url = target_track["url"]
+        self.current_stream_meta = {
+            "acodec": target_track.get("acodec") or "",
+            "abr": float(target_track.get("bitrate") or 0),
+            "asr": int(target_track.get("asr") or 0),
+        }
+        self._fallback_audio_stream = None
+        if not was_playing and self.player:
+            try:
+                self.player.set_pause(1)
+            except Exception:
+                pass
+        if old_player and old_player is not staging:
+            self._release_vlc_player_async(old_player)
+
+    def _start_seamless_stream_swap(self, target_track, was_playing=True):
+        """
+        Pre-buffers target stream in a secondary VLC player while the active player keeps playing
+        uninterrupted, then atomically swaps to the new stream with 0 ms dead air and no Seek announcement.
+        """
+        if not self.vlc_instance or not self._using_dsp_output or not target_track.get("url"):
+            return False
+
+        self._abort_staging_swap()
+        cur_ms = self.player.get_time() if self.player else 0
+        if cur_ms < 0:
+            cur_ms = getattr(self, "_last_valid_pos_ms", 0)
+        # Compensate ~400ms pre-buffer time when actively playing so transition aligns smoothly.
+        target_sec = max(0.0, (cur_ms + (400 if was_playing else 0)) / 1000.0)
+
+        try:
+            staging = self.vlc_instance.media_player_new()
+            if not staging:
+                return False
+
+            with self._swap_lock:
+                self._staging_generation += 1
+                swap_gen = self._staging_generation
+
+            use_f32 = self.winmm_output.is_float
+
+            def _on_staging_first_frame(tok, raw_pcm):
+                # Runs inside _swap_lock from staging's AudioPlayCb on first PCM frame at target_sec.
+                if tok != self._staging_generation:
+                    return
+                self._active_audio_token = tok
+                if was_playing:
+                    self.winmm_output.write(raw_pcm)
+                if wx.GetApp() is not None:
+                    wx.CallAfter(self._complete_seamless_swap, tok, target_track, was_playing)
+
+            staging_cbs = self._build_dsp_callbacks_for_token(swap_gen, False, on_first_frame=_on_staging_first_frame)
+            cb_play, cb_pause, cb_resume, cb_flush, cb_drain, cb_vol = staging_cbs
+            staging.audio_set_callbacks(cb_play, cb_pause, cb_resume, cb_flush, cb_drain, None)
+            staging.audio_set_format(b"S16N", constants.DSP_SAMPLE_RATE, 2)
+            staging.audio_set_volume_callback(cb_vol)
+
+            media = self.vlc_instance.media_new(target_track["url"])
+            media.add_option(f":start-time={target_sec:.3f}")
+            media.add_option(":network-caching=500")
+            media.add_option(":http-reconnect")
+            staging.set_media(media)
+            media.release()
+
+            hwnd = self.main_frame.video_frame.panel.GetHandle() if (self.main_frame and self.main_frame.video_frame) else self.hidden_video_panel.GetHandle()
+            if sys.platform == 'win32':
+                staging.set_hwnd(hwnd)
+            else:
+                staging.set_xwindow(hwnd)
+
+            staging.set_rate(self.speed_slider.GetValue() / 100.0)
+            if self.equalizer:
+                eq_enabled = feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_EQUALIZER) and self.main_frame.settings.get("equalizer_enabled", False)
+                staging.set_equalizer(self.equalizer if eq_enabled else None)
+
+            ev_mgr = staging.event_manager()
+            ev_mgr.event_attach(
+                vlc.EventType.MediaPlayerEncounteredError,
+                lambda _e, g=swap_gen: wx.CallAfter(self._abort_staging_swap, g) if wx.GetApp() else None,
+            )
+
+            with self._swap_lock:
+                self._staging_player = staging
+                self._staging_callbacks = staging_cbs
+                self._staging_events = ev_mgr
+
+            if staging.play() == -1:
+                self._abort_staging_swap(swap_gen)
+                return False
+
+            self._staging_timeout_timer = wx.CallLater(10000, self._abort_staging_swap, swap_gen)
+            return True
+        except Exception as e:
+            print(f"[SeamlessSwap] Could not start background pre-buffer: {e}")
+            self._abort_staging_swap()
+            return False
+
     def on_toggle_lossless_mode(self, event=None):
         new_val = not self.main_frame.settings.get("lossless_mode", False)
         self.main_frame.settings["lossless_mode"] = new_val
         self.main_frame.save_settings()
 
+        # Lossless mode keeps Equalizer and all real-time DSP effects active!
         eq_settings = {
             "enabled": feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_EQUALIZER) and self.main_frame.settings.get("equalizer_enabled", False),
             "preamp": self.main_frame.settings.get("equalizer_preamp", constants.DEFAULT_PREAMP_PERCENT),
@@ -2769,46 +3384,40 @@ class AudioPlayerPanel(wx.Panel):
         }
         self.apply_equalizer_settings(eq_settings)
 
-        upgraded_stream = False
-        if new_val and self.is_loaded and not self.is_local_file and self.available_audio_tracks:
+        swapped_or_pending = False
+        if self.is_loaded and not self.is_local_file and self.available_audio_tracks:
             candidates = [t for t in self.available_audio_tracks if t.get("url")]
             if candidates:
                 pref_lang = (self.main_frame.settings.get("preferred_audio_language", "") or "").lower().strip()
-                lang_candidates = [
-                    t for t in candidates
-                    if pref_lang and str(t.get("lang") or "").lower().startswith(pref_lang)
-                ] if pref_lang else []
-                pool = lang_candidates or candidates
-                best = max(
-                    pool,
-                    key=lambda t: (t.get("bitrate") or 0, t.get("asr") or 0, "opus" in str(t.get("acodec") or "").lower()),
-                )
-                if str(best["id"]) != str(self.current_audio_format_id):
-                    cur_time = self.player.get_time() if self.player else 0
-                    was_playing = self.is_playing
-                    self._fallback_audio_stream = (
-                        self.audio_url,
-                        self.current_audio_format_id,
-                        dict(self.current_stream_meta or {}),
-                    )
-                    self.current_audio_format_id = str(best["id"])
-                    self.audio_url = best["url"]
-                    self.current_stream_meta = {
-                        "acodec": best.get("acodec") or "",
-                        "abr": float(best.get("bitrate") or 0),
-                        "asr": int(best.get("asr") or 0),
-                    }
-                    self.resume_position_ms = cur_time if cur_time > 0 else self._last_valid_pos_ms
-                    if self.player:
-                        self.player.stop()
-                    self._play_media_with_vlc(self._current_request_id)
-                    if not was_playing:
-                        wx.CallLater(250, lambda: self.player.set_pause(1) if self.player else None)
-                    upgraded_stream = True
-        elif not new_val:
-            self._fallback_audio_stream = None
+                video_open = bool(self.main_frame and getattr(self.main_frame, 'video_frame', None))
+                best = self._select_best_audio_candidate(candidates, lossless=new_val, pref_lang=pref_lang, video_open=video_open)
+                if best and str(best["id"]) != str(self.current_audio_format_id):
+                    swapped_or_pending = self._start_seamless_stream_swap(best, was_playing=self.is_playing)
+                    if not swapped_or_pending and not self._using_dsp_output:
+                        # Non-DSP fallback path
+                        cur_time = self.player.get_time() if self.player else 0
+                        was_playing = self.is_playing
+                        self._fallback_audio_stream = (
+                            self.audio_url,
+                            self.current_audio_format_id,
+                            dict(self.current_stream_meta or {}),
+                        )
+                        self.current_audio_format_id = str(best["id"])
+                        self.audio_url = best["url"]
+                        self.current_stream_meta = {
+                            "acodec": best.get("acodec") or "",
+                            "abr": float(best.get("bitrate") or 0),
+                            "asr": int(best.get("asr") or 0),
+                        }
+                        self.resume_position_ms = cur_time if cur_time > 0 else self._last_valid_pos_ms
+                        if self.player:
+                            self.player.stop()
+                        self._play_media_with_vlc(self._current_request_id)
+                        if not was_playing:
+                            wx.CallLater(250, lambda: self.player.set_pause(1) if self.player else None)
+                        swapped_or_pending = True
 
-        if not upgraded_stream:
+        if not swapped_or_pending:
             self._apply_dsp_backend_transition()
         nvda.speak(_("Lossless mode enabled.") if new_val else _("Lossless mode disabled."))
 
@@ -2859,7 +3468,7 @@ class AudioPlayerPanel(wx.Panel):
             if self.timer.IsRunning():
                 self.timer.Stop()
                 self.timer.Start(250)
-            self.seek_to(self.loop_a_ms)
+            self.seek_to(self.loop_a_ms, announce=False)
             nvda.speak(_("A-B Loop active from {a} to {b}.").format(a=utils.format_time_ms(self.loop_a_ms), b=utils.format_time_ms(self.loop_b_ms)))
         else:
             self.loop_a_ms = None
@@ -2874,18 +3483,21 @@ class AudioPlayerPanel(wx.Panel):
         if minutes == 0:
             self._sleep_end_time = None
             self._sleep_at_track_end = False
-            base_vol = self.main_frame.settings.get("volume", constants.DEFAULT_VOLUME_PERCENT)
-            self.spatial_processor.configure(volume_percent=base_vol)
-            if self.player and not self._using_dsp_output:
-                self.player.audio_set_volume(base_vol)
+            if hasattr(self, '_sleep_timer') and self._sleep_timer.IsRunning():
+                self._sleep_timer.Stop()
+            self._restore_volume_after_sleep()
             nvda.speak(_("Sleep timer turned off."))
         elif minutes == -1:
             self._sleep_end_time = None
             self._sleep_at_track_end = True
+            if hasattr(self, '_sleep_timer') and self._sleep_timer.IsRunning():
+                self._sleep_timer.Stop()
             nvda.speak(_("Sleep timer set to stop at the end of current track."))
         else:
             self._sleep_at_track_end = False
             self._sleep_end_time = time.time() + (minutes * 60.0)
+            if hasattr(self, '_sleep_timer'):
+                self._sleep_timer.Start(1000)
             nvda.speak(_("Sleep timer set for {} minutes.").format(minutes))
 
     def on_open_sleep_timer(self, event=None):

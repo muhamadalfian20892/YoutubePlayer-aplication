@@ -7,6 +7,149 @@ import constants
 import utils
 from translation_manager import _
 
+
+class ThemeManager:
+    """Centralized light/dark theme manager including wx.TE_RICH2 styling."""
+    THEMES = {}
+
+    @classmethod
+    def initialize(cls):
+        """Populates the theme colors with fallback defaults."""
+        try:
+            sys_win_bg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOW)
+            sys_win_fg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOWTEXT)
+            sys_list_bg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_LISTBOX)
+            sys_list_fg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_LISTBOXTEXT)
+            sys_btn_bg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_BTNFACE)
+            sys_btn_fg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_BTNTEXT)
+        except Exception:
+            sys_win_bg = wx.Colour(255, 255, 255)
+            sys_win_fg = wx.Colour(0, 0, 0)
+            sys_list_bg = wx.Colour(255, 255, 255)
+            sys_list_fg = wx.Colour(0, 0, 0)
+            sys_btn_bg = wx.Colour(240, 240, 240)
+            sys_btn_fg = wx.Colour(0, 0, 0)
+
+        cls.THEMES = {
+            constants.THEME_LIGHT: {
+                "bg": sys_win_bg, "fg": sys_win_fg,
+                "list_bg": sys_list_bg, "list_fg": sys_list_fg,
+                "btn_bg": sys_btn_bg, "btn_fg": sys_btn_fg,
+                "text_bg": sys_win_bg, "text_fg": sys_win_fg,
+            },
+            constants.THEME_DARK: {
+                "bg": wx.Colour(45, 45, 45), "fg": wx.Colour(240, 240, 240),
+                "list_bg": wx.Colour(35, 35, 35), "list_fg": wx.Colour(230, 230, 230),
+                "btn_bg": wx.Colour(75, 75, 75), "btn_fg": wx.Colour(240, 240, 240),
+                "text_bg": wx.Colour(60, 60, 60), "text_fg": wx.Colour(230, 230, 230),
+            }
+        }
+
+    @classmethod
+    def _apply_rich_text_attr(cls, win, fg, bg):
+        if isinstance(win, wx.TextCtrl) and (win.GetWindowStyleFlag() & (wx.TE_RICH | wx.TE_RICH2)):
+            attr = wx.TextAttr(fg, bg)
+            win.SetDefaultStyle(attr)
+            last_pos = win.GetLastPosition()
+            if last_pos > 0:
+                win.SetStyle(0, last_pos, attr)
+
+    @classmethod
+    def apply(cls, window, theme_name):
+        if not cls.THEMES:
+            cls.initialize()
+        if not window:
+            return
+
+        if theme_name == constants.THEME_LIGHT:
+            light_colors = cls.THEMES.get(constants.THEME_LIGHT, {})
+            light_fg = light_colors.get("text_fg", wx.Colour(0, 0, 0))
+            light_bg = light_colors.get("text_bg", wx.Colour(255, 255, 255))
+            window.Freeze()
+            try:
+                def reset_colors_recursive(win):
+                    try:
+                        win.SetBackgroundColour(wx.NullColour)
+                        win.SetForegroundColour(wx.NullColour)
+                        cls._apply_rich_text_attr(win, light_fg, light_bg)
+                    except Exception:
+                        pass
+                    for child in win.GetChildren():
+                        reset_colors_recursive(child)
+                reset_colors_recursive(window)
+                try:
+                    window.SetBackgroundColour(wx.SystemSettings.GetColour(wx.SYS_COLOUR_BTNFACE))
+                    window.Refresh()
+                except Exception:
+                    pass
+            finally:
+                if window and window.IsFrozen():
+                    window.Thaw()
+            return
+
+        colors = cls.THEMES.get(theme_name, cls.THEMES.get(constants.THEME_DARK))
+        if not colors:
+            return
+
+        window.Freeze()
+        try:
+            def apply_colors_recursive(win):
+                try:
+                    if isinstance(win, (wx.ListBox, wx.CheckListBox, wx.ListCtrl)):
+                        win.SetBackgroundColour(colors["list_bg"])
+                        win.SetForegroundColour(colors["list_fg"])
+                    elif isinstance(win, (wx.TextCtrl, wx.ComboBox, wx.SearchCtrl)):
+                        win.SetBackgroundColour(colors["text_bg"])
+                        win.SetForegroundColour(colors["text_fg"])
+                        cls._apply_rich_text_attr(win, colors["text_fg"], colors["text_bg"])
+                    elif isinstance(win, wx.Button):
+                        win.SetBackgroundColour(colors["btn_bg"])
+                        win.SetForegroundColour(colors["btn_fg"])
+                    elif isinstance(win, (wx.StaticBox, wx.CheckBox, wx.RadioBox, wx.StaticText)):
+                        win.SetBackgroundColour(colors["bg"])
+                        win.SetForegroundColour(colors["fg"])
+                    else:
+                        win.SetBackgroundColour(colors["bg"])
+                        win.SetForegroundColour(colors["fg"])
+                except Exception:
+                    pass
+                for child in win.GetChildren():
+                    apply_colors_recursive(child)
+            apply_colors_recursive(window)
+            try:
+                window.Refresh()
+            except Exception:
+                pass
+        finally:
+            if window and window.IsFrozen():
+                window.Thaw()
+
+    @classmethod
+    def apply_from_parent(cls, window):
+        """Applies the active theme (from parent/top window settings) to newly created dialogs."""
+        if not window:
+            return
+        theme_name = constants.DEFAULT_THEME
+        try:
+            p = window.GetParent()
+            while p is not None:
+                if hasattr(p, 'settings') and isinstance(p.settings, dict):
+                    theme_name = p.settings.get("theme", constants.DEFAULT_THEME)
+                    break
+                if hasattr(p, 'main_frame') and hasattr(p.main_frame, 'settings'):
+                    theme_name = p.main_frame.settings.get("theme", constants.DEFAULT_THEME)
+                    break
+                p = p.GetParent()
+            else:
+                app = wx.GetApp()
+                top = app.GetTopWindow() if app else None
+                if top and hasattr(top, 'settings') and isinstance(top.settings, dict):
+                    theme_name = top.settings.get("theme", constants.DEFAULT_THEME)
+        except Exception:
+            pass
+        if theme_name == constants.THEME_DARK:
+            cls.apply(window, theme_name)
+
 class LanguageSelectionDialog(wx.Dialog):
     """
     A dialog for selecting the application's display language.
@@ -24,6 +167,7 @@ class LanguageSelectionDialog(wx.Dialog):
         
         self.InitUI()
         self.retranslate_ui()
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
         
         # Play popup open sound
@@ -106,6 +250,7 @@ class SoundSettingsDialog(wx.Dialog):
         self.InitUI()
         self.retranslate_ui()
         self.load_initial_settings()
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
         self.SetInitialSize((550, 500))
 
@@ -267,6 +412,7 @@ class SearchResultsDialog(wx.Dialog):
         
         self.InitUI()
         self.retranslate_ui()
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
 
         # Play popup open sound
@@ -379,6 +525,7 @@ class KeyCaptureDialog(wx.Dialog):
         
         self.InitUI()
         self.retranslate_ui()
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
 
         # Play popup open sound
@@ -400,11 +547,49 @@ class KeyCaptureDialog(wx.Dialog):
         self.label.SetLabel(_("Press the desired key combination now...\n(Press Escape to cancel)"))
         self.panel.Layout()
 
+    _WXK_TO_VK = {
+        wx.WXK_BACK: 0x08,
+        wx.WXK_TAB: 0x09,
+        wx.WXK_RETURN: 0x0D,
+        wx.WXK_NUMPAD_ENTER: 0x0D,
+        wx.WXK_SPACE: 0x20,
+        wx.WXK_PAGEUP: 0x21,
+        wx.WXK_PAGEDOWN: 0x22,
+        wx.WXK_END: 0x23,
+        wx.WXK_HOME: 0x24,
+        wx.WXK_LEFT: constants.VK_LEFT,
+        wx.WXK_UP: constants.VK_UP,
+        wx.WXK_RIGHT: constants.VK_RIGHT,
+        wx.WXK_DOWN: constants.VK_DOWN,
+        wx.WXK_INSERT: 0x2D,
+        wx.WXK_DELETE: 0x2E,
+        wx.WXK_NUMPAD0: 0x60, wx.WXK_NUMPAD1: 0x61, wx.WXK_NUMPAD2: 0x62,
+        wx.WXK_NUMPAD3: 0x63, wx.WXK_NUMPAD4: 0x64, wx.WXK_NUMPAD5: 0x65,
+        wx.WXK_NUMPAD6: 0x66, wx.WXK_NUMPAD7: 0x67, wx.WXK_NUMPAD8: 0x68,
+        wx.WXK_NUMPAD9: 0x69,
+        wx.WXK_NUMPAD_MULTIPLY: 0x6A,
+        wx.WXK_NUMPAD_ADD: 0x6B,
+        wx.WXK_NUMPAD_SUBTRACT: 0x6D,
+        wx.WXK_NUMPAD_DECIMAL: 0x6E,
+        wx.WXK_NUMPAD_DIVIDE: 0x6F,
+        wx.WXK_MEDIA_NEXT_TRACK: 0xB0,
+        wx.WXK_MEDIA_PREV_TRACK: 0xB1,
+        wx.WXK_MEDIA_STOP: 0xB2,
+        wx.WXK_MEDIA_PLAY_PAUSE: 0xB3,
+        ord(';'): 0xBA, ord('='): 0xBB, ord(','): 0xBC, ord('-'): 0xBD,
+        ord('.'): 0xBE, ord('/'): 0xBF, ord('`'): 0xC0, ord('['): 0xDB,
+        ord('\\'): 0xDC, ord(']'): 0xDD, ord("'"): 0xDE,
+    }
+
     def on_key_down(self, event):
         key_code = event.GetKeyCode()
         mods = event.GetModifiers()
         
-        if key_code in (wx.WXK_CONTROL, wx.WXK_ALT, wx.WXK_SHIFT, wx.WXK_WINDOWS_LEFT, wx.WXK_WINDOWS_RIGHT):
+        if key_code in (
+            wx.WXK_CONTROL, wx.WXK_ALT, wx.WXK_SHIFT,
+            wx.WXK_WINDOWS_LEFT, wx.WXK_WINDOWS_RIGHT,
+            wx.WXK_CAPITAL, wx.WXK_NUMLOCK, wx.WXK_SCROLL, wx.WXK_NONE
+        ):
             return
 
         if key_code == wx.WXK_ESCAPE:
@@ -416,16 +601,20 @@ class KeyCaptureDialog(wx.Dialog):
             if mods & wx.ACCEL_ALT: win_mods |= constants.MOD_ALT
             if mods & wx.ACCEL_CTRL: win_mods |= constants.MOD_CONTROL
             if mods & wx.ACCEL_SHIFT: win_mods |= constants.MOD_SHIFT
-            
-            # Map common wx keys to VK codes for Windows API
-            wx_to_vk = {
-                wx.WXK_LEFT: constants.VK_LEFT,
-                wx.WXK_RIGHT: constants.VK_RIGHT,
-                wx.WXK_UP: constants.VK_UP,
-                wx.WXK_DOWN: constants.VK_DOWN,
-            }
-            vk_code = wx_to_vk.get(key_code, key_code)
-            
+
+            if win_mods == 0:
+                nvda.speak(_("Global shortcuts require at least one modifier key such as Ctrl, Alt, or Shift."), constants.NVDA_VERBOSITY_DEFAULT)
+                return
+
+            if wx.WXK_F1 <= key_code <= wx.WXK_F24:
+                vk_code = 0x70 + (key_code - wx.WXK_F1)
+            elif key_code in self._WXK_TO_VK:
+                vk_code = self._WXK_TO_VK[key_code]
+            elif ord('a') <= key_code <= ord('z'):
+                vk_code = key_code - 32
+            else:
+                vk_code = key_code
+
             self.new_key_combo = (win_mods, vk_code)
         else:
             wx_mods = wx.ACCEL_NORMAL
@@ -458,6 +647,7 @@ class KeyboardShortcutsDialog(wx.Dialog):
 
         self.InitUI()
         self.retranslate_ui()
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
 
     def InitUI(self):
@@ -539,33 +729,55 @@ class KeyboardShortcutsDialog(wx.Dialog):
             if mods & constants.MOD_CONTROL: parts.append("Ctrl")
             if mods & constants.MOD_ALT: parts.append("Alt")
             if mods & constants.MOD_SHIFT: parts.append("Shift")
+            if mods & getattr(constants, 'MOD_WIN', 0x0008): parts.append("Win")
+
+            vk_map = {
+                0x08: "Backspace", 0x09: "Tab", 0x0D: "Enter", 0x1B: "Escape",
+                0x20: "Space", 0x21: "PageUp", 0x22: "PageDown", 0x23: "End", 0x24: "Home",
+                constants.VK_LEFT: "Left", constants.VK_UP: "Up",
+                constants.VK_RIGHT: "Right", constants.VK_DOWN: "Down",
+                0x2D: "Insert", 0x2E: "Delete",
+                0x60: "Numpad 0", 0x61: "Numpad 1", 0x62: "Numpad 2", 0x63: "Numpad 3", 0x64: "Numpad 4",
+                0x65: "Numpad 5", 0x66: "Numpad 6", 0x67: "Numpad 7", 0x68: "Numpad 8", 0x69: "Numpad 9",
+                0x6A: "Numpad *", 0x6B: "Numpad +", 0x6D: "Numpad -", 0x6E: "Numpad .", 0x6F: "Numpad /",
+                0xB0: "Media Next", 0xB1: "Media Previous", 0xB2: "Media Stop", 0xB3: "Media Play/Pause",
+                0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/",
+                0xC0: "`", 0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'",
+            }
+            for f_idx in range(1, 25):
+                vk_map[0x70 + (f_idx - 1)] = f"F{f_idx}"
+
+            if key in vk_map:
+                parts.append(vk_map[key])
+            elif (0x30 <= key <= 0x39) or (0x41 <= key <= 0x5A):
+                parts.append(chr(key))
+            elif 32 < key < 127 and chr(key).isprintable():
+                parts.append(chr(key).upper())
+            else:
+                parts.append(f"Keycode {key}")
         else:
             if mods & wx.ACCEL_CTRL: parts.append("Ctrl")
             if mods & wx.ACCEL_ALT: parts.append("Alt")
             if mods & wx.ACCEL_SHIFT: parts.append("Shift")
-        
-        key_map = {
-            wx.WXK_LEFT: "Left", wx.WXK_RIGHT: "Right", wx.WXK_UP: "Up", wx.WXK_DOWN: "Down",
-            wx.WXK_RETURN: "Enter", wx.WXK_TAB: "Tab", wx.WXK_BACK: "Backspace",
-            wx.WXK_DELETE: "Delete", wx.WXK_ESCAPE: "Escape", wx.WXK_SPACE: "Space"
-        }
-        
-        if is_global:
-            vk_map = {
-                constants.VK_LEFT: "Left", constants.VK_RIGHT: "Right",
-                constants.VK_UP: "Up", constants.VK_DOWN: "Down"
-            }
-            key_map.update(vk_map)
 
-        if key in key_map:
-            parts.append(key_map[key])
-        elif wx.WXK_F1 <= key <= wx.WXK_F24:
-            parts.append(f"F{key - wx.WXK_F1 + 1}")
-        elif 32 < key < 127 and chr(key).isprintable():
-            parts.append(chr(key).upper())
-        else:
-            parts.append(f"Keycode {key}")
-            
+            key_map = {
+                wx.WXK_LEFT: "Left", wx.WXK_RIGHT: "Right", wx.WXK_UP: "Up", wx.WXK_DOWN: "Down",
+                wx.WXK_RETURN: "Enter", wx.WXK_NUMPAD_ENTER: "Numpad Enter",
+                wx.WXK_TAB: "Tab", wx.WXK_BACK: "Backspace",
+                wx.WXK_DELETE: "Delete", wx.WXK_INSERT: "Insert",
+                wx.WXK_HOME: "Home", wx.WXK_END: "End",
+                wx.WXK_PAGEUP: "PageUp", wx.WXK_PAGEDOWN: "PageDown",
+                wx.WXK_ESCAPE: "Escape", wx.WXK_SPACE: "Space",
+            }
+            if key in key_map:
+                parts.append(key_map[key])
+            elif wx.WXK_F1 <= key <= wx.WXK_F24:
+                parts.append(f"F{key - wx.WXK_F1 + 1}")
+            elif 32 < key < 127 and chr(key).isprintable():
+                parts.append(chr(key).upper())
+            else:
+                parts.append(f"Keycode {key}")
+
         return "+".join(parts)
 
     def on_item_select(self, event):
@@ -593,6 +805,17 @@ class KeyboardShortcutsDialog(wx.Dialog):
             if dlg.ShowModal() == wx.ID_OK:
                 new_combo = dlg.get_key_combo()
                 if new_combo:
+                    for other_key, other_spec in constants.CUSTOMIZABLE_ACTIONS.items():
+                        if other_key == action_key or other_spec.get("type") != action_type:
+                            continue
+                        existing = self.config.get(other_key, other_spec.get("default"))
+                        if tuple(existing) == tuple(new_combo):
+                            conflict_msg = _("That shortcut is already assigned to '{action}'. Choose another combination.").format(
+                                action=_(other_spec["description"])
+                            )
+                            nvda.speak(conflict_msg, constants.NVDA_VERBOSITY_DEFAULT)
+                            utils.show_error_dialog(self, conflict_msg, _("Duplicate Shortcut"))
+                            return
                     self.config[action_key] = new_combo
                     self.populate_list()
                     nvda.speak(_("Shortcut changed."), constants.NVDA_VERBOSITY_DEFAULT)
@@ -642,6 +865,7 @@ class EqualizerDialog(wx.Dialog):
         self.panel = wx.Panel(self)
         self.InitUI()
         self.load_settings()
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
 
         # Play popup open sound
@@ -724,7 +948,8 @@ class EqualizerDialog(wx.Dialog):
         self.enable_check.SetValue(self.settings.get("enabled", False))
         self.preamp_slider.SetValue(self.settings.get("preamp", constants.DEFAULT_PREAMP_PERCENT))
         
-        bands = self.settings.get("bands", constants.EQUALIZER_PRESETS["Flat"])
+        bands = list(self.settings.get("bands", constants.EQUALIZER_PRESETS["Flat"]))
+        self.settings["bands"] = bands
         for i, slider in enumerate(self.band_sliders):
             slider.SetValue(int(bands[i] * 10))
 
@@ -742,7 +967,7 @@ class EqualizerDialog(wx.Dialog):
             self.preset_choice.AppendItems(sorted(custom_presets.keys()))
         
         target = selected_name or self.settings.get("preset_name")
-        if target and self.preset_choice.FindString(target) != wx.NOT_FOUND:
+        if target and target != "---" and self.preset_choice.FindString(target) != wx.NOT_FOUND:
             self.preset_choice.SetStringSelection(target)
         else:
             current_bands = self.settings.get("bands")
@@ -757,28 +982,44 @@ class EqualizerDialog(wx.Dialog):
                     break
             if not matched:
                 self.preset_choice.SetSelection(0)
+        sel_name = self.preset_choice.GetStringSelection()
+        if hasattr(self, 'delete_preset_btn'):
+            can_del = (sel_name in custom_presets) and self.enable_check.IsChecked()
+            self.delete_preset_btn.Enable(can_del)
 
     def on_enable_toggle(self, event):
         is_enabled = self.enable_check.IsChecked()
         self.settings["enabled"] = is_enabled
-        for ctrl in [self.preset_choice, self.preamp_slider, self.save_preset_btn, self.delete_preset_btn, self.reset_btn] + self.band_sliders:
+        for ctrl in [self.preset_choice, self.preamp_slider, self.save_preset_btn, self.reset_btn] + self.band_sliders:
             ctrl.Enable(is_enabled)
-        if self.main_frame:
+        sel_name = self.preset_choice.GetStringSelection()
+        can_del = is_enabled and (sel_name in self.settings.get("custom_presets", {}))
+        self.delete_preset_btn.Enable(can_del)
+        if self.main_frame and hasattr(self.main_frame, 'audio_player_panel'):
             self.main_frame.audio_player_panel.apply_equalizer_settings(self.settings)
 
     def on_preset_select(self, event):
         selection_str = self.preset_choice.GetStringSelection()
-        
-        all_presets = constants.EQUALIZER_PRESETS.copy()
-        all_presets.update(self.settings.get("custom_presets", {}))
+        if selection_str == "---":
+            prev = self.settings.get("preset_name", _("<Custom>"))
+            if prev != "---" and self.preset_choice.FindString(prev) != wx.NOT_FOUND:
+                self.preset_choice.SetStringSelection(prev)
+            else:
+                self.preset_choice.SetSelection(0)
+            self.delete_preset_btn.Disable()
+            return
+
+        all_presets = {k: list(v) for k, v in constants.EQUALIZER_PRESETS.items()}
+        for ck, cv in self.settings.get("custom_presets", {}).items():
+            all_presets[ck] = list(cv)
 
         if selection_str in all_presets:
-            bands = all_presets[selection_str]
+            bands = list(all_presets[selection_str])
             self.settings["bands"] = bands
             self.settings["preset_name"] = selection_str
             for i, slider in enumerate(self.band_sliders):
                 slider.SetValue(int(bands[i] * 10))
-            self.apply_and_speak_changes()
+            self.apply_and_speak_changes(speak_text=_("Equalizer preset: {}").format(selection_str))
         elif selection_str == _("<Custom>"):
             self.settings["preset_name"] = _("<Custom>")
             self.delete_preset_btn.Disable()
@@ -792,20 +1033,29 @@ class EqualizerDialog(wx.Dialog):
         self.settings["preset_name"] = _("<Custom>")
         self.apply_and_speak_changes(speak_text=_("Pre-amp {} percent").format(val))
         self.preset_choice.SetSelection(0)
+        self.delete_preset_btn.Disable()
         
     def on_band_change(self, event):
         bands = [s.GetValue() / 10.0 for s in self.band_sliders]
         self.settings["bands"] = bands
         self.settings["preset_name"] = _("<Custom>")
-        self.apply_and_speak_changes()
+        speak_msg = None
+        src = event.GetEventObject() if event else None
+        if src in self.band_sliders:
+            idx = self.band_sliders.index(src)
+            freq = constants.EQUALIZER_FREQUENCIES[idx]
+            freq_lbl = f"{freq/1000:.1f}k" if freq >= 1000 else f"{freq}"
+            speak_msg = _("{freq} Hz: {gain:+.1f} dB").format(freq=freq_lbl, gain=bands[idx])
+        self.apply_and_speak_changes(speak_text=speak_msg)
         self.preset_choice.SetSelection(0)
+        self.delete_preset_btn.Disable()
 
     def on_save_preset(self, event):
         with wx.TextEntryDialog(self, _("Enter a name for the new preset:"), _("Save Preset")) as dlg:
             if dlg.ShowModal() == wx.ID_OK:
                 name = dlg.GetValue().strip()
-                if not name:
-                    utils.show_error_dialog(self, _("Preset name cannot be empty."))
+                if not name or name == "---":
+                    utils.show_error_dialog(self, _("Preset name cannot be empty or '---'."))
                     return
                 if name == _("<Custom>") or name in constants.EQUALIZER_PRESETS:
                     utils.show_error_dialog(self, _("Cannot overwrite a built-in preset name."))
@@ -813,7 +1063,7 @@ class EqualizerDialog(wx.Dialog):
                 
                 if "custom_presets" not in self.settings:
                     self.settings["custom_presets"] = {}
-                self.settings["custom_presets"][name] = self.settings["bands"]
+                self.settings["custom_presets"][name] = list(self.settings["bands"])
                 self.settings["preset_name"] = name
                 self.populate_presets(selected_name=name)
                 self.preset_choice.SetStringSelection(name)
@@ -823,20 +1073,22 @@ class EqualizerDialog(wx.Dialog):
         selection_str = self.preset_choice.GetStringSelection()
         custom_presets = self.settings.get("custom_presets", {})
         if selection_str in custom_presets:
+            st = getattr(self.main_frame, 'settings', {}) if self.main_frame else {}
             with wx.MessageDialog(self, _("Are you sure you want to delete the preset '{}'?").format(selection_str), _("Confirm Delete"), wx.YES_NO | wx.ICON_WARNING) as dlg:
-                utils.play_sound(self.main_frame.settings, "confirm_prompt")
+                utils.play_sound(st, "confirm_prompt")
                 if dlg.ShowModal() == wx.ID_YES:
                     del custom_presets[selection_str]
                     self.populate_presets()
                     nvda.speak(_("Preset '{}' deleted.").format(selection_str), constants.NVDA_VERBOSITY_DEFAULT)
 
     def on_reset(self, event):
-        flat_bands = constants.EQUALIZER_PRESETS["Flat"]
+        flat_bands = constants.EQUALIZER_PRESETS["Flat"].copy()
         self.settings["bands"] = flat_bands
         self.settings["preset_name"] = "Flat"
         for i, slider in enumerate(self.band_sliders):
             slider.SetValue(int(flat_bands[i] * 10))
         self.preset_choice.SetStringSelection("Flat")
+        self.delete_preset_btn.Disable()
         self.apply_and_speak_changes(speak_text=_("Equalizer reset to flat."))
 
     def apply_and_speak_changes(self, speak_text=None):
@@ -860,10 +1112,16 @@ class SpatialAudioDialog(wx.Dialog):
         self.main_frame = parent
         self.settings = copy.deepcopy(spatial_settings)
         self._original_settings = copy.deepcopy(spatial_settings)
+        self._original_mono_audio = bool(
+            parent.settings.get("mono_audio", False)
+            if parent and hasattr(parent, "settings") and isinstance(parent.settings, dict)
+            else False
+        )
 
         self.panel = wx.Panel(self)
         self.InitUI()
         self.load_settings()
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
 
         app = wx.GetApp()
@@ -1010,13 +1268,23 @@ class SpatialAudioDialog(wx.Dialog):
             nvda.speak(_("Spatial preset: {}").format(sel), constants.NVDA_VERBOSITY_DEFAULT)
 
     def on_slider_change(self, event):
-        self.settings["width"] = self.width_slider.GetValue()
-        self.settings["room_size"] = self.room_slider.GetValue()
-        self.settings["depth"] = self.depth_slider.GetValue()
+        w = self.width_slider.GetValue()
+        r = self.room_slider.GetValue()
+        d = self.depth_slider.GetValue()
+        self.settings["width"] = w
+        self.settings["room_size"] = r
+        self.settings["depth"] = d
         self.settings["preset"] = _("<Custom>")
         self.preset_choice.SetSelection(0)
         self._update_value_labels()
         self._apply_preview()
+        src = event.GetEventObject() if event else None
+        if src == self.width_slider:
+            nvda.speak(_("Soundstage Width: {} percent").format(w), constants.NVDA_VERBOSITY_VERBOSE)
+        elif src == self.room_slider:
+            nvda.speak(_("Room Size: {} percent").format(r), constants.NVDA_VERBOSITY_VERBOSE)
+        elif src == self.depth_slider:
+            nvda.speak(_("3D Depth: {} percent").format(d), constants.NVDA_VERBOSITY_VERBOSE)
 
     def on_reset(self, event):
         preset = constants.DEFAULT_SPATIAL_PRESET
@@ -1047,6 +1315,10 @@ class SpatialAudioDialog(wx.Dialog):
 
     def on_cancel(self, event):
         self.settings = copy.deepcopy(self._original_settings)
+        if self.main_frame and hasattr(self.main_frame, 'settings') and isinstance(self.main_frame.settings, dict):
+            self.main_frame.settings["mono_audio"] = self._original_mono_audio
+            if hasattr(self.main_frame, 'audio_player_panel') and hasattr(self.main_frame.audio_player_panel, 'apply_mono_audio_setting'):
+                self.main_frame.audio_player_panel.apply_mono_audio_setting(self._original_mono_audio)
         self._apply_preview()
         if self.IsModal():
             self.EndModal(wx.ID_CANCEL)
@@ -1070,7 +1342,15 @@ class BookmarksDialog(wx.Dialog):
         self.panel = wx.Panel(self)
         self.InitUI()
         self.populate_bookmarks()
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
+        self._last_bookmark_snapshot = list(
+            self.main_frame.settings.get("playback_bookmarks", {}).get(self.video_url, [])
+        )
+        self._refresh_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._on_refresh_timer, self._refresh_timer)
+        self._refresh_timer.Start(2000)
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
 
         # Play popup open sound
         app = wx.GetApp()
@@ -1115,6 +1395,31 @@ class BookmarksDialog(wx.Dialog):
         self.delete_btn.Bind(wx.EVT_BUTTON, self.on_delete)
         close_btn.Bind(wx.EVT_BUTTON, self.on_close)
         self.Bind(wx.EVT_CLOSE, self.on_close)
+        self.Bind(wx.EVT_CHAR_HOOK, self.on_char_hook)
+
+    def on_char_hook(self, event):
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.on_close(None)
+        else:
+            event.Skip()
+
+    def _on_destroy(self, event):
+        if event.GetEventObject() is self and hasattr(self, '_refresh_timer') and self._refresh_timer.IsRunning():
+            self._refresh_timer.Stop()
+        event.Skip()
+
+    def _on_refresh_timer(self, event):
+        if not self or self.IsBeingDeleted():
+            return
+        cur_url = getattr(self.audio_player, 'current_url', None) or self.video_url
+        if cur_url != self.video_url:
+            self.video_url = cur_url
+            self._last_bookmark_snapshot = None
+        current = self.main_frame.settings.get("playback_bookmarks", {}).get(self.video_url, [])
+        snap = [(b.get('time'), b.get('desc')) for b in current]
+        if snap != self._last_bookmark_snapshot:
+            self._last_bookmark_snapshot = snap
+            self.populate_bookmarks()
 
     def on_list_key_down(self, event):
         keyCode = event.GetKeyCode()
@@ -1129,6 +1434,8 @@ class BookmarksDialog(wx.Dialog):
             event.Skip()
 
     def on_close(self, event):
+        if hasattr(self, '_refresh_timer') and self._refresh_timer.IsRunning():
+            self._refresh_timer.Stop()
         self.EndModal(wx.ID_CLOSE)
 
     def populate_bookmarks(self):
@@ -1137,6 +1444,9 @@ class BookmarksDialog(wx.Dialog):
         
         if not bookmarks:
             self.bookmark_list.Append(_("No bookmarks for this track."))
+            focus = wx.Window.FindFocus()
+            if focus in (self.bookmark_list, self.goto_btn, self.edit_btn, self.delete_btn):
+                self.add_btn.SetFocus()
             self.bookmark_list.Disable()
         else:
             bookmarks.sort(key=lambda b: b.get('time', 0))
@@ -1145,7 +1455,10 @@ class BookmarksDialog(wx.Dialog):
                 desc = bm.get('desc', _('No description'))
                 self.bookmark_list.Append(f"{time_str} - {desc}", clientData=bm)
             self.bookmark_list.Enable()
+            if self.bookmark_list.GetCount() > 0 and self.bookmark_list.GetSelection() == wx.NOT_FOUND:
+                self.bookmark_list.SetSelection(0)
         
+        self._last_bookmark_snapshot = [(b.get('time'), b.get('desc')) for b in bookmarks]
         self.on_selection_change(None)
 
     def on_selection_change(self, event):
@@ -1237,6 +1550,7 @@ class PlaylistCountDialog(wx.Dialog):
         self.panel = wx.Panel(self)
         self.InitUI()
         self.retranslate_ui()
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
 
     def InitUI(self):
@@ -1367,6 +1681,7 @@ class MultiLinkEntryDialog(wx.Dialog):
         panel.SetSizer(main_sizer)
         
         self.SetInitialSize((560, 320))
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
         
         # Bind batch action events
@@ -1392,17 +1707,27 @@ class MultiLinkEntryDialog(wx.Dialog):
         self.count_label.SetLabel(_("{count} link(s) detected").format(count=len(urls)))
 
     def on_paste(self, event=None):
+        pasted = False
         if wx.TheClipboard.Open():
-            if wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_TEXT)):
-                data = wx.TextDataObject()
-                wx.TheClipboard.GetData(data)
-                clip_text = data.GetText()
-                if clip_text:
-                    curr = self.text_ctrl.GetValue()
-                    new_val = (curr + "\n" + clip_text).strip() if curr.strip() else clip_text.strip()
-                    self.text_ctrl.SetValue(new_val)
-                    self.on_text_change()
-            wx.TheClipboard.Close()
+            try:
+                for fmt in (wx.DF_UNICODETEXT, wx.DF_TEXT):
+                    if wx.TheClipboard.IsSupported(wx.DataFormat(fmt)):
+                        data = wx.TextDataObject()
+                        if wx.TheClipboard.GetData(data):
+                            clip_text = data.GetText()
+                            if clip_text:
+                                curr = self.text_ctrl.GetValue()
+                                new_val = (curr + "\n" + clip_text).strip() if curr.strip() else clip_text.strip()
+                                self.text_ctrl.SetValue(new_val)
+                                self.on_text_change()
+                                pasted = True
+                                break
+            finally:
+                wx.TheClipboard.Close()
+        if pasted:
+            nvda.speak(_("Pasted URLs from clipboard."), constants.NVDA_VERBOSITY_DEFAULT)
+        else:
+            nvda.speak(_("Clipboard does not contain text."), constants.NVDA_VERBOSITY_DEFAULT)
 
     def on_import_file(self, event=None):
         with wx.FileDialog(self, _("Import URLs from Text File"), wildcard="Text Files (*.txt)|*.txt|All Files (*.*)|*.*", style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST) as dlg:
@@ -1422,6 +1747,7 @@ class MultiLinkEntryDialog(wx.Dialog):
     def on_clear(self, event=None):
         self.text_ctrl.Clear()
         self.on_text_change()
+        nvda.speak(_("Links cleared."), constants.NVDA_VERBOSITY_DEFAULT)
 
     def get_value(self):
         return self.text_ctrl.GetValue()
@@ -1446,6 +1772,7 @@ class CommandPaletteDialog(wx.Dialog):
         
         self.InitUI()
         self.populate_list()
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
         self.SetInitialSize((500, 350))
         wx.CallAfter(self.search_ctrl.SetFocus)
@@ -1561,6 +1888,7 @@ class WhatsNewDialog(wx.Dialog):
             else:
                 e.Skip()
         self.Bind(wx.EVT_CHAR_HOOK, on_key)
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
 
 
@@ -1607,6 +1935,7 @@ class SleepTimerDialog(wx.Dialog):
         vbox.Add(btns, 0, wx.ALIGN_RIGHT | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
 
         panel.SetSizer(vbox)
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
         wx.CallAfter(self.choice_list.SetFocus)
 
@@ -1679,9 +2008,18 @@ class UpNextQueueDialog(wx.Dialog):
         vbox.Add(btn_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
         panel.SetSizer(vbox)
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
+        self._last_queue_snapshot = [
+            (item.get("url"), item.get("title")) for item in getattr(self.audio_player, "up_next_queue", [])
+        ]
         self.refresh_queue()
         wx.CallAfter(self.queue_list.SetFocus)
+
+        self._refresh_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._on_refresh_timer, self._refresh_timer)
+        self._refresh_timer.Start(1500)
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
 
         self.queue_list.Bind(wx.EVT_LISTBOX_DCLICK, self.on_play_selected)
         self.queue_list.Bind(wx.EVT_KEY_DOWN, self.on_list_key)
@@ -1690,15 +2028,38 @@ class UpNextQueueDialog(wx.Dialog):
         self.down_btn.Bind(wx.EVT_BUTTON, lambda e: self._move_item(1))
         self.remove_btn.Bind(wx.EVT_BUTTON, self.on_remove)
         self.clear_btn.Bind(wx.EVT_BUTTON, self.on_clear)
-        self.close_btn.Bind(wx.EVT_BUTTON, lambda e: self.EndModal(wx.ID_CLOSE))
-        self.Bind(wx.EVT_CLOSE, lambda e: self.EndModal(wx.ID_CLOSE))
+        self.close_btn.Bind(wx.EVT_BUTTON, self._on_close)
+        self.Bind(wx.EVT_CLOSE, self._on_close)
         self.Bind(wx.EVT_CHAR_HOOK, self.on_char_hook)
+
+    def _on_destroy(self, event):
+        if event.GetEventObject() is self and hasattr(self, '_refresh_timer') and self._refresh_timer.IsRunning():
+            self._refresh_timer.Stop()
+        event.Skip()
+
+    def _on_close(self, event):
+        if hasattr(self, '_refresh_timer') and self._refresh_timer.IsRunning():
+            self._refresh_timer.Stop()
+        self.EndModal(wx.ID_CLOSE)
+
+    def _on_refresh_timer(self, event):
+        if not self or self.IsBeingDeleted():
+            return
+        queue = getattr(self.audio_player, "up_next_queue", [])
+        snap = [(item.get("url"), item.get("title")) for item in queue]
+        if snap != self._last_queue_snapshot:
+            cur_sel = self.queue_list.GetSelection()
+            self.refresh_queue(select_idx=None if cur_sel == wx.NOT_FOUND else cur_sel)
 
     def refresh_queue(self, select_idx=None):
         queue = getattr(self.audio_player, "up_next_queue", [])
+        self._last_queue_snapshot = [(item.get("url"), item.get("title")) for item in queue]
         self.queue_list.Clear()
         if not queue:
             self.queue_list.Append(_("Up-Next queue is empty."))
+            focus = wx.Window.FindFocus()
+            if focus in (self.queue_list, self.play_btn, self.up_btn, self.down_btn, self.remove_btn, self.clear_btn):
+                self.close_btn.SetFocus()
             self.queue_list.Disable()
             self.status_label.SetLabel(_("No queued tracks."))
             for b in (self.play_btn, self.up_btn, self.down_btn, self.remove_btn, self.clear_btn):
@@ -1769,9 +2130,10 @@ class UpNextQueueDialog(wx.Dialog):
 class UpdateDownloadDialog(wx.Dialog):
     """Accessible update download progress dialog with zero backend exposure."""
 
-    def __init__(self, parent, version_label):
+    def __init__(self, parent, version_label, on_cancel_cb=None):
         super().__init__(parent, title=_("Updating Tunevia"), size=(430, 190), style=wx.DEFAULT_DIALOG_STYLE)
         self.cancel_event = None
+        self.on_cancel_cb = on_cancel_cb
         self._last_spoken_milestone = -1
 
         panel = wx.Panel(self)
@@ -1792,12 +2154,22 @@ class UpdateDownloadDialog(wx.Dialog):
         vbox.Add(self.cancel_btn, 0, wx.ALIGN_RIGHT | wx.RIGHT | wx.BOTTOM, 12)
 
         panel.SetSizer(vbox)
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
         self.cancel_btn.Bind(wx.EVT_BUTTON, self.on_cancel)
         self.Bind(wx.EVT_CLOSE, self.on_cancel)
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+
+    def _on_char_hook(self, event):
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.on_cancel(None)
+        else:
+            event.Skip()
 
     def update_progress(self, percent):
-        if not self:
+        if not self or self.IsBeingDeleted():
+            return
+        if self.cancel_event is not None and self.cancel_event.is_set():
             return
         pct = max(0, min(100, int(percent)))
         self.gauge.SetValue(pct)
@@ -1810,5 +2182,13 @@ class UpdateDownloadDialog(wx.Dialog):
     def on_cancel(self, event):
         if self.cancel_event is not None:
             self.cancel_event.set()
-        self.cancel_btn.Disable()
-        self.pct_label.SetLabel(_("Cancelling..."))
+        if callable(self.on_cancel_cb):
+            try:
+                self.on_cancel_cb()
+            except Exception:
+                pass
+        if self.cancel_btn:
+            self.cancel_btn.Disable()
+        if self.pct_label:
+            self.pct_label.SetLabel(_("Cancelling..."))
+        nvda.speak(_("Cancelling update download."), constants.NVDA_VERBOSITY_DEFAULT)

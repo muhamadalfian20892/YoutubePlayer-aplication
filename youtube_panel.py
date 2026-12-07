@@ -7,6 +7,7 @@ import traceback
 import time
 import random
 import os
+import urllib.parse
 
 # Local application imports
 import nvda
@@ -14,6 +15,7 @@ import constants
 import utils
 import feature_manager
 from translation_manager import _
+from ui_components import ThemeManager
 
 # Defer importing ytmusicapi until YouTube Music mode is actually used.
 YTMUSIC_ENABLED = importlib.util.find_spec("ytmusicapi") is not None
@@ -56,6 +58,8 @@ class YoutubeSearchPanel(wx.Panel):
         self._http_session = None
         self._video_details_cache = {}
         self._continuation_tokens = {}
+        self._related_request_id = 0
+        self._radio_request_id = 0
 
         # --- YouTube Music API ---
         self.ytmusic = None
@@ -71,6 +75,13 @@ class YoutubeSearchPanel(wx.Panel):
         return self._http_session
 
     def _on_destroy(self, event):
+        if event.GetEventObject() is not self:
+            event.Skip()
+            return
+        if hasattr(self, 'suggestion_timer') and self.suggestion_timer.IsRunning():
+            self.suggestion_timer.Stop()
+        if hasattr(self, 'prefetch_timer') and self.prefetch_timer.IsRunning():
+            self.prefetch_timer.Stop()
         if getattr(self, '_http_session', None):
             try:
                 self._http_session.close()
@@ -194,7 +205,7 @@ class YoutubeSearchPanel(wx.Panel):
         """Updates all translatable text on the panel."""
         self.search_label.SetLabel(_("Search YouTube:"))
         self.search_input.SetName(_("Search YouTube"))
-        self.search_input.SetToolTip(_("Enter search terms, a YouTube URL, or select from previous searches (up to {max_items}). Press Enter to search. (Ctrl+F to focus).").format(max_items=constants.MAX_YT_SEARCH_HISTORY_ITEMS))
+        self.search_input.SetToolTip(_("Enter search terms, a YouTube URL, or select from previous searches (up to {max_items}). Press Enter to search.").format(max_items=constants.MAX_YT_SEARCH_HISTORY_ITEMS))
 
         has_playlists = feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_PLAYLISTS)
         self.playlist_button.Show(has_playlists)
@@ -243,6 +254,38 @@ class YoutubeSearchPanel(wx.Panel):
         self.update_tab_order()
         self.Layout()
 
+    @staticmethod
+    def _parse_duration_str(dur_str):
+        """Parses 'MM:SS' or 'HH:MM:SS' into integer seconds, returning None if unavailable."""
+        if not dur_str or not isinstance(dur_str, str):
+            return None
+        s = dur_str.strip()
+        if not s or not re.fullmatch(r'\d+(?::\d{1,2}){1,2}', s):
+            return None
+        try:
+            parts = [int(p) for p in s.split(':')]
+            total = 0
+            for p in parts:
+                total = total * 60 + p
+            return total
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _is_channel_query(query):
+        q = (query or "").strip()
+        if not q:
+            return False
+        if re.fullmatch(r'UC[a-zA-Z0-9_-]{20,}', q):
+            return True
+        if '/channel/' in q or '/c/' in q or '/user/' in q:
+            return True
+        if re.match(r'^https?://(?:www\.|m\.)?youtube\.com/@[^/\s]+', q, re.IGNORECASE):
+            return True
+        if re.match(r'^@[a-zA-Z0-9._-]{2,}$', q):
+            return True
+        return False
+
     def on_search(self, event):
         query = self.search_input.GetValue().strip()
         if not query: return
@@ -252,8 +295,13 @@ class YoutubeSearchPanel(wx.Panel):
 
         self._reset_search_state(query)
 
+        is_special_target = (
+            'playlist?list=' in query
+            or self._is_channel_query(query)
+            or bool(self.youtube_link_pattern.match(query))
+        )
         search_mode = self.main_frame.settings.get("search_mode", "youtube")
-        if search_mode == "ytmusic":
+        if search_mode == "ytmusic" and not is_special_target:
             self._start_ytmusic_search(query)
         else:
             self._start_youtube_search(query)
@@ -272,6 +320,8 @@ class YoutubeSearchPanel(wx.Panel):
 
     def on_suggestion_timer(self, event):
         """Called when debounce timer expires."""
+        if not self:
+            return
         if not feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_SEARCH_SUGGESTIONS):
             return
 
@@ -288,13 +338,14 @@ class YoutubeSearchPanel(wx.Panel):
 
     def _fetch_suggestions_thread(self, query):
         try:
-            url = f"https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q={requests.utils.quote(query)}"
+            url = f"https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q={urllib.parse.quote(query)}"
             response = self.http_session.get(url, timeout=2)
             if response.status_code == 200:
                 data = response.json()
                 if data and len(data) > 1:
                     suggestions = data[1]
-                    wx.CallAfter(self.update_suggestions_ui, suggestions, query)
+                    if wx.GetApp() is not None:
+                        wx.CallAfter(self.update_suggestions_ui, suggestions, query)
         except Exception:
             pass
 
@@ -311,22 +362,16 @@ class YoutubeSearchPanel(wx.Panel):
         suggestions = suggestions[:10]
         
         self.ignore_text_change = True
-        current_insertion = self.search_input.GetInsertionPoint()
-        
-        # Update list but keep text
-        self.search_input.SetItems(suggestions)
-        self.search_input.SetValue(current_val)
-        self.search_input.SetInsertionPoint(current_insertion)
-        
-        # Explicitly clear selection to prevent overwriting next typed char
-        # Some wxWidgets versions select all on SetValue
-        self.search_input.SetSelection(current_insertion, current_insertion)
-        
-        # Show dropdown if not empty (Windows specific behavior might vary)
-        if hasattr(self.search_input, 'Popup'):
-            self.search_input.Popup()
-            
-        self.ignore_text_change = False
+        try:
+            current_insertion = self.search_input.GetInsertionPoint()
+            self.search_input.SetItems(suggestions)
+            self.search_input.SetValue(current_val)
+            self.search_input.SetInsertionPoint(current_insertion)
+            self.search_input.SetSelection(current_insertion, current_insertion)
+            if hasattr(self.search_input, 'Popup'):
+                self.search_input.Popup()
+        finally:
+            self.ignore_text_change = False
 
     def _reset_search_state(self, query):
         """Resets the UI and internal state for a new search."""
@@ -334,11 +379,13 @@ class YoutubeSearchPanel(wx.Panel):
         self.current_search_results = []
         self.shuffled_search_results = []
         self.total_results_displayed = 0
+        self.results_per_page = constants.INITIAL_RESULTS_PER_PAGE
         self.next_playlist_item_to_load = 1
         self.results_list.Clear()
         self.results_list.Append(_("Searching... Please wait."), clientData=None)
         self.load_more_button.Hide()
-        if hasattr(self, 'related_videos_list'):
+        is_radio = bool(getattr(self.main_frame, 'audio_player_panel', None) and self.main_frame.audio_player_panel.is_radio_mode)
+        if hasattr(self, 'related_videos_list') and not is_radio:
             self.related_videos_list.Clear()
             self.related_videos_list.Append(_("Search/load new video to see related items."), clientData=None)
             self.related_videos_data = []
@@ -358,14 +405,14 @@ class YoutubeSearchPanel(wx.Panel):
             if wx.IsBusy():
                 wx.EndBusyCursor()
 
-    def _start_youtube_search(self, query, is_load_more=False):
+    def _start_youtube_search(self, query, is_load_more=False, add_to_history=True):
         """Handles the logic for starting a standard YouTube search."""
         if not is_load_more:
             normalized_query = query.lower().strip()
             search_cache = self.main_frame.settings.get('search_results_cache', {})
 
             is_playlist = 'playlist?list=' in query
-            is_channel = '/channel/' in query or '/c/' in query or '/user/' in query or (query.startswith('https://www.youtube.com/@'))
+            is_channel = self._is_channel_query(query) and not is_playlist
             is_single_video = self.youtube_link_pattern.match(query) and not is_playlist and not is_channel
             is_search_term = not is_playlist and not is_channel and not is_single_video
 
@@ -375,12 +422,22 @@ class YoutubeSearchPanel(wx.Panel):
             self.current_search_type = search_type
 
             if is_search_term:
-                self.add_query_to_search_history(query)
+                if add_to_history:
+                    self.add_query_to_search_history(query)
                 if normalized_query in search_cache:
-                    cached_results = search_cache[normalized_query]
-                    nvda.speak(_("Loading from cache..."), constants.NVDA_VERBOSITY_VERBOSE)
-                    self.finalize_search_ui(cached_results, None, 'search', None, from_cache=True)
-                    return
+                    raw_cached = search_cache[normalized_query]
+                    cached_results = None
+                    if isinstance(raw_cached, dict) and isinstance(raw_cached.get('results'), list):
+                        if time.time() - float(raw_cached.get('ts', 0)) <= 86400:
+                            cached_results = raw_cached['results']
+                        else:
+                            del search_cache[normalized_query]
+                    elif isinstance(raw_cached, list):
+                        cached_results = raw_cached
+                    if cached_results:
+                        nvda.speak(_("Loading from cache..."), constants.NVDA_VERBOSITY_VERBOSE)
+                        self.finalize_search_ui(cached_results, None, 'search', None, from_cache=True)
+                        return
 
             if is_single_video:
                 self.status_text.SetLabel(_("Playing direct video link..."))
@@ -414,31 +471,32 @@ class YoutubeSearchPanel(wx.Panel):
         self.search_thread.start()
 
     def _get_base_ydl_opts(self):
-        """Returns a base dictionary of yt-dlp options, including cookie settings."""
+        """Returns a base dictionary of yt-dlp options using default client resolution, JS runtimes, and optional cookies."""
+        import settings_manager
+        import yt_dlp_manager
+        cookies_path = settings_manager.get_effective_cookies_path(self.main_frame.settings)
+        has_cookies = bool(cookies_path and os.path.isfile(cookies_path))
+
         ydl_opts = {
             'quiet': True,
             'no_warnings': True,
+            'no_color': True,
             'noprogress': True,
             'skip_download': True,
             'ignoreerrors': True,
             'check_formats': False,
             'forcejson': True,
             'nocheckcertificate': True,
-            'socket_timeout': 6,
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['android'],
-                    'player_skip': ['configs', 'webpage']
-                }
-            },
+            'socket_timeout': 8,
         }
-        import settings_manager
-        cookies_path = settings_manager.get_effective_cookies_path(self.main_frame.settings)
-        if cookies_path and os.path.exists(cookies_path):
+        ydl_opts.update(yt_dlp_manager.get_js_runtime_opts())
+        if has_cookies:
             ydl_opts['cookiefile'] = cookies_path
         return ydl_opts
 
     def _on_prefetch_timer(self, event):
+        if not self:
+            return
         if self._pending_prefetch_url and hasattr(self.main_frame, 'audio_player_panel'):
             target_url = self._pending_prefetch_url
             self._pending_prefetch_url = None
@@ -522,6 +580,7 @@ class YoutubeSearchPanel(wx.Panel):
                         'url': f'https://www.youtube.com/watch?v={vid}',
                         'title': title or 'Unknown Title',
                         'uploader': uploader or 'Unknown Artist',
+                        'duration': self._parse_duration_str(duration_str),
                         'duration_string': duration_str,
                         'channel_url': channel_url,
                         'channel_id': channel_id,
@@ -532,11 +591,11 @@ class YoutubeSearchPanel(wx.Panel):
 
         return results, next_continuation
 
-    def _fetch_channel_videos_innertube(self, channel_identifier):
+    def _fetch_channel_videos_innertube(self, channel_identifier, continuation=None):
         """
         Ultra-fast direct InnerTube channel browse endpoint fetcher.
-        Bypasses yt-dlp, retrieving 30+ channel videos directly in ~1s.
-        Returns (results_list, channel_title).
+        Supports continuations and sets channel_url + numeric duration.
+        Returns (results_list, channel_title, next_continuation).
         """
         browse_id = None
         if isinstance(channel_identifier, str):
@@ -552,8 +611,7 @@ class YoutubeSearchPanel(wx.Panel):
             "Content-Type": "application/json"
         }
 
-        # If browse_id is not yet known (e.g. @handle was passed), resolve it via quick lightweight request
-        if not browse_id and isinstance(channel_identifier, str):
+        if not continuation and not browse_id and isinstance(channel_identifier, str):
             handle_url = channel_identifier
             if not handle_url.startswith('http'):
                 handle_url = f"https://www.youtube.com/{channel_identifier.lstrip('/')}"
@@ -567,8 +625,8 @@ class YoutubeSearchPanel(wx.Panel):
             except Exception:
                 pass
 
-        if not browse_id:
-            return [], None
+        if not continuation and not browse_id:
+            return [], None, None
 
         url = "https://www.youtube.com/youtubei/v1/browse"
         payload = {
@@ -579,10 +637,14 @@ class YoutubeSearchPanel(wx.Panel):
                     "hl": "en",
                     "gl": "US"
                 }
-            },
-            "browseId": browse_id,
-            "params": "EgZ2aWRlb3PyBgQKAjoA"
+            }
         }
+        if continuation:
+            payload["continuation"] = continuation
+        else:
+            payload["browseId"] = browse_id
+            payload["params"] = "EgZ2aWRlb3PyBgQKAjoA"
+
         cookies_path = None
         try:
             import settings_manager
@@ -604,56 +666,84 @@ class YoutubeSearchPanel(wx.Panel):
 
         resp = self.http_session.post(url, json=payload, headers=req_headers, timeout=6)
         if resp.status_code != 200:
-            return [], None
+            return [], None, None
 
         data = resp.json()
         results = []
+        next_cont = None
         channel_title = data.get('header', {}).get('c4TabbedHeaderRenderer', {}).get('title', '')
         if not channel_title:
             channel_title = data.get('metadata', {}).get('channelMetadataRenderer', {}).get('title', '')
+        if not browse_id:
+            browse_id = data.get('metadata', {}).get('channelMetadataRenderer', {}).get('externalId', '')
+        ch_url = f"https://www.youtube.com/channel/{browse_id}" if browse_id else ""
 
-        tabs = data.get('contents', {}).get('twoColumnBrowseResultsRenderer', {}).get('tabs', [])
-        for tab in tabs:
-            tr = tab.get('tabRenderer', {})
-            if tr.get('selected') or tr.get('title') in ['Videos', 'Uploads']:
-                content = tr.get('content', {})
-                rich_grid = content.get('richGridRenderer', {})
-                for it in rich_grid.get('contents', []):
-                    fc = it.get('richItemRenderer', {}).get('content', {})
-                    # Format 1: lockupViewModel
-                    lvm = fc.get('lockupViewModel')
-                    if lvm and lvm.get('contentId'):
-                        vid = lvm.get('contentId')
-                        meta = lvm.get('metadata', {}).get('lockupMetadataViewModel', {})
-                        title = meta.get('title', {}).get('content', '')
-                        results.append({
-                            'id': vid,
-                            'url': f'https://www.youtube.com/watch?v={vid}',
-                            'title': title or 'Unknown Title',
-                            'uploader': channel_title or 'Unknown Channel',
-                            'duration_string': '',
-                            'channel_id': browse_id,
-                            'source': 'youtube'
-                        })
-                        continue
+        grid_items = []
+        if continuation:
+            for act in data.get('onResponseReceivedActions', []):
+                grid_items.extend(act.get('appendContinuationItemsAction', {}).get('continuationItems', []))
+        else:
+            tabs = data.get('contents', {}).get('twoColumnBrowseResultsRenderer', {}).get('tabs', [])
+            for tab in tabs:
+                tr = tab.get('tabRenderer', {})
+                if tr.get('selected') or tr.get('title') in ['Videos', 'Uploads']:
+                    rich_grid = tr.get('content', {}).get('richGridRenderer', {})
+                    grid_items.extend(rich_grid.get('contents', []))
 
-                    # Format 2: videoRenderer
-                    vr = fc.get('videoRenderer')
-                    if vr and vr.get('videoId'):
-                        vid = vr.get('videoId')
-                        title = ''.join(r.get('text', '') for r in vr.get('title', {}).get('runs', []))
-                        uploader = ''.join(r.get('text', '') for r in vr.get('ownerText', {}).get('runs', [])) or channel_title
-                        duration_str = vr.get('lengthText', {}).get('simpleText', '')
-                        results.append({
-                            'id': vid,
-                            'url': f'https://www.youtube.com/watch?v={vid}',
-                            'title': title or 'Unknown Title',
-                            'uploader': uploader or channel_title or 'Unknown Channel',
-                            'duration_string': duration_str,
-                            'channel_id': browse_id,
-                            'source': 'youtube'
-                        })
-        return results, channel_title
+        for it in grid_items:
+            if 'continuationItemRenderer' in it:
+                try:
+                    next_cont = it['continuationItemRenderer']['continuationEndpoint']['continuationCommand']['token']
+                except Exception:
+                    pass
+                continue
+            fc = it.get('richItemRenderer', {}).get('content', {})
+            lvm = fc.get('lockupViewModel')
+            if lvm and lvm.get('contentId'):
+                vid = lvm.get('contentId')
+                meta = lvm.get('metadata', {}).get('lockupMetadataViewModel', {})
+                title = meta.get('title', {}).get('content', '')
+                dur_str = ''
+                overlays = lvm.get('contentImage', {}).get('thumbnailViewModel', {}).get('overlays', [])
+                for ov in overlays:
+                    for b in ov.get('thumbnailBottomOverlayViewModel', {}).get('badges', []):
+                        t = b.get('thumbnailBadgeViewModel', {}).get('text')
+                        if t:
+                            dur_str = t
+                            break
+                    if dur_str:
+                        break
+                results.append({
+                    'id': vid,
+                    'url': f'https://www.youtube.com/watch?v={vid}',
+                    'title': title or 'Unknown Title',
+                    'uploader': channel_title or 'Unknown Channel',
+                    'duration': self._parse_duration_str(dur_str),
+                    'duration_string': dur_str,
+                    'channel_id': browse_id,
+                    'channel_url': ch_url,
+                    'source': 'youtube'
+                })
+                continue
+
+            vr = fc.get('videoRenderer')
+            if vr and vr.get('videoId'):
+                vid = vr.get('videoId')
+                title = ''.join(r.get('text', '') for r in vr.get('title', {}).get('runs', []))
+                uploader = ''.join(r.get('text', '') for r in vr.get('ownerText', {}).get('runs', [])) or channel_title
+                duration_str = vr.get('lengthText', {}).get('simpleText', '')
+                results.append({
+                    'id': vid,
+                    'url': f'https://www.youtube.com/watch?v={vid}',
+                    'title': title or 'Unknown Title',
+                    'uploader': uploader or channel_title or 'Unknown Channel',
+                    'duration': self._parse_duration_str(duration_str),
+                    'duration_string': duration_str,
+                    'channel_id': browse_id,
+                    'channel_url': ch_url,
+                    'source': 'youtube'
+                })
+        return results, channel_title, next_cont
 
     def run_youtube_search(self, query, search_type, is_load_more=False):
         fetched_results, error_msg, list_title = [], None, None
@@ -674,16 +764,21 @@ class YoutubeSearchPanel(wx.Panel):
                 except Exception as it_err:
                     print(f"InnerTube search fast-path failed, falling back to yt-dlp: {it_err}")
 
-            # Fast-path 2: Direct InnerTube browse for Channel exploration
-            if search_type == 'channel' and not is_load_more and not fetched_results:
-                try:
-                    ch_results, ch_title = self._fetch_channel_videos_innertube(query)
-                    if ch_results:
-                        fetched_results = ch_results
-                        if ch_title:
-                            list_title = ch_title
-                except Exception as ch_err:
-                    print(f"InnerTube channel fast-path failed, falling back to yt-dlp: {ch_err}")
+            # Fast-path 2: Direct InnerTube browse for Channel exploration (including continuations)
+            if search_type == 'channel' and not fetched_results:
+                cont_token = self._continuation_tokens.get(query) if is_load_more else None
+                if not is_load_more or cont_token:
+                    try:
+                        ch_results, ch_title, next_cont = self._fetch_channel_videos_innertube(query, continuation=cont_token)
+                        if ch_results:
+                            fetched_results = ch_results
+                            if ch_title:
+                                list_title = ch_title
+                            if len(self._continuation_tokens) >= 20:
+                                self._continuation_tokens.pop(next(iter(self._continuation_tokens)))
+                            self._continuation_tokens[query] = next_cont
+                    except Exception as ch_err:
+                        print(f"InnerTube channel fast-path failed, falling back to yt-dlp: {ch_err}")
 
             # Fallback or Playlist/Channel search via yt-dlp
             if not fetched_results and (search_type in ['playlist', 'channel'] or not is_load_more):
@@ -761,12 +856,15 @@ class YoutubeSearchPanel(wx.Panel):
                 'uploader': artists or 'Unknown Artist',
                 'duration': item.get('duration_seconds'),
                 'duration_string': item.get('duration'),
+                'channel_id': channel_id or "",
                 'channel_url': f"https://music.youtube.com/channel/{channel_id}" if channel_id else "",
                 'source': 'ytmusic'
             })
         return parsed
 
     def finalize_search_ui(self, fetched_results, error_msg, search_type, list_title=None, from_cache=False):
+        if not self:
+            return
         self._set_ui_busy(False)
 
         if error_msg:
@@ -779,8 +877,13 @@ class YoutubeSearchPanel(wx.Panel):
             self.load_more_button.Hide()
         else:
             if not from_cache and search_type == 'search' and fetched_results and not self.current_search_results:
+                import settings_manager
                 cache = self.main_frame.settings.setdefault('search_results_cache', {})
-                cache[self.current_search_query.lower().strip()] = fetched_results
+                slim_entries = [
+                    {k: item[k] for k in settings_manager._SEARCH_CACHE_FIELDS if k in item and item[k] is not None}
+                    for item in fetched_results[:50] if isinstance(item, dict)
+                ]
+                cache[self.current_search_query.lower().strip()] = {"ts": time.time(), "results": slim_entries}
                 while len(cache) > 20:
                     oldest_key = next(iter(cache))
                     del cache[oldest_key]
@@ -825,8 +928,10 @@ class YoutubeSearchPanel(wx.Panel):
                 if first_url:
                     if hasattr(self.main_frame, 'audio_player_panel'):
                         self.main_frame.audio_player_panel.prefetch_stream_url(first_url)
-                    # Automatically fetch related videos for the top search result so Related Items is populated
-                    self.start_related_videos_fetch(first_url)
+                    is_radio = bool(getattr(self.main_frame, 'audio_player_panel', None) and self.main_frame.audio_player_panel.is_radio_mode)
+                    if not is_radio:
+                        # Automatically fetch related videos for the top search result so Related Items is populated
+                        self.start_related_videos_fetch(first_url)
         else:
             self.search_input.SetFocus()
 
@@ -844,13 +949,21 @@ class YoutubeSearchPanel(wx.Panel):
             elif search_type == 'ytmusic':
                 status_label = _("Displaying {num_total} results from YouTube Music.").format(num_total=num_total)
                 nvda.speak(_("Found {num_total} results from YouTube Music.").format(num_total=num_total), constants.NVDA_VERBOSITY_DEFAULT)
+            elif search_type == 'local_playlist':
+                status_label = _("Displaying {num_total} items from playlist.").format(num_total=num_total)
             else: # Covers search, playlist, and channel
                 status_label = _("Displaying {num_total} results (added {num_new_added}).").format(num_total=num_total, num_new_added=num_new_added)
                 nvda.speak(_("Added {num_new_added} results. Total {num_total}.").format(num_new_added=num_new_added, num_total=num_total), constants.NVDA_VERBOSITY_DEFAULT)
 
         self.status_text.SetLabel(status_label)
 
-        can_load_more = search_type != 'ytmusic' and num_fetched >= self.results_per_page
+        has_continuation = bool(self._continuation_tokens.get(self.current_search_query))
+        if search_type in ('ytmusic', 'local_playlist'):
+            can_load_more = False
+        elif search_type in ('search', 'channel'):
+            can_load_more = has_continuation or (num_fetched >= self.results_per_page)
+        else:
+            can_load_more = num_fetched >= self.results_per_page
         self.load_more_button.Show(can_load_more)
         self.update_tab_order()
         self.Layout()
@@ -865,11 +978,14 @@ class YoutubeSearchPanel(wx.Panel):
             self._start_youtube_search(self.current_search_query, is_load_more=True)
 
     def start_related_videos_fetch(self, video_url):
-        if not video_url or not hasattr(self, 'related_videos_list'): return
+        if not self or not video_url or not hasattr(self, 'related_videos_list'):
+            return
+        self._related_request_id += 1
+        req_id = self._related_request_id
         self.related_videos_list.Clear()
         self.related_videos_list.Append(_("Loading related videos..."), clientData=None)
         self.related_videos_data = []
-        threading.Thread(target=self._fetch_related_videos_thread, args=(video_url,), daemon=True).start()
+        threading.Thread(target=self._fetch_related_videos_thread, args=(video_url, req_id), daemon=True).start()
 
     def _fetch_innertube_related(self, video_id):
         url = "https://www.youtube.com/youtubei/v1/next"
@@ -934,6 +1050,7 @@ class YoutubeSearchPanel(wx.Panel):
                     "title": title,
                     "url": f"https://www.youtube.com/watch?v={cid}",
                     "uploader": uploader,
+                    "duration": self._parse_duration_str(duration),
                     "duration_string": duration
                 })
                 seen_ids.add(cid)
@@ -951,18 +1068,15 @@ class YoutubeSearchPanel(wx.Panel):
                     "title": title,
                     "url": f"https://www.youtube.com/watch?v={cid}",
                     "uploader": uploader,
+                    "duration": self._parse_duration_str(duration),
                     "duration_string": duration
                 })
                 seen_ids.add(cid)
         return items
 
-    def _fetch_related_videos_thread(self, video_url):
+    def _fetch_related_videos_thread(self, video_url, request_id=None):
         related_items, error_msg = [], None
-        video_id = None
-        if video_url:
-            match = re.search(r'(?:v=|\/|youtu\.be\/)([a-zA-Z0-9_-]{11})', video_url)
-            if match:
-                video_id = match.group(1)
+        video_id = utils.get_youtube_video_id(video_url) if video_url else None
         
         # 1. Primary: High-speed InnerTube next endpoint
         if video_id:
@@ -982,10 +1096,14 @@ class YoutubeSearchPanel(wx.Panel):
                         if item and item.get('videoId') and item['videoId'] not in seen_ids:
                             artists = ", ".join([artist['name'] for artist in item.get('artists', []) if artist.get('name')])
                             vid_id = item['videoId']
+                            dur_str = item.get('length') or ""
                             related_items.append({
                                 'id': vid_id, 'title': item.get('title', 'Unknown Title'),
                                 'url': f"https://www.youtube.com/watch?v={vid_id}",
-                                'uploader': artists or 'Unknown Artist', 'duration_string': item.get('length')
+                                'uploader': artists or 'Unknown Artist',
+                                'duration': self._parse_duration_str(dur_str),
+                                'duration_string': dur_str,
+                                'source': 'ytmusic'
                             })
                             seen_ids.add(vid_id)
             except Exception as e:
@@ -1008,11 +1126,13 @@ class YoutubeSearchPanel(wx.Panel):
                             if isinstance(item, dict):
                                 vid_id = item.get('id')
                                 if vid_id and vid_id not in seen_ids:
+                                    dur_val = item.get('duration')
                                     related_items.append({
                                         'id': vid_id, 'title': item.get('title', 'Unknown Title'),
                                         'url': item.get('url') or f"https://www.youtube.com/watch?v={vid_id}",
                                         'uploader': item.get('uploader') or item.get('channel') or 'Unknown Uploader',
-                                        'duration_string': utils.format_duration(item.get('duration'))
+                                        'duration': dur_val,
+                                        'duration_string': utils.format_duration(dur_val)
                                     })
                                     seen_ids.add(vid_id)
             except Exception as e:
@@ -1021,7 +1141,9 @@ class YoutubeSearchPanel(wx.Panel):
         if not related_items:
             error_msg = _("No related videos found.")
 
-        wx.CallAfter(self.update_related_videos_list, related_items, None if related_items else error_msg)
+        if request_id is not None and request_id != self._related_request_id:
+            return
+        wx.CallAfter(self.update_related_videos_list, related_items, None if related_items else error_msg, request_id=request_id)
 
     def load_channel_videos(self, channel_url, channel_id=None):
         if not channel_url and not channel_id:
@@ -1066,7 +1188,7 @@ class YoutubeSearchPanel(wx.Panel):
             return
 
         self._reset_search_state("Playlist Import")
-        self.current_search_type = 'playlist'
+        self.current_search_type = 'local_playlist'
         self.results_list.Clear()
         
         for item in items:
@@ -1075,7 +1197,7 @@ class YoutubeSearchPanel(wx.Panel):
             self.results_list.Append(title, clientData=item)
         
         self.total_results_displayed = len(self.current_search_results)
-        self._update_status_and_load_more_button('playlist', os.path.basename(pathname), len(items), len(items))
+        self._update_status_and_load_more_button('local_playlist', os.path.basename(pathname), len(items), len(items))
         nvda.speak(_("Imported {} items from playlist.").format(len(items)), constants.NVDA_VERBOSITY_DEFAULT)
 
     def export_playlist(self, event):
@@ -1150,6 +1272,7 @@ class YoutubeSearchPanel(wx.Panel):
             dlg.Bind(wx.EVT_CHAR_HOOK, on_dialog_key)
 
             dlg.CentreOnParent()
+            ThemeManager.apply_from_parent(dlg)
             text_ctrl.SetFocus()
             nvda.speak(f"{title}. {_('Press Escape or Close button to dismiss.')}", constants.NVDA_VERBOSITY_DEFAULT)
             dlg.ShowModal()
@@ -1184,7 +1307,7 @@ class YoutubeSearchPanel(wx.Panel):
             menu_actions[item.GetId()] = action
             return item
 
-        add_item(menu, _("Play Audio"), lambda: self.play_audio_item(video_url, video_title, video_uploader, item_index, selected_item_data.get('source', 'youtube')))
+        add_item(menu, _("Play Audio"), lambda: self.play_audio_item(video_url, video_title, video_uploader, item_index, selected_item_data.get('source', 'youtube'), duration=selected_item_data.get('duration'), upload_date=selected_item_data.get('upload_date')))
         add_item(menu, _("Play Next (Add to Queue)"), lambda: self.main_frame.audio_player_panel.add_to_queue(selected_item_data, play_next=True))
         if feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_RADIO_MODE):
             add_item(menu, _("Start Radio"), lambda: self.start_radio_mode(video_url, video_title, video_uploader))
@@ -1195,23 +1318,25 @@ class YoutubeSearchPanel(wx.Panel):
         menu.AppendSeparator()
 
         has_channel_browser = feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_CHANNEL_BROWSER)
+        channel_id = selected_item_data.get('channel_id', '')
         if has_channel_browser:
-            view_channel_item = add_item(menu, _("View Videos from Channel/Artist"), lambda: self.load_channel_videos(channel_url, selected_item_data.get('channel_id')))
-            if not channel_url:
+            view_channel_item = add_item(menu, _("View Videos from Channel/Artist"), lambda: self.load_channel_videos(channel_url, channel_id))
+            if not channel_url and not channel_id:
                 view_channel_item.Enable(False)
 
         add_item(menu, _("Open Video in Browser"), lambda: self.open_in_browser(video_url))
 
         if has_channel_browser:
-            open_channel_item = add_item(menu, _("Open Channel/Artist in Browser"), lambda: self.open_in_browser(channel_url))
-            if not channel_url:
+            open_channel_url = channel_url or (f"https://www.youtube.com/channel/{channel_id}" if channel_id else "")
+            open_channel_item = add_item(menu, _("Open Channel/Artist in Browser"), lambda: self.open_in_browser(open_channel_url))
+            if not open_channel_url:
                 open_channel_item.Enable(False)
 
         menu.AppendSeparator()
         add_item(menu, _("View Video Details"), lambda: self.view_video_details(video_url))
         add_item(menu, _("View Description"), lambda: self.view_description(video_url))
         if feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_VIDEO_COMMENTS):
-            add_item(menu, _("View Comments"), lambda: self.view_comments(video_url))
+            add_item(menu, _("View Comments"), lambda: self.view_comments(video_url, video_title))
         menu.AppendSeparator()
 
         copy_menu = wx.Menu()
@@ -1288,9 +1413,13 @@ class YoutubeSearchPanel(wx.Panel):
         if selected_index != wx.NOT_FOUND:
             data = self.results_list.GetClientData(selected_index)
             if data and isinstance(data, dict) and 'url' in data:
-                self.play_audio_item(data['url'], data.get('title'), data.get('uploader'), selected_index, data.get('source', 'youtube'))
+                self.play_audio_item(
+                    data['url'], data.get('title'), data.get('uploader'),
+                    selected_index, data.get('source', 'youtube'),
+                    duration=data.get('duration'), upload_date=data.get('upload_date')
+                )
 
-    def play_audio_item(self, url, title, uploader, index, media_source='youtube'):
+    def play_audio_item(self, url, title, uploader, index, media_source='youtube', duration=None, upload_date=None):
         if self.main_frame.settings.get("shuffle_mode", False):
             self.generate_shuffled_list()
             if self.shuffled_search_results:
@@ -1301,11 +1430,16 @@ class YoutubeSearchPanel(wx.Panel):
                     print(f"Could not find {url} in shuffled list to remove it.")
 
         nvda.speak(_("Playing: {}").format(title), constants.NVDA_VERBOSITY_DEFAULT)
-        wx.CallAfter(self.main_frame.request_audio_play, url, title, uploader, index=index, is_radio=False, media_source=media_source)
-        wx.CallAfter(self.start_related_videos_fetch, url)
+        wx.CallAfter(self.main_frame.request_audio_play, url, title, uploader, index=index, is_radio=False, upload_date=upload_date, media_source=media_source, duration=duration)
+        is_radio = bool(getattr(self.main_frame, 'audio_player_panel', None) and self.main_frame.audio_player_panel.is_radio_mode)
+        if not is_radio and utils.get_youtube_video_id(url):
+            wx.CallAfter(self.start_related_videos_fetch, url)
 
-    def update_related_videos_list(self, data, error_msg=None, is_radio_queue=False):
-        if not hasattr(self, 'related_videos_list'): return
+    def update_related_videos_list(self, data, error_msg=None, is_radio_queue=False, request_id=None):
+        if not self or not hasattr(self, 'related_videos_list'):
+            return
+        if request_id is not None and not is_radio_queue and request_id != self._related_request_id:
+            return
         self.related_videos_list.SetName(_("Radio Queue") if is_radio_queue else _("Related Videos"))
         self.related_videos_list.Clear()
         self.related_videos_data = []
@@ -1317,7 +1451,9 @@ class YoutubeSearchPanel(wx.Panel):
             self.related_videos_data = data
             for item in data:
                 display_title = f"{item.get('title', 'N/A')} - {item.get('uploader', 'N/A')}"
-                if item.get('duration_string'): display_title += f" [{item['duration_string']}]"
+                dur_str = item.get('duration_string') or utils.format_duration(item.get('duration'))
+                if dur_str and dur_str != "00:00":
+                    display_title += f" [{dur_str}]"
                 self.related_videos_list.Append(display_title, clientData=item)
             if not is_radio_queue: nvda.speak(_("Loaded {} related videos.").format(len(data)), constants.NVDA_VERBOSITY_DEFAULT)
 
@@ -1337,10 +1473,18 @@ class YoutubeSearchPanel(wx.Panel):
                     random.shuffle(remaining_queue)
                     self.radio_mode_queue = remaining_queue
 
-                    self.main_frame.request_audio_play(song_to_play['url'], song_to_play['title'], song_to_play['uploader'], is_radio=True, media_source=song_to_play.get('source', 'youtube'))
+                    self.main_frame.request_audio_play(
+                        song_to_play['url'], song_to_play['title'], song_to_play['uploader'],
+                        is_radio=True, upload_date=song_to_play.get('upload_date'),
+                        media_source=song_to_play.get('source', 'youtube'), duration=song_to_play.get('duration')
+                    )
                     self.update_related_videos_list(self.radio_mode_queue, is_radio_queue=True)
                 else:
-                    self.main_frame.request_audio_play(item_data['url'], item_data['title'], item_data['uploader'], is_radio=False, media_source=item_data.get('source', 'youtube'))
+                    self.main_frame.request_audio_play(
+                        item_data['url'], item_data['title'], item_data['uploader'],
+                        is_radio=False, upload_date=item_data.get('upload_date'),
+                        media_source=item_data.get('source', 'youtube'), duration=item_data.get('duration')
+                    )
                     self.start_related_videos_fetch(item_data['url'])
 
     def on_related_list_focus(self, event):
@@ -1407,9 +1551,9 @@ class YoutubeSearchPanel(wx.Panel):
         wx.BeginBusyCursor()
         threading.Thread(target=self._fetch_and_show_text_dialog, args=(video_url, 'details', _("Video Details")), daemon=True).start()
 
-    def view_comments(self, video_url):
+    def view_comments(self, video_url, video_title=None):
         if not video_url: return
-        dlg = VideoCommentsDialog(self.main_frame, video_url, _("Video Comments"))
+        dlg = VideoCommentsDialog(self.main_frame, video_url, video_title or _("Video Comments"))
         dlg.ShowModal()
         dlg.Destroy()
 
@@ -1417,11 +1561,7 @@ class YoutubeSearchPanel(wx.Panel):
         content, error_msg = None, None
         info = None
         try:
-            # Extract video ID
-            video_id = None
-            match = self.youtube_link_pattern.search(video_url)
-            if match:
-                video_id = match.groups()[-1]
+            video_id = utils.get_youtube_video_id(video_url)
 
             # Fast-path 1: Check memory cache
             if video_id and video_id in self._video_details_cache:
@@ -1484,9 +1624,16 @@ class YoutubeSearchPanel(wx.Panel):
         except Exception as e:
             error_msg = _("Error fetching data: {}").format(e)
         finally:
-            wx.CallAfter(lambda: wx.EndBusyCursor() if wx.IsBusy() else None)
-            if error_msg: wx.CallAfter(utils.show_error_dialog, self.main_frame, error_msg)
-            else: wx.CallAfter(self.show_text_dialog, title, content)
+            def _finish():
+                if wx.IsBusy():
+                    wx.EndBusyCursor()
+                if not self:
+                    return
+                if error_msg:
+                    utils.show_error_dialog(self.main_frame, error_msg)
+                else:
+                    self.show_text_dialog(title, content)
+            wx.CallAfter(_finish)
 
     def _format_video_details(self, info):
         def f(num): return f"{int(num):,}" if num is not None else 'N/A'
@@ -1523,11 +1670,14 @@ class YoutubeSearchPanel(wx.Panel):
             return None
         
         data = self.results_list.GetClientData(index)
-        if data and 'url' in data:
+        if data and isinstance(data, dict) and 'url' in data:
             return {
                 'url': data['url'],
                 'title': data.get('title'),
                 'uploader': data.get('uploader'),
+                'duration': data.get('duration'),
+                'upload_date': data.get('upload_date'),
+                'source': data.get('source', 'youtube'),
                 'index': index
             }
         return None
@@ -1566,6 +1716,9 @@ class YoutubeSearchPanel(wx.Panel):
             'url': track_data['url'],
             'title': track_data.get('title'),
             'uploader': track_data.get('uploader'),
+            'duration': track_data.get('duration'),
+            'upload_date': track_data.get('upload_date'),
+            'source': track_data.get('source', 'youtube'),
             'index': original_index
         }
     
@@ -1576,6 +1729,8 @@ class YoutubeSearchPanel(wx.Panel):
             print("Re-shuffled related videos list.")
 
     def start_radio_mode(self, video_url, video_title, video_uploader):
+        self._radio_request_id += 1
+        req_id = self._radio_request_id
         nvda.speak(_("Starting radio with: {}").format(video_title), constants.NVDA_VERBOSITY_DEFAULT)
         utils.play_sound(self.main_frame.settings, "radio_start")
 
@@ -1585,21 +1740,34 @@ class YoutubeSearchPanel(wx.Panel):
         self.related_videos_list.Append(_("Finding radio station..."), clientData=None)
         self.radio_mode_queue = []
 
-        threading.Thread(target=self._initialize_radio_queue_thread, args=(video_url,), daemon=True).start()
+        threading.Thread(target=self._initialize_radio_queue_thread, args=(video_url, req_id, False), daemon=True).start()
 
-    def _initialize_radio_queue_thread(self, seed_video_url):
+    def _refill_radio_queue_async(self, seed_video_url):
+        self._radio_request_id += 1
+        req_id = self._radio_request_id
+        if hasattr(self, 'related_videos_list'):
+            self.related_videos_list.Clear()
+            self.related_videos_list.Append(_("Finding more radio songs..."), clientData=None)
+        threading.Thread(target=self._initialize_radio_queue_thread, args=(seed_video_url, req_id, True), daemon=True).start()
+
+    def _initialize_radio_queue_thread(self, seed_video_url, request_id=None, play_next_when_ready=False):
         import yt_dlp
         try:
-            ydl_opts = self._get_base_ydl_opts()
-            ydl_opts['extract_flat'] = True
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(seed_video_url, download=False)
-            if not info or not info.get('title'): raise ValueError("Could not get seed title.")
+            video_id = utils.get_youtube_video_id(seed_video_url) if seed_video_url else None
+            info = None
+            try:
+                ydl_opts = self._get_base_ydl_opts()
+                ydl_opts['extract_flat'] = True
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(seed_video_url, download=False)
+            except Exception as info_err:
+                print(f"Seed metadata fetch error: {info_err}")
+
+            info_id = info.get('id') if isinstance(info, dict) else video_id
+            info_title = info.get('title') if isinstance(info, dict) else None
 
             search_mode = self.main_frame.settings.get("search_mode", "youtube")
             radio_items = []
-            video_id_match = self.youtube_link_pattern.search(seed_video_url)
-            video_id = video_id_match.groups()[-1] if video_id_match else None
 
             if search_mode == "ytmusic" and YTMUSIC_ENABLED and video_id:
                 try:
@@ -1611,24 +1779,22 @@ class YoutubeSearchPanel(wx.Panel):
                     print(f"YTMusic radio fetch error: {e}. Falling back to search.")
 
             if not radio_items and video_id:
-                # Try RD (Radio) playlist via yt-dlp as secondary source
                 try:
                     rd_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
                     search_opts = self._get_base_ydl_opts()
                     search_opts['extract_flat'] = True
                     search_opts['playlist_items'] = '1-50'
                     with yt_dlp.YoutubeDL(search_opts) as ydl_search:
-                         result = ydl_search.extract_info(rd_url, download=False)
-                         if result and 'entries' in result:
-                             radio_items = result['entries']
+                        result = ydl_search.extract_info(rd_url, download=False)
+                        if result and 'entries' in result:
+                            radio_items = result['entries']
                 except Exception as e:
                     print(f"RD playlist fetch error: {e}. Falling back to search.")
 
-            if not radio_items:
-                # Tertiary: extract related_videos from the video itself
+            if not radio_items and seed_video_url:
                 try:
                     search_opts = self._get_base_ydl_opts()
-                    search_opts['extract_flat'] = False # Need related_videos
+                    search_opts['extract_flat'] = False
                     with yt_dlp.YoutubeDL(search_opts) as ydl_search:
                         result = ydl_search.extract_info(seed_video_url, download=False)
                         if result and 'related_videos' in result:
@@ -1636,28 +1802,50 @@ class YoutubeSearchPanel(wx.Panel):
                 except Exception as e:
                     print(f"Related videos fetch error: {e}. Falling back to search.")
 
-            if not radio_items:
-                # Fallback: title search (existing logic, but as last resort)
+            if not radio_items and info_title:
                 search_opts = self._get_base_ydl_opts()
                 search_opts['extract_flat'] = True
                 with yt_dlp.YoutubeDL(search_opts) as ydl_search:
-                    result = ydl_search.extract_info(f"ytsearch50:{info['title']}", download=False)
+                    result = ydl_search.extract_info(f"ytsearch50:{info_title}", download=False)
                 if result and 'entries' in result:
                     radio_items = result['entries']
 
-            if not radio_items: raise ValueError("No radio tracks found.")
+            if not radio_items:
+                raise ValueError("No radio tracks found.")
 
-            radio_items = [i for i in radio_items if i.get('id') != info.get('id')]
+            clean_items = []
+            seen_ids = {info_id} if info_id else set()
             for item in radio_items:
-                if not item.get('url'): item['url'] = f"https://www.youtube.com/watch?v={item['id']}"
+                if not isinstance(item, dict):
+                    continue
+                item_id = item.get('id')
+                if not item_id or item_id in seen_ids:
+                    continue
+                seen_ids.add(item_id)
+                if not item.get('url'):
+                    item['url'] = f"https://www.youtube.com/watch?v={item_id}"
+                if not item.get('duration') and item.get('duration_string'):
+                    item['duration'] = self._parse_duration_str(item['duration_string'])
+                clean_items.append(item)
 
-            random.shuffle(radio_items)
+            if not clean_items:
+                raise ValueError("No radio tracks found.")
 
-            wx.CallAfter(self.handle_radio_fetch_result, radio_items, None)
+            random.shuffle(clean_items)
+
+            if request_id is not None and request_id != self._radio_request_id:
+                return
+            wx.CallAfter(self.handle_radio_fetch_result, clean_items, None, request_id, play_next_when_ready)
         except Exception as e:
-            wx.CallAfter(self.handle_radio_fetch_result, [], _("Could not start radio: {}").format(e))
+            if request_id is not None and request_id != self._radio_request_id:
+                return
+            wx.CallAfter(self.handle_radio_fetch_result, [], _("Could not start radio: {}").format(e), request_id, False)
 
-    def handle_radio_fetch_result(self, radio_items, error_msg):
+    def handle_radio_fetch_result(self, radio_items, error_msg, request_id=None, play_next_when_ready=False):
+        if not self:
+            return
+        if request_id is not None and request_id != self._radio_request_id:
+            return
         if error_msg:
             nvda.speak(error_msg, constants.NVDA_VERBOSITY_QUIET)
             self.related_videos_list.Clear()
@@ -1670,13 +1858,27 @@ class YoutubeSearchPanel(wx.Panel):
             return
 
         self.radio_mode_queue = radio_items
+        if play_next_when_ready:
+            next_song = self.radio_mode_queue.pop(0)
+            self.update_related_videos_list(self.radio_mode_queue, is_radio_queue=True)
+            self.main_frame.request_audio_play(
+                next_song['url'], next_song.get('title', _('Unknown Title')),
+                next_song.get('uploader', ''), is_radio=True,
+                upload_date=next_song.get('upload_date'),
+                media_source=next_song.get('source', 'youtube'),
+                duration=next_song.get('duration')
+            )
+            return
+
         self.update_related_videos_list(self.radio_mode_queue, is_radio_queue=True)
         nvda.speak(_("Radio queue updated."), constants.NVDA_VERBOSITY_VERBOSE)
 
     def get_next_radio_track(self, last_played_url):
         if not self.radio_mode_queue:
             nvda.speak(_("Radio queue empty, finding more songs..."), constants.NVDA_VERBOSITY_DEFAULT)
-            self.start_radio_mode(last_played_url, _("Last Played Song"), "")
+            if last_played_url:
+                self._refill_radio_queue_async(last_played_url)
+                return "REFILLING"
             return None
         next_song = self.radio_mode_queue.pop(0)
         self.update_related_videos_list(self.radio_mode_queue, is_radio_queue=True)

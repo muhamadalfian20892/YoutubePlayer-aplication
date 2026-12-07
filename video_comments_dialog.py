@@ -3,6 +3,7 @@ import threading
 import requests
 import constants
 from translation_manager import _
+from ui_components import ThemeManager
 import nvda
 import utils
 import re
@@ -50,6 +51,8 @@ class VideoCommentsDialog(wx.Dialog):
         vbox.Add(self.comments_list, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
         
         self.comments_list.Bind(wx.EVT_LIST_ITEM_FOCUSED, self.on_item_focused)
+        self.comments_list.Bind(wx.EVT_LIST_ITEM_SELECTED, lambda e: (self._update_action_buttons(), e.Skip()))
+        self.comments_list.Bind(wx.EVT_LIST_ITEM_DESELECTED, lambda e: (self._update_action_buttons(), e.Skip()))
         self.comments_list.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.on_item_activated)
         self.comments_list.Bind(wx.EVT_CONTEXT_MENU, self.on_context_menu)
         self.comments_list.Bind(wx.EVT_KEY_DOWN, self.on_list_key_down)
@@ -58,11 +61,13 @@ class VideoCommentsDialog(wx.Dialog):
         
         self.view_btn = wx.Button(self, label=_("View Full Comment"))
         self.view_btn.SetName(_("View Full Comment"))
+        self.view_btn.Enable(False)
         self.view_btn.Bind(wx.EVT_BUTTON, self.on_view_full_comment)
         btn_sizer.Add(self.view_btn, 0, wx.RIGHT, 5)
 
         self.copy_btn = wx.Button(self, label=_("Copy Comment"))
         self.copy_btn.SetName(_("Copy Comment"))
+        self.copy_btn.Enable(False)
         self.copy_btn.Bind(wx.EVT_BUTTON, self.on_copy_comment)
         btn_sizer.Add(self.copy_btn, 0, wx.RIGHT, 10)
 
@@ -78,7 +83,15 @@ class VideoCommentsDialog(wx.Dialog):
 
         self.Bind(wx.EVT_CHAR_HOOK, self.on_char_hook)
         self.SetSizer(vbox)
+        ThemeManager.apply_from_parent(self)
         self.CentreOnParent()
+
+    def _update_action_buttons(self):
+        has_sel = bool(self._get_selected_comment())
+        if hasattr(self, 'view_btn') and self.view_btn:
+            self.view_btn.Enable(has_sel)
+        if hasattr(self, 'copy_btn') and self.copy_btn:
+            self.copy_btn.Enable(has_sel)
 
     def on_char_hook(self, event):
         if event.GetKeyCode() == wx.WXK_ESCAPE:
@@ -87,26 +100,37 @@ class VideoCommentsDialog(wx.Dialog):
             event.Skip()
 
     def load_comments(self):
-        if self.video_url in _COMMENTS_CACHE:
-            self.comments_data = _COMMENTS_CACHE[self.video_url]
+        settings = self._get_app_settings()
+        comment_limit = settings.get("comment_fetch_limit", constants.DEFAULT_COMMENT_FETCH_LIMIT) if isinstance(settings, dict) else constants.DEFAULT_COMMENT_FETCH_LIMIT
+        str_limit = str(comment_limit)
+        cache_key = (self.video_url, str_limit)
+
+        if cache_key in _COMMENTS_CACHE:
+            self.comments_data = _COMMENTS_CACHE[cache_key]
             self.update_list()
             return
-        threading.Thread(target=self._fetch_comments_thread, daemon=True).start()
 
-    def _fetch_comments_thread(self):
+        cookies_path = None
+        if isinstance(settings, dict) and settings:
+            import settings_manager
+            cookies_path = settings_manager.get_effective_cookies_path(settings)
+
+        threading.Thread(
+            target=self._fetch_comments_thread,
+            args=(str_limit, cookies_path),
+            daemon=True
+        ).start()
+
+    def _fetch_comments_thread(self, str_limit=None, cookies_path=None):
+        if str_limit is None:
+            str_limit = str(constants.DEFAULT_COMMENT_FETCH_LIMIT)
+        cache_key = (self.video_url, str_limit)
         try:
-            app = wx.GetApp()
-            comment_limit = constants.DEFAULT_COMMENT_FETCH_LIMIT
-            if app and hasattr(app.GetTopWindow(), 'settings'):
-                comment_limit = app.GetTopWindow().settings.get("comment_fetch_limit", constants.DEFAULT_COMMENT_FETCH_LIMIT)
-            
-            str_limit = str(comment_limit)
-
             ydl_opts = {
                 'quiet': True,
                 'skip_download': True,
                 'getcomments': True,
-                'playlist_items': '0',
+                'noplaylist': True,
                 'no_color': True,
                 'nocheckcertificate': True,
                 'extract_flat': 'discard',
@@ -118,11 +142,8 @@ class VideoCommentsDialog(wx.Dialog):
                     }
                 }
             }
-            if app and hasattr(app.GetTopWindow(), 'settings'):
-                import settings_manager
-                cookies_path = settings_manager.get_effective_cookies_path(app.GetTopWindow().settings)
-                if cookies_path and os.path.exists(cookies_path):
-                    ydl_opts['cookiefile'] = cookies_path
+            if cookies_path and os.path.exists(cookies_path):
+                ydl_opts['cookiefile'] = cookies_path
 
             import yt_dlp
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -131,13 +152,15 @@ class VideoCommentsDialog(wx.Dialog):
                     self.comments_data = info['comments']
                     if len(_COMMENTS_CACHE) >= 10:
                         _COMMENTS_CACHE.pop(next(iter(_COMMENTS_CACHE)))
-                    _COMMENTS_CACHE[self.video_url] = self.comments_data
+                    _COMMENTS_CACHE[cache_key] = self.comments_data
         except Exception as e:
             msg = self.ansi_escape.sub('', str(e))
-            wx.CallAfter(lambda m=msg: self.status_label.SetLabel(_("Error fetching comments: {}").format(m)) if self else None)
+            if wx.GetApp() is not None:
+                wx.CallAfter(lambda m=msg: self.status_label.SetLabel(_("Error fetching comments: {}").format(m)) if self else None)
             return
 
-        wx.CallAfter(self.update_list)
+        if wx.GetApp() is not None:
+            wx.CallAfter(self.update_list)
 
     def update_list(self):
         if not self:
@@ -169,6 +192,7 @@ class VideoCommentsDialog(wx.Dialog):
             nvda.speak(_("Loaded {} comments. Press Enter to view full comment.").format(len(self.displayed_comments)))
         elif not self.displayed_comments:
             nvda.speak(_("No comments found."))
+        self._update_action_buttons()
 
     def _get_selected_comment(self):
         sel = self.comments_list.GetFirstSelected()
@@ -238,6 +262,7 @@ class VideoCommentsDialog(wx.Dialog):
             dlg.Bind(wx.EVT_CHAR_HOOK, on_dlg_key)
 
             dlg.CentreOnParent()
+            ThemeManager.apply_from_parent(dlg)
             text_ctrl.SetFocus()
             nvda.speak(_("Viewing comment by {}. Press Escape to close.").format(author))
             dlg.ShowModal()

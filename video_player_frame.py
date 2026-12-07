@@ -3,13 +3,16 @@ import sys
 import os
 
 # Local application imports
+import path_utils
 from translation_manager import _
 
-# Safely import the vlc library
+# Safely import the vlc library after configuring DLL/plugin paths
 try:
+    path_utils.setup_vlc_environment()
     import vlc
     VLC_ENABLED = True
-except ImportError:
+except (ImportError, OSError):
+    vlc = None
     VLC_ENABLED = False
     print("FATAL: VLC library not found. Video player functionality is disabled.")
 
@@ -20,7 +23,6 @@ class VideoPlayerFrame(wx.Frame):
     def __init__(self, parent, title):
         super().__init__(parent, title=title, size=(640, 480))
         self.main_frame = parent
-        self.player = None
         self.error_label = None
 
         self.panel = wx.Panel(self)
@@ -32,16 +34,21 @@ class VideoPlayerFrame(wx.Frame):
 
         self.Bind(wx.EVT_CLOSE, self.on_close)
 
-        if VLC_ENABLED:
-            if self.main_frame and hasattr(self.main_frame, 'audio_player_panel'):
-                self.player = self.main_frame.audio_player_panel.player
-        else:
+        if not VLC_ENABLED:
             self.error_label = wx.StaticText(self.panel, label="")
             error_sizer = wx.BoxSizer(wx.VERTICAL)
             error_sizer.Add(self.error_label, 0, wx.CENTER)
             self.panel.SetSizer(error_sizer)
 
         self.retranslate_ui()
+
+    @property
+    def player(self):
+        """Dynamically resolves the active VLC player so recreated/swapped players never go stale."""
+        if not VLC_ENABLED or not self.main_frame:
+            return None
+        ap = getattr(self.main_frame, 'audio_player_panel', None)
+        return getattr(ap, 'player', None) if ap else None
 
     def retranslate_ui(self):
         """Retranslates UI elements in the video frame."""
@@ -108,20 +115,27 @@ class VideoPlayerFrame(wx.Frame):
 
     def on_close(self, event):
         """
-        When the video frame is closed, detach the video output from the player
-        and re-route it back to the hidden video panel.
+        When the video frame is closed, detach the video output from the player,
+        re-route it back to the hidden panel, and return to audio-only streaming if appropriate.
         """
-        if self.player:
-            hidden_hwnd = getattr(self.main_frame.audio_player_panel, 'hidden_video_panel', None)
-            hwnd_val = hidden_hwnd.GetHandle() if hidden_hwnd else 0
-            if sys.platform == 'win32':
-                self.player.set_hwnd(hwnd_val)
-            else:
-                self.player.set_xwindow(hwnd_val)
+        ap = getattr(self.main_frame, 'audio_player_panel', None) if self.main_frame else None
+        active_player = self.player
+        if active_player:
+            hidden_hwnd = getattr(ap, 'hidden_video_panel', None) if ap else None
+            try:
+                hwnd_val = hidden_hwnd.GetHandle() if hidden_hwnd else 0
+                if sys.platform == 'win32':
+                    active_player.set_hwnd(hwnd_val)
+                else:
+                    active_player.set_xwindow(hwnd_val)
+            except Exception:
+                pass
 
         if self.main_frame:
             self.main_frame.video_frame = None
-            if hasattr(self.main_frame, 'audio_player_panel'):
-                self.main_frame.audio_player_panel.update_video_button_label()
+            if ap:
+                ap.update_video_button_label()
+                if ap.is_loaded and not getattr(ap, 'is_local_file', False) and hasattr(ap, 'switch_to_audio_only_stream'):
+                    wx.CallAfter(ap.switch_to_audio_only_stream)
 
         self.Destroy()

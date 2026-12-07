@@ -15,8 +15,25 @@ class FavoritesPanel(wx.Panel):
     def __init__(self, parent, main_frame):
         super().__init__(parent)
         self.main_frame = main_frame
+        self._pending_prefetch_url = None
+        self._prefetch_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._on_prefetch_timer, self._prefetch_timer)
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
         self.InitUI()
         self.load_favorites()
+
+    def _on_destroy(self, event):
+        if event.GetEventObject() is self and hasattr(self, '_prefetch_timer') and self._prefetch_timer.IsRunning():
+            self._prefetch_timer.Stop()
+        event.Skip()
+
+    def _on_prefetch_timer(self, event):
+        if not self or not self._pending_prefetch_url:
+            return
+        url = self._pending_prefetch_url
+        self._pending_prefetch_url = None
+        if hasattr(self.main_frame, 'audio_player_panel'):
+            self.main_frame.audio_player_panel.prefetch_stream_url(url)
 
     def InitUI(self):
         vbox = wx.BoxSizer(wx.VERTICAL)
@@ -74,6 +91,12 @@ class FavoritesPanel(wx.Panel):
 
         if not favorites:
             self.favorites_list.Append(_("You have no favorite songs yet."))
+            focus = wx.Window.FindFocus()
+            if focus in (self.favorites_list, self.play_button, self.remove_button):
+                if hasattr(self.main_frame, 'notebook') and self.main_frame.notebook:
+                    self.main_frame.notebook.SetFocus()
+                else:
+                    self.SetFocus()
             self.favorites_list.Disable()
             self.play_button.Disable()
             self.remove_button.Disable()
@@ -93,16 +116,18 @@ class FavoritesPanel(wx.Panel):
 
     def refresh_list(self):
         """Public method to reload favorites and preserve selection if possible."""
-        current_selection = self.favorites_list.GetSelections()
+        current_selection = []
         selected_url = None
-        if current_selection:
-            raw_data = self.favorites_list.GetClientData(current_selection[0])
-            if isinstance(raw_data, dict):
-                selected_url = raw_data.get('url')
+        if self.favorites_list.IsEnabled():
+            current_selection = self.favorites_list.GetSelections()
+            if current_selection:
+                raw_data = self.favorites_list.GetClientData(current_selection[0])
+                if isinstance(raw_data, dict):
+                    selected_url = raw_data.get('url')
 
         self.load_favorites()
         
-        if selected_url:
+        if selected_url and self.favorites_list.IsEnabled():
             for i in range(self.favorites_list.GetCount()):
                 item_data = self.favorites_list.GetClientData(i)
                 if item_data and item_data.get('url') == selected_url:
@@ -142,10 +167,11 @@ class FavoritesPanel(wx.Panel):
         if num_sel == 1 and event is not None:
             try:
                 utils.play_sound(self.main_frame.settings, "list_navigate")
-                nvda.speak(self.favorites_list.GetString(self.favorites_list.GetSelections()[0]))
+                nvda.speak(self.favorites_list.GetString(self.favorites_list.GetSelections()[0]), constants.NVDA_VERBOSITY_VERBOSE)
                 data = self.favorites_list.GetClientData(self.favorites_list.GetSelections()[0])
-                if data and isinstance(data, dict) and data.get('url') and hasattr(self.main_frame, 'audio_player_panel'):
-                    self.main_frame.audio_player_panel.prefetch_stream_url(data['url'])
+                if data and isinstance(data, dict) and data.get('url'):
+                    self._pending_prefetch_url = data['url']
+                    self._prefetch_timer.StartOnce(300)
             except Exception:
                 pass
 
@@ -162,7 +188,12 @@ class FavoritesPanel(wx.Panel):
                 entry = self.favorites_list.GetClientData(sel[0])
                 if entry and isinstance(entry, dict) and 'url' in entry:
                     nvda.speak(_("Playing from favorites: {}").format(entry.get('title', 'song')))
-                    self.main_frame.request_audio_play(entry['url'], entry.get('title'), entry.get('uploader'), index=None)
+                    self.main_frame.request_audio_play(
+                        entry['url'], entry.get('title'), entry.get('uploader'),
+                        index=None, upload_date=entry.get('upload_date'),
+                        media_source=entry.get('source', 'youtube'),
+                        duration=entry.get('duration')
+                    )
                 else:
                     utils.show_error_dialog(self, _("Error retrieving favorite song data."), _("Favorites Error"))
             except Exception as e:
@@ -192,7 +223,21 @@ class FavoritesPanel(wx.Panel):
         nvda.speak(_("Removed selected song(s) from favorites."))
 
     def on_context_menu(self, event):
-        if not self.favorites_list.IsEnabled() or not self.favorites_list.GetSelections():
+        if not self.favorites_list.IsEnabled():
+            return
+
+        pos = event.GetPosition()
+        if pos != wx.DefaultPosition:
+            hit_idx = self.favorites_list.HitTest(self.favorites_list.ScreenToClient(pos))
+            if hit_idx == wx.NOT_FOUND:
+                return
+            if hit_idx not in self.favorites_list.GetSelections():
+                for i in self.favorites_list.GetSelections():
+                    self.favorites_list.Deselect(i)
+                self.favorites_list.SetSelection(hit_idx)
+                self.on_selection_change(None)
+
+        if not self.favorites_list.GetSelections():
             return
 
         menu = wx.Menu()

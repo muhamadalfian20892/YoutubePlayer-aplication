@@ -1,7 +1,7 @@
 T U N E V I A
 =============
 
-Version: 1.7.4
+Version: 1.7.5
 Author: Muhammad Alfian (Technokers Lab)
 
 
@@ -29,7 +29,7 @@ Finally, there is a tool called yt-dlp. This is the magic engine that Tunevia us
 
 THE MAIN INTERFACE
 ------------------
-When you open Tunevia, you will see a classic Windows interface. I didn't want anything too flashy or confusing. At the very top, you have a row of tabs. You can click on these with your mouse, or if you prefer the keyboard, you can hold down the Control key and press numbers 1 through 9 to jump instantly between them. 
+When you open Tunevia, you will see a classic Windows interface. I didn't want anything too flashy or confusing. At the very top, you have a row of tabs. You can click on these with your mouse, or if you prefer the keyboard, you can hold down the Control key and press numbers 1 through 0 (`Ctrl + 1` to `Ctrl + 9`, and `Ctrl + 0` for the 10th tab) to jump instantly between them. 
 
 Let's go through every single tab and what you can do inside them.
 
@@ -54,9 +54,9 @@ Also, I built a caching system into the search. If you search for "Linkin Park",
 
 TAB 2: DISCOVERY (Ctrl + 2)
 ---------------------------
-Sometimes you just want to know what is popular right now without having to search for it. In this tab, you will find two big buttons at the top. One says "Top 100 Global" and the other says "New Releases". 
+Sometimes you just want to know what is popular right now without having to search for it. When you open this tab, Tunevia automatically loads two lists side by side: "Trending Songs (Global)" and "New Releases", along with a Refresh button at the top to reload them anytime.
 
-When you click one of these, Tunevia goes to YouTube's official music charts and pulls the current data. The big list below the buttons will populate with all the trending songs. It works exactly like the search results list. You can double-click a song to play it, or right-click to add it to your queue or favorites.
+Both lists work just like the search results list. You can double-click or press Enter on a song to play it, or use right-click / Applications key to add it to your queue or favorites.
 
 
 TAB 3: RADAR (Ctrl + 3)
@@ -79,11 +79,14 @@ Under the sliders are your main buttons: Play/Pause, Stop, Previous Track, and N
 
 But below those buttons is a grid of advanced tools:
 - Playback Speed: A slider that lets you slow the audio down to 0.25x speed or speed it up to double speed. Great for listening to long podcasts.
-- Equalizer: If you press Ctrl+E or click this button, a new window opens with a 10-band audio equalizer. You can adjust the bass and treble exactly how you like it. You can save your own presets too. There is a Pre-amp slider in there that lets you boost the volume up to 200 percent, but be really careful with it because it will distort your audio if you push it too hard.
+- Equalizer: If you press Ctrl+E or click this button, a new window opens with a 10-band audio equalizer. You can adjust the bass and treble and save custom presets. There is a Pre-amp slider (0 to 200 percent, mapped smoothly across -12 dB to +12 dB; 100 percent is 0 dB unity gain).
 - Audio Track: Sometimes YouTube videos have multiple language tracks. If they do, this button becomes clickable so you can choose which language you want to hear.
-- Toggle Shuffle and Repeat: Buttons to mix up your playlist or loop a single song forever.
-- Mono Audio: A button to force the audio into a single channel. This is really useful if you are only wearing one earphone or if a video has terrible stereo mixing.
-- Spatial Audio: Press Ctrl+Shift+S to toggle Spatial Audio on or off, or press Ctrl+Shift+E to open Spatial Audio settings. You can widen the stereo soundstage and add room depth with five presets (Off, Subtle Wide, Concert Hall, Studio Room, Wide Stage) or adjust Soundstage Width, Room Size, and 3D Depth sliders while keeping memory usage low.
+- Lossless Mode (Ctrl + Shift + L): Toggles high-bitrate / Lossless Mode on YouTube and local files (FLAC/WAV/AIFF/ALAC/etc. via Ctrl + O) seamlessly with zero dead air, while keeping Spatial Audio, Equalizer, and all DSP effects active in real time.
+- Toggle Shuffle (Ctrl + S) and Repeat (Ctrl + R): Mix up your playlist or cycle Repeat None / Repeat One / Repeat All.
+- Mono Audio (Ctrl + M): Forces the audio into a single channel. This is useful if you are wearing one earphone or if a video has awkward stereo mixing.
+- Spatial Audio: Press Ctrl+Shift+S to toggle Spatial Audio on or off, or press Ctrl+Shift+E to open Spatial Audio settings. You can widen the stereo soundstage and add room depth with five presets (Subtle Air, Studio Wide, Concert Hall, 3D Headphones, Ultra Wide) or adjust Soundstage Width (100-250%), Room Size (0-100%), and 3D Depth (0-100%) sliders in real time with 32-bit float processing.
+- Enhanced DSP Toggles: Cycle Bass Boost (Ctrl + Shift + B), toggle Vocal Clarity (Ctrl + Shift + V), toggle Night Listening Mode (Ctrl + Shift + N), and toggle Screen Reader NVDA Ducking (Ctrl + Shift + D).
+- Playback Utilities: Set A-B Loop points (Ctrl + Shift + A), open Sleep Timer (Ctrl + Shift + Z), inspect Up-Next Queue (Ctrl + Shift + Q), navigate Chapters (Ctrl + H, Ctrl + [ / ]), or press I to hear detailed stream and codec telemetry.
 - Bookmarks: If you press Ctrl+B while listening, a window pops up letting you type a note. It saves that exact timestamp. Later, you can open your bookmarks and jump right back to that funny moment in a podcast or your favorite guitar solo.
 
 There is also a button called "Show Video". By default, Tunevia only plays audio to save your internet bandwidth and computer memory. But if you actually want to watch the music video, click this, and a small, simple window will pop up showing the video feed.
@@ -117,36 +120,32 @@ And it just keeps fetching. Every single time a new video plays, it searches. It
 My honest advice? If you mostly listen to podcasts or random YouTube videos, turn the Auto-fetch setting OFF. Just leave it off. When you actually play a real song and want to sing along, just go to the Lyrics tab and use the manual search boxes at the bottom. It is much less frustrating that way. I might try to make it smarter in the future to detect if something is actually music, but for now, that is how it is.
 
 
-TAB 8: STATS
-------------
-This is a fun little panel. It keeps track of your listening habits over time. It will show you a list of your top artists and your most played tracks. It also tries to calculate how much time you spend listening to actual music versus other types of video content. It just gives you a visual breakdown of your Tunevia life.
+TAB 8: STATS (Ctrl + 8)
+----------------------
+This is a fun little panel. It keeps track of your listening habits over time. It will show you a list of your top artists and your most played tracks. It also calculates your real listening time split between music and regular video content.
 
 
-TAB 9: SETTINGS (Ctrl + 8)
+TAB 9: SETTINGS (Ctrl + 9)
 --------------------------
-This is the engine room. I tried to group everything logically so it is easy to find.
+This is the engine room. Settings are organized by category in the sidebar (including Feature Manager, Search Settings, Playback Settings, Appearance & Behavior, Accessibility, Authentication, Customization, and Tab Management):
 
-- General Group: Here you can change the language of the entire application. It updates instantly when you change it. You can also check boxes to make the Tunevia window stay "Always on Top" of your other programs, or make it minimize to the system tray (down by your clock) instead of taking up space on your taskbar. You can also turn on Clipboard Monitoring here. If this is on, anytime you copy a YouTube link anywhere on your computer, Tunevia will pop up a box asking if you want to play it or download it.
-- Playback Group: You can set your default audio quality. You can change your default seek interval (when you press the arrow keys, do you want it to jump 5 seconds, 10 seconds, or a whole minute?). You can also turn on Audio Normalization here, which tries to stop quiet songs from being too quiet and loud songs from blowing your ears out.
-- Search & Downloader Group: You can set the folder where your downloaded files will be saved. There is also a setting here called "Comment Fetch Limit". You can set this to 10, 20, 50, or even "All". This controls how many comments the app will load when you open the Video Comments window. (By the way, there was a bug recently that crashed the app when you tried to change this setting, but I finally fixed it in this version, so you can change it safely now).
-- Sound Group: Tunevia makes little clicking and popping noises when you press buttons or finish a download. If you hate that, you can turn all the UI sounds off right here.
-- Tab Management: If you never use the Radar tab or the Stats tab, you can actually uncheck them here to hide them completely. You can also change the order they appear in at the top of the screen.
+- Feature Manager & Presets: Enable or disable optional modules and tabs anytime, or switch presets (Recommended, Music Player, Music + Discovery, Power User).
+- Accessibility & General: Change app language, toggle Always on Top, Minimize to System Tray, Clipboard Link Monitoring, or customize NVDA speech verbosity (Off, Quiet, Default, Verbose).
+- Search, Playback & Downloader: Set preferred search mode (YouTube / YouTube Music), seek interval, SponsorBlock skipping, Audio Normalization, preferred audio track language, cookies.txt authentication, Comment Fetch Limit, and Tab visibility/order.
 
 
-TAB 10: HELP (Ctrl + 9)
+TAB 10: HELP (Ctrl + 0)
 -----------------------
 This is just a built-in text viewer that lists all the keyboard shortcuts and gives you a quick reminder of how the features work.
 
 
-THE DOWNLOADER WINDOW (Ctrl + D)
---------------------------------
-Tunevia isn't just a player; it has a very powerful downloading engine built right in. You don't have to use a tab for this. Just press Ctrl+D from anywhere in the app, and a separate Downloader window will open.
+THE DOWNLOADER WINDOW
+---------------------
+Tunevia isn't just a player; it has a downloading engine built right in. You can open the Downloader window from the YouTube Search tab's Downloader button, a track's context menu ("Download with Downloader"), the menu bar, or the Command Palette (Ctrl + K -> Downloader).
 
-The best part about the downloader is that it handles queues and batches. There is a giant text box at the top. You don't have to paste links one by one. You can copy a list of twenty YouTube links from a text file, paste them all into the box at once, and hit Add. 
+The best part about the downloader is that it handles queues and batches. You can add single URLs or click Add Links to paste or import multiple URLs from a `.txt` file at once.
 
-When you add a link, a window pops up asking what quality you want. You can choose different video resolutions, or you can choose "Audio Only". If you choose Audio Only, Tunevia will download the raw audio and then automatically use a tool called FFmpeg to convert it into a clean MP3 file for you. 
-
-The downloads line up in a queue list. You can see the progress percentage and the status (like "Downloading..." or "Converting..."). You have buttons to pause the whole queue, resume it, or cancel items. Also, if you close Tunevia while you still have things in the queue, it remembers them. The next time you open the downloader, your queue will still be there waiting for you.
+When you add links, you can choose Audio Only (MP3/M4A/Opus/WAV/FLAC) or Video with resolution choices, pick your download folder, pause/resume, or click Cancel Download if you change your mind.
 
 
 COMMAND PALETTE (Ctrl + K)
@@ -164,6 +163,7 @@ Because of this, Tunevia registers Global Hotkeys with Windows. This means you c
 - Alt + Shift + P: Plays or Pauses the music.
 - Alt + Shift + N: Skips to the Next track.
 - Alt + Shift + B: Goes back to the Previous track.
+- Alt + Shift + W: Shows or Hides the Tunevia window.
 - Alt + Shift + Up Arrow: Turns the volume up.
 - Alt + Shift + Down Arrow: Turns the volume down.
 - Alt + Shift + Left/Right Arrow: Rewinds or fast-forwards the current song.

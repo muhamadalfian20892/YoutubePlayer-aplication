@@ -184,16 +184,27 @@ class StreamGuardAndGuiTest(unittest.TestCase):
         self.assertEqual(len(player_panel.chapters), 1)
 
     def test_turbostream_base_ydl_opts_optimization(self):
-        """Verify that extractor_args is configured with android client and webpage skip to prevent 403 errors and speed up extraction."""
+        """Verify base ydl_opts avoids brittle forced player_client overrides and wires cookies cleanly."""
         player_panel = audio_player_panel.AudioPlayerPanel(self.frame, self.main_frame)
+        # Without cookies, yt-dlp default client resolution is used (no forced player_client override)
+        player_panel.main_frame.settings["cookies_disabled"] = True
         opts = player_panel._get_base_ydl_opts()
-
-        self.assertIn('extractor_args', opts)
-        self.assertEqual(opts['extractor_args']['youtube']['player_client'], ['android'])
-        self.assertIn('webpage', opts['extractor_args']['youtube']['player_skip'])
+        self.assertNotIn('extractor_args', opts)
+        self.assertNotIn('cookiefile', opts)
+        self.assertTrue(opts.get('no_color'))
         self.assertTrue(opts.get('noplaylist'))
         self.assertFalse(opts.get('check_formats'))
-        self.assertEqual(opts.get('socket_timeout'), 6)
+        self.assertEqual(opts.get('socket_timeout'), 8)
+
+        # With cookies enabled & present, cookiefile is attached cleanly without forcing broken web/tv clients
+        from unittest.mock import patch
+        player_panel.main_frame.settings["cookies_disabled"] = False
+        import settings_manager
+        with patch.object(settings_manager, 'get_effective_cookies_path', return_value=__file__):
+            opts_cookie = player_panel._get_base_ydl_opts()
+        self.assertNotIn('extractor_args', opts_cookie)
+        self.assertEqual(opts_cookie.get('cookiefile'), __file__)
+        self.assertTrue(opts_cookie.get('no_color'))
 
     def test_youtube_panel_prefetch_trigger_on_selection(self):
         """Verify that selecting an item in YouTube search results schedules predictive prefetching."""

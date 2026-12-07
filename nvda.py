@@ -1,6 +1,7 @@
 import ctypes
 import os
 import sys
+import threading
 
 # Local application imports
 import constants
@@ -12,6 +13,7 @@ _nvda_is_running = False
 # Global settings cache to avoid frequent file I/O
 _settings_cache = None
 _speech_hook = None
+_nvda_lock = threading.Lock()
 
 
 def set_speech_hook(hook_fn):
@@ -75,15 +77,16 @@ def is_nvda_running():
         return False
     import time
     now = time.time()
-    if now - _last_nvda_check_time < 2.0:
+    with _nvda_lock:
+        if now - _last_nvda_check_time < 2.0:
+            return _nvda_is_running
+        _last_nvda_check_time = now
+        if hasattr(nvdaControllerClient, 'nvdaController_testIfRunning'):
+            try:
+                _nvda_is_running = (nvdaControllerClient.nvdaController_testIfRunning() == 0)
+            except Exception:
+                _nvda_is_running = False
         return _nvda_is_running
-    _last_nvda_check_time = now
-    if hasattr(nvdaControllerClient, 'nvdaController_testIfRunning'):
-        try:
-            _nvda_is_running = (nvdaControllerClient.nvdaController_testIfRunning() == 0)
-        except Exception:
-            _nvda_is_running = False
-    return _nvda_is_running
 
 def _get_verbosity_level():
     """
@@ -91,27 +94,28 @@ def _get_verbosity_level():
     This avoids reading the settings file for every speech call.
     """
     global _settings_cache
-    if _settings_cache is None:
-        try:
-            import settings_manager
-            _settings_cache = settings_manager.load_settings()
-        except Exception:
-            _settings_cache = {}
-    
-    verbosity_str = _settings_cache.get("nvda_verbosity", constants.DEFAULT_NVDA_VERBOSITY)
+    with _nvda_lock:
+        if _settings_cache is None:
+            try:
+                import settings_manager
+                _settings_cache = settings_manager.load_settings()
+            except Exception:
+                _settings_cache = {}
+        verbosity_str = _settings_cache.get("nvda_verbosity", constants.DEFAULT_NVDA_VERBOSITY)
     return constants.NVDA_VERBOSITY_LEVELS.get(verbosity_str, constants.NVDA_VERBOSITY_LEVELS.get(constants.DEFAULT_NVDA_VERBOSITY, 1))
 
 def refresh_settings_cache(new_settings=None):
     """Forces a reload or direct update of the settings cache."""
     global _settings_cache
-    if new_settings is not None and isinstance(new_settings, dict):
-        _settings_cache = new_settings
-    else:
-        try:
-            import settings_manager
-            _settings_cache = settings_manager.load_settings()
-        except Exception:
-            _settings_cache = {}
+    with _nvda_lock:
+        if new_settings is not None and isinstance(new_settings, dict):
+            _settings_cache = new_settings
+        else:
+            try:
+                import settings_manager
+                _settings_cache = settings_manager.load_settings()
+            except Exception:
+                _settings_cache = {}
 
 def speak(text, verbosity=constants.NVDA_VERBOSITY_DEFAULT, cancel=True):
     """
@@ -142,24 +146,34 @@ def speak(text, verbosity=constants.NVDA_VERBOSITY_DEFAULT, cancel=True):
                     _speech_hook(text_str)
                 except Exception:
                     pass
-            if cancel:
-                nvdaControllerClient.nvdaController_cancelSpeech()
-            nvdaControllerClient.nvdaController_speakText(text_str)
+            with _nvda_lock:
+                if cancel:
+                    nvdaControllerClient.nvdaController_cancelSpeech()
+                nvdaControllerClient.nvdaController_speakText(text_str)
         except Exception:
             pass
 
 def beep(freq=440, dur=100):
     """
-    Generates an accessible system beep without crashing.
+    Generates an accessible system beep without blocking the UI thread.
     """
     try:
-        import winsound
-        winsound.Beep(freq, dur)
-    except Exception:
+        safe_freq = max(37, min(32767, int(freq)))
+        safe_dur = max(10, min(2000, int(dur)))
+    except (TypeError, ValueError):
+        safe_freq, safe_dur = 440, 100
+
+    def _do_beep():
         try:
-            ctypes.windll.kernel32.MessageBeep(0)
+            import winsound
+            winsound.Beep(safe_freq, safe_dur)
         except Exception:
-            pass
+            try:
+                ctypes.windll.kernel32.MessageBeep(0)
+            except Exception:
+                pass
+
+    threading.Thread(target=_do_beep, daemon=True, name="NVDABeepThread").start()
 
 # --- Initial Load Attempt ---
 load_nvda_dll()

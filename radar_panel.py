@@ -27,10 +27,19 @@ class RadarPanel(wx.Panel):
         super().__init__(parent)
         self.main_frame = main_frame
         self.is_scanning = False
+        self._is_destroyed = False
         self.recommendations = []
         self.ytm = None # YouTube Music API client
 
         self.InitUI()
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
+
+    def _on_destroy(self, event):
+        if event.GetEventObject() is self:
+            self._is_destroyed = True
+            if wx.IsBusy():
+                wx.EndBusyCursor()
+        event.Skip()
 
     def get_ytm(self):
         """Lazily initialize YTMusic off the UI thread."""
@@ -87,7 +96,13 @@ class RadarPanel(wx.Panel):
         self.retranslate_ui()
     
     def on_context_menu(self, event):
-        idx = self.results_list.GetSelection()
+        pos = event.GetPosition()
+        if pos != wx.DefaultPosition:
+            idx = self.results_list.HitTest(self.results_list.ScreenToClient(pos))
+            if idx != wx.NOT_FOUND and idx != self.results_list.GetSelection():
+                self.results_list.SetSelection(idx)
+        else:
+            idx = self.results_list.GetSelection()
         if idx == wx.NOT_FOUND: return
 
         track_data = self.results_list.GetClientData(idx)
@@ -159,94 +174,121 @@ class RadarPanel(wx.Panel):
         # Perform the scan in a background thread to keep the UI responsive
         threading.Thread(target=self._scan_thread, daemon=True).start()
 
+    def _update_status_safe(self, msg):
+        if not self or self._is_destroyed or not self.status_label:
+            return
+        self.status_label.SetLabel(msg)
+
     def _scan_thread(self):
-        history = self.main_frame.settings.get("play_history", [])
-        seen_urls = {item.get('url') for item in history if item.get('url')}
+        try:
+            history = self.main_frame.settings.get("play_history", [])
+            seen_urls = {item.get('url') for item in history if isinstance(item, dict) and item.get('url')}
+            seen_ids = set()
+            for item in history:
+                if isinstance(item, dict) and item.get('url'):
+                    vid = utils.get_youtube_video_id(item['url'])
+                    if vid:
+                        seen_ids.add(vid)
 
-        # Identify unique artists from the last 20 played songs
-        recent_history = history[-20:]
-        artists = sorted(list({item.get('uploader') for item in recent_history if item.get('uploader')}))
-        
-        if not artists:
-            wx.CallAfter(self.finish_scan, [], _("Could not identify any artists from your recent history."))
-            return
+            ignored_uploaders = {
+                "", "youtube", "direct link", "unknown", "unknown artist", "unknown uploader",
+                "local file", "local audio", "local video",
+                _("Direct Link").lower(), _("Unknown Artist").lower(), _("Unknown").lower(),
+                _("Local Audio").lower(), _("Local Video").lower(),
+            }
+            recent_history = history[-20:]
+            artists = sorted(list({
+                item.get('uploader').strip()
+                for item in recent_history
+                if isinstance(item, dict)
+                and isinstance(item.get('uploader'), str)
+                and item.get('uploader').strip().lower() not in ignored_uploaders
+            }))
 
-        ytm = self.get_ytm()
-        if not ytm:
-            wx.CallAfter(self.finish_scan, [], _("YouTube Music API is not available."))
-            return
+            if not artists:
+                if wx.GetApp() is not None and not self._is_destroyed:
+                    wx.CallAfter(self.finish_scan, [], _("Could not identify any artists from your recent history."))
+                return
 
-        all_recommendations = []
-        num_artists = len(artists)
+            ytm = self.get_ytm()
+            if not ytm:
+                if wx.GetApp() is not None and not self._is_destroyed:
+                    wx.CallAfter(self.finish_scan, [], _("YouTube Music API is not available."))
+                return
 
-        for i, artist in enumerate(artists):
-            wx.CallAfter(self.status_label.SetLabel, _("Finding top songs for {artist} ({i}/{total})...").format(artist=artist, i=i+1, total=num_artists))
-            try:
-                # Search for the artist to get their browseId
-                search_results = ytm.search(artist, filter="artists", limit=1)
-                if not search_results or 'browseId' not in search_results[0]:
+            all_recommendations = []
+            num_artists = len(artists)
+
+            for i, artist in enumerate(artists):
+                if self._is_destroyed:
+                    return
+                if wx.GetApp() is not None:
+                    wx.CallAfter(self._update_status_safe, _("Finding top songs for {artist} ({i}/{total})...").format(artist=artist, i=i+1, total=num_artists))
+                try:
+                    search_results = ytm.search(artist, filter="artists", limit=1)
+                    if not search_results or 'browseId' not in search_results[0]:
+                        continue
+                    artist_id = search_results[0]['browseId']
+                    artist_data = ytm.get_artist(artist_id)
+                    if 'songs' in artist_data and 'results' in artist_data['songs']:
+                        top_songs = artist_data['songs']['results']
+                        for song in top_songs[:5]:
+                            if song and 'videoId' in song:
+                                all_recommendations.append(song)
+                    time.sleep(0.5)
+                except Exception as e:
+                    print(f"Failed to fetch data for artist '{artist}': {e}")
+
+            final_results = []
+            processed_ids = set()
+            for rec in all_recommendations:
+                video_id = rec.get('videoId')
+                if not video_id or video_id in processed_ids or video_id in seen_ids:
                     continue
-                
-                artist_id = search_results[0]['browseId']
-                artist_data = ytm.get_artist(artist_id)
-                
-                # Fetch top songs for this artist
-                if 'songs' in artist_data and 'results' in artist_data['songs']:
-                    top_songs = artist_data['songs']['results']
-                    for song in top_songs[:5]: # Take top 5 songs per artist
-                        if song and 'videoId' in song:
-                            all_recommendations.append(song)
-                time.sleep(0.5) # Avoid rate limiting
-            except Exception as e:
-                print(f"Failed to fetch data for artist '{artist}': {e}")
+                yt_url = f"https://www.youtube.com/watch?v={video_id}"
+                if yt_url not in seen_urls:
+                    artists_str = ", ".join([a['name'] for a in rec.get('artists', []) if a.get('name')])
+                    final_results.append({
+                        'id': video_id,
+                        'url': yt_url,
+                        'title': rec.get('title', 'N/A'),
+                        'uploader': artists_str or 'Unknown Artist',
+                        'duration': rec.get('duration_seconds'),
+                    })
+                    processed_ids.add(video_id)
 
-        # Filter out duplicates and tracks already in the play history
-        final_results = []
-        processed_ids = set()
-        
-        for rec in all_recommendations:
-            video_id = rec.get('videoId')
-            if not video_id or video_id in processed_ids:
-                continue
-            
-            yt_url = f"https://www.youtube.com/watch?v={video_id}"
-            if yt_url not in seen_urls:
-                artists_str = ", ".join([a['name'] for a in rec.get('artists', []) if a.get('name')])
-                final_results.append({
-                    'id': video_id,
-                    'url': yt_url,
-                    'title': rec.get('title', 'N/A'),
-                    'uploader': artists_str or 'Unknown Artist',
-                    'duration': rec.get('duration_seconds'),
-                })
-                processed_ids.add(video_id)
-
-        random.shuffle(final_results)
-        wx.CallAfter(self.finish_scan, final_results[:50]) # Limit to 50 results
+            random.shuffle(final_results)
+            if wx.GetApp() is not None and not self._is_destroyed:
+                wx.CallAfter(self.finish_scan, final_results[:50])
+        except Exception as e:
+            if wx.GetApp() is not None and not self._is_destroyed:
+                wx.CallAfter(self.finish_scan, [], _("Scan error: {}").format(e))
 
     def finish_scan(self, results, error=None):
-        if not self:
-            return
-        self.recommendations = results
-        self.results_list.Clear()
+        try:
+            if not self or self._is_destroyed:
+                return
+            self.recommendations = results
+            self.results_list.Clear()
 
-        if error:
-            self.status_label.SetLabel(error)
-            nvda.speak(error)
-        elif not self.recommendations:
-            self.status_label.SetLabel(_("Scan complete. Couldn't find any new recommendations."))
-            nvda.speak(_("No new recommendations found."))
-        else:
-            self.status_label.SetLabel(_("Scan complete! Found {count} new tracks you might like.").format(count=len(self.recommendations)))
-            nvda.speak(_("Found {count} new recommendations.").format(count=len(self.recommendations)))
-            for track in self.recommendations:
-                display_str = f"{track.get('title', 'N/A')}. duration: {utils.format_duration(track.get('duration'))} uploaded by {track.get('uploader', 'N/A')}"
-                self.results_list.Append(display_str, clientData=track)
+            if error:
+                self.status_label.SetLabel(error)
+                nvda.speak(error)
+            elif not self.recommendations:
+                self.status_label.SetLabel(_("Scan complete. Couldn't find any new recommendations."))
+                nvda.speak(_("No new recommendations found."))
+            else:
+                self.status_label.SetLabel(_("Scan complete! Found {count} new tracks you might like.").format(count=len(self.recommendations)))
+                nvda.speak(_("Found {count} new recommendations.").format(count=len(self.recommendations)))
+                for track in self.recommendations:
+                    display_str = f"{track.get('title', 'N/A')}. duration: {utils.format_duration(track.get('duration'))} uploaded by {track.get('uploader', 'N/A')}"
+                    self.results_list.Append(display_str, clientData=track)
 
-        self.is_scanning = False
-        self.scan_button.Enable(YTMUSIC_WORKS)
-        if wx.IsBusy():
-            wx.EndBusyCursor()
+            self.is_scanning = False
+            self.scan_button.Enable(YTMUSIC_WORKS)
+        finally:
+            if wx.IsBusy():
+                wx.EndBusyCursor()
 
     def on_list_key_down(self, event):
         keyCode = event.GetKeyCode()
@@ -266,5 +308,7 @@ class RadarPanel(wx.Panel):
         
         nvda.speak(_("Loading recommended track..."))
         self.main_frame.request_audio_play(
-            track_data['url'], track_data['title'], track_data['uploader'], index=None
+            track_data['url'], track_data['title'], track_data['uploader'],
+            index=None, duration=track_data.get('duration'),
+            upload_date=track_data.get('upload_date')
         )

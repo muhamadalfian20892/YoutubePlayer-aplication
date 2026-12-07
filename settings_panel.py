@@ -127,6 +127,9 @@ class SettingsPanel(wx.Panel):
             for spec in features:
                 fid = spec["id"]
                 cb = wx.CheckBox(page_fm, label="")
+                if spec.get("is_core", False):
+                    cb.SetValue(True)
+                    cb.Enable(False)
                 cb.Bind(wx.EVT_CHECKBOX, lambda evt, f_id=fid: self.on_feature_manager_toggle(evt, f_id))
                 self.fm_checkboxes[fid] = cb
                 cat_sizer.Add(cb, 0, wx.ALL | wx.EXPAND, 3)
@@ -394,7 +397,7 @@ class SettingsPanel(wx.Panel):
 
     def on_sidebar_key_down(self, event):
         keyCode = event.GetKeyCode()
-        if keyCode == wx.WXK_TAB:
+        if keyCode == wx.WXK_TAB and not event.ControlDown() and not event.AltDown():
             if event.ShiftDown():
                 self.sidebar_list.Navigate(wx.NavigationKeyEvent.IsBackward)
             else:
@@ -406,7 +409,7 @@ class SettingsPanel(wx.Panel):
 
     def on_char_hook(self, event):
         keyCode = event.GetKeyCode()
-        if keyCode == wx.WXK_TAB:
+        if keyCode == wx.WXK_TAB and not event.ControlDown() and not event.AltDown():
             focus = wx.Window.FindFocus()
             ctrls = [c for c in self.get_page_controls() if c and c.IsShown() and c.IsEnabled() and c.CanAcceptFocusFromKeyboard()]
             if ctrls:
@@ -465,8 +468,12 @@ class SettingsPanel(wx.Panel):
         for fid, cb in self.fm_checkboxes.items():
             name = feature_manager.get_feature_name(fid)
             desc = feature_manager.get_feature_description(fid)
-            cb.SetLabel(f"{name} - {desc}")
-            cb.SetName(f"{name} - {desc}")
+            spec = feature_manager.FEATURE_REGISTRY.get(fid, {})
+            label_text = f"{name} - {desc}"
+            if spec.get("is_core", False):
+                label_text = f"{label_text} ({_('Required')})"
+            cb.SetLabel(label_text)
+            cb.SetName(label_text)
             cb.SetToolTip(desc)
 
         self.search_group.SetLabel(_("Search Settings"))
@@ -576,7 +583,7 @@ class SettingsPanel(wx.Panel):
         self.search_mode_radio.SetSelection(1 if search_mode == "ytmusic" else 0)
 
         c_limit = str(settings.get("comment_fetch_limit", constants.DEFAULT_COMMENT_FETCH_LIMIT))
-        self.comment_limit_choice.SetValue(c_limit)
+        self.comment_limit_choice.ChangeValue(c_limit)
 
         seek_val = settings.get("seek_interval", constants.DEFAULT_SEEK_INTERVAL_SECONDS)
         seek_index = next((i for i, (_, val) in enumerate(self.seek_interval_options) if val == seek_val), -1)
@@ -602,42 +609,61 @@ class SettingsPanel(wx.Panel):
             self.nvda_verbosity_radio.SetSelection(2) # Default
 
         cookies_path = settings.get("cookies_file_path", "")
-        if not cookies_path:
+        if not cookies_path and not settings.get("cookies_disabled", False):
             import settings_manager
             detected = settings_manager.get_effective_cookies_path(settings)
             if detected:
                 cookies_path = detected
                 settings["cookies_file_path"] = detected
                 self.main_frame.save_settings()
-        self.cookies_path_text.SetValue(cookies_path)
+        self.cookies_path_text.ChangeValue(cookies_path)
 
         # Feature Manager checkboxes
         if hasattr(self, 'fm_checkboxes'):
             for fid, cb in self.fm_checkboxes.items():
-                cb.SetValue(feature_manager.is_feature_enabled(settings, fid))
+                is_core = feature_manager.FEATURE_REGISTRY.get(fid, {}).get("is_core", False)
+                cb.SetValue(True if is_core else feature_manager.is_feature_enabled(settings, fid))
+                cb.Enable(not is_core)
 
         self._update_clear_cache_button_label()
         self._populate_tabs_list()
 
     def on_feature_manager_toggle(self, event, feature_id):
         cb = event.GetEventObject()
+        spec = feature_manager.FEATURE_REGISTRY.get(feature_id, {})
+        if spec.get("is_core", False):
+            cb.SetValue(True)
+            cb.Enable(False)
+            nvda.speak(_("This core feature is required and cannot be disabled."))
+            return
+
         is_checked = cb.IsChecked()
+        before_states = {
+            fid: feature_manager.is_feature_enabled(self.main_frame.settings, fid)
+            for fid in feature_manager.FEATURE_REGISTRY
+        }
 
         feature_manager.set_feature_enabled(self.main_frame.settings, feature_id, is_checked)
         self.main_frame.save_settings()
 
+        after_states = {
+            fid: feature_manager.is_feature_enabled(self.main_frame.settings, fid)
+            for fid in feature_manager.FEATURE_REGISTRY
+        }
+
         # Update all checkboxes to reflect any dependency changes
         for fid, cbox in self.fm_checkboxes.items():
-            cbox.SetValue(feature_manager.is_feature_enabled(self.main_frame.settings, fid))
+            cbox.SetValue(after_states.get(fid, False))
 
-        spec = feature_manager.FEATURE_REGISTRY.get(feature_id, {})
         feat_name = feature_manager.get_feature_name(feature_id)
 
         # Sync existing duplicate controls in SettingsPanel
         self.load_settings_to_ui()
 
-        # Apply dynamic features directly if main_frame is available
-        self._apply_dynamic_feature_change(feature_id, is_checked)
+        # Apply dynamic features for the toggled feature and any cascaded changes
+        for fid in feature_manager.FEATURE_REGISTRY:
+            if fid == feature_id or before_states.get(fid) != after_states.get(fid):
+                self._apply_dynamic_feature_change(fid, after_states.get(fid, False))
 
         if spec.get("requires_restart", False):
             msg = _("{feature} updated. Restart Tunevia to apply this change.").format(feature=feat_name)
@@ -674,17 +700,23 @@ class SettingsPanel(wx.Panel):
                 self.main_frame.youtube_panel.retranslate_ui()
         elif feature_id == feature_manager.FEATURE_CLIPBOARD_DETECTION:
             if hasattr(self.main_frame, 'clipboard_timer'):
-                if enabled:
+                if enabled and self.main_frame.settings.get("monitor_clipboard_for_urls", False):
                     self.main_frame.clipboard_timer.Start(2000)
                 else:
                     self.main_frame.clipboard_timer.Stop()
         elif feature_id == feature_manager.FEATURE_SYSTEM_TRAY:
             tb_icon = getattr(self.main_frame, 'taskbar_icon', None)
-            if not enabled and tb_icon:
+            if (not enabled or not self.main_frame.settings.get("minimize_to_tray", False)) and tb_icon:
                 tb_icon.Destroy()
                 self.main_frame.taskbar_icon = None
-            elif enabled and not tb_icon and hasattr(self.main_frame, 'setup_taskbar_icon'):
+            elif enabled and self.main_frame.settings.get("minimize_to_tray", False) and not tb_icon and hasattr(self.main_frame, 'setup_taskbar_icon'):
                 self.main_frame.setup_taskbar_icon()
+        elif feature_id == feature_manager.FEATURE_SPONSORBLOCK:
+            if not enabled and hasattr(self.main_frame, 'audio_player_panel') and self.main_frame.audio_player_panel:
+                ap = self.main_frame.audio_player_panel
+                ap.sponsor_segments = []
+                if hasattr(ap, '_skipped_sponsor_segments'):
+                    ap._skipped_sponsor_segments.clear()
         elif feature_id == feature_manager.FEATURE_GLOBAL_HOTKEYS:
             if hasattr(self.main_frame, 'rebuild_accelerators_and_hotkeys'):
                 self.main_frame.rebuild_accelerators_and_hotkeys()
@@ -722,10 +754,17 @@ class SettingsPanel(wx.Panel):
 
     def on_comment_limit_change(self, event):
         value = self.comment_limit_choice.GetValue().strip()
-        if value:
-            self.main_frame.settings["comment_fetch_limit"] = value
-            self.main_frame.save_settings()
-            nvda.speak(_("Comment fetch limit set to {}").format(value))
+        if not value:
+            return
+        if value.lower() == "all":
+            normalized = "all"
+        elif value.isdigit() and int(value) > 0:
+            normalized = str(int(value))
+        else:
+            return
+        self.main_frame.settings["comment_fetch_limit"] = normalized
+        self.main_frame.save_settings()
+        nvda.speak(_("Comment fetch limit set to {}").format(normalized))
 
     def on_seek_interval_change(self, event):
         selection = self.seek_interval_choice.GetSelection()
@@ -751,6 +790,11 @@ class SettingsPanel(wx.Panel):
         is_checked = event.IsChecked()
         self.main_frame.settings["enable_sponsorblock"] = is_checked
         self.main_frame.save_settings()
+        if not is_checked and hasattr(self.main_frame, 'audio_player_panel') and self.main_frame.audio_player_panel:
+            ap = self.main_frame.audio_player_panel
+            ap.sponsor_segments = []
+            if hasattr(ap, '_skipped_sponsor_segments'):
+                ap._skipped_sponsor_segments.clear()
         msg = _("SponsorBlock enabled.") if is_checked else _("SponsorBlock disabled.")
         nvda.speak(msg, constants.NVDA_VERBOSITY_DEFAULT)
 
@@ -826,6 +870,8 @@ class SettingsPanel(wx.Panel):
 
         self.clear_cache_button.SetLabel(label)
         self.clear_cache_button.SetName(label)
+        if count == 0 and wx.Window.FindFocus() == self.clear_cache_button:
+            self.search_mode_radio.SetFocus()
         self.clear_cache_button.Enable(count > 0)
         self.clear_cache_button.SetToolTip(_("Delete cached search results to refresh queries and free up disk space."))
 
@@ -839,23 +885,30 @@ class SettingsPanel(wx.Panel):
                 path = fileDialog.GetPath()
                 self.cookies_path_text.ChangeValue(path)
                 self.main_frame.settings["cookies_file_path"] = path
+                self.main_frame.settings["cookies_disabled"] = False
                 self.main_frame.save_settings()
                 nvda.speak(_("Cookies file path set and saved."))
     
     def on_clear_cookies(self, event):
         self.cookies_path_text.ChangeValue("")
         self.main_frame.settings["cookies_file_path"] = ""
+        self.main_frame.settings["cookies_disabled"] = True
         self.main_frame.save_settings()
         nvda.speak(_("Cookies file path cleared."))
 
     def on_cookies_text_change(self, event):
         path = self.cookies_path_text.GetValue().strip()
-        if os.path.exists(path) or path == "":
+        if os.path.exists(path):
             self.main_frame.settings["cookies_file_path"] = path
+            self.main_frame.settings["cookies_disabled"] = False
+            self.main_frame.save_settings()
+        elif path == "":
+            self.main_frame.settings["cookies_file_path"] = ""
+            self.main_frame.settings["cookies_disabled"] = True
             self.main_frame.save_settings()
 
     def on_set_preferred_language(self, event):
-        current_lang = self.main_frame.settings.get("preferred_audio_language", constants.DEFAULT_PREFERRED_LANGUAGE)
+        current_lang = self.main_frame.settings.get("preferred_audio_language", constants.DEFAULT_PREFERRED_AUDIO_LANGUAGE)
         prompt_msg = _("Enter preferred language code (e.g., en, ja, es, id) or leave blank for none:")
         with wx.TextEntryDialog(self, prompt_msg, _("Set Preferred Language"), value=current_lang) as dlg:
             if dlg.ShowModal() == wx.ID_OK:
@@ -865,10 +918,13 @@ class SettingsPanel(wx.Panel):
                 nvda.speak(_("Preferred audio language set to: {}").format(new_lang if new_lang else _("None")))
 
     def on_open_equalizer(self, event):
+        if not feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_EQUALIZER):
+            nvda.speak(_("Equalizer feature is currently disabled in Feature Manager."))
+            return
         eq_settings = {
             "enabled": self.main_frame.settings.get("equalizer_enabled", False),
             "preamp": self.main_frame.settings.get("equalizer_preamp", constants.DEFAULT_PREAMP_PERCENT),
-            "bands": self.main_frame.settings.get("equalizer_bands", constants.EQUALIZER_PRESETS["Flat"]),
+            "bands": list(self.main_frame.settings.get("equalizer_bands", constants.EQUALIZER_PRESETS["Flat"])),
             "custom_presets": self.main_frame.settings.get("equalizer_presets", {}),
             "preset_name": self.main_frame.settings.get("equalizer_preset_name", "Flat")
         }
@@ -878,7 +934,7 @@ class SettingsPanel(wx.Panel):
                 new_settings = dlg.get_new_settings()
                 self.main_frame.settings["equalizer_enabled"] = new_settings["enabled"]
                 self.main_frame.settings["equalizer_preamp"] = new_settings["preamp"]
-                self.main_frame.settings["equalizer_bands"] = new_settings["bands"]
+                self.main_frame.settings["equalizer_bands"] = list(new_settings["bands"])
                 self.main_frame.settings["equalizer_presets"] = new_settings.get("custom_presets", {})
                 self.main_frame.settings["equalizer_preset_name"] = new_settings.get("preset_name", "Flat")
                 if hasattr(self.main_frame, 'audio_player_panel'):
@@ -890,10 +946,13 @@ class SettingsPanel(wx.Panel):
                     self.main_frame.audio_player_panel.apply_equalizer_settings({
                         "enabled": self.main_frame.settings.get("equalizer_enabled", False),
                         "preamp": self.main_frame.settings.get("equalizer_preamp", constants.DEFAULT_PREAMP_PERCENT),
-                        "bands": self.main_frame.settings.get("equalizer_bands", constants.EQUALIZER_PRESETS["Flat"]),
+                        "bands": list(self.main_frame.settings.get("equalizer_bands", constants.EQUALIZER_PRESETS["Flat"])),
                     })
 
     def on_open_spatial_audio(self, event):
+        if not feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_SPATIAL_AUDIO):
+            nvda.speak(_("Spatial Audio feature is currently disabled in Feature Manager."))
+            return
         spatial_cfg = {
             "enabled": self.main_frame.settings.get("spatial_audio_enabled", False),
             "preset": self.main_frame.settings.get("spatial_audio_preset", constants.DEFAULT_SPATIAL_PRESET),
@@ -974,8 +1033,8 @@ class SettingsPanel(wx.Panel):
         self._save_tab_config()
 
     def on_tab_reset(self, event):
-        self.main_frame.settings["tab_order"] = constants.DEFAULT_TAB_ORDER
-        self.main_frame.settings["visible_tabs"] = constants.DEFAULT_TAB_ORDER
+        self.main_frame.settings["tab_order"] = constants.DEFAULT_TAB_ORDER.copy()
+        self.main_frame.settings["visible_tabs"] = constants.DEFAULT_TAB_ORDER.copy()
         self._populate_tabs_list()
         self._save_tab_config()
         self.main_frame.save_settings()
@@ -995,11 +1054,14 @@ class SettingsPanel(wx.Panel):
             elif self.tabs_list_box.IsChecked(i):
                 new_visible.append(key)
 
-        # Preserve tabs that are in current tab_order but were hidden due to disabled features
+        # Preserve tabs that are hidden due to disabled features in both order and visibility
         current_order = self.main_frame.settings.get("tab_order", constants.DEFAULT_TAB_ORDER)
+        current_visible = set(self.main_frame.settings.get("visible_tabs", constants.DEFAULT_TAB_ORDER))
         for old_key in current_order:
             if old_key not in new_order:
                 new_order.append(old_key)
+                if old_key in current_visible and old_key not in new_visible:
+                    new_visible.append(old_key)
 
         self.main_frame.settings["tab_order"] = new_order
         self.main_frame.settings["visible_tabs"] = new_visible

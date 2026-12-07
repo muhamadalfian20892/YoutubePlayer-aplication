@@ -159,6 +159,24 @@ def check_for_update(current_version: str = constants.APP_VERSION, timeout: int 
         }
 
 
+def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: str):
+    """Extracts a ZipFile safely after validating every member against Zip-Slip path traversal."""
+    dest_real = os.path.realpath(dest_dir)
+    os.makedirs(dest_real, exist_ok=True)
+    for member in zf.infolist():
+        member_real = os.path.realpath(os.path.join(dest_real, member.filename))
+        if os.path.commonpath([dest_real, member_real]) != dest_real:
+            raise ValueError(f"Unsafe zip member path: {member.filename}")
+    zf.extractall(dest_real)
+
+
+def _escape_batch_value(val: str) -> str:
+    """Validates and escapes a path string before embedding into a Windows batch set statement."""
+    if any(ch in val for ch in ('\r', '\n', '\x00', '"')):
+        raise ValueError("Invalid characters in path for batch script")
+    return val.replace("%", "%%")
+
+
 def download_and_verify_update(
     download_url: str,
     asset_name: str,
@@ -166,6 +184,7 @@ def download_and_verify_update(
     progress_cb=None,
     cancel_event=None,
     sha256_url: str = None,
+    cancel_closer=None,
 ):
     """Downloads an update package in 64 KB chunks, verifying zip integrity and optional SHA-256."""
     os.makedirs(dest_dir, exist_ok=True)
@@ -175,14 +194,18 @@ def download_and_verify_update(
     try:
         headers = {"User-Agent": f"{constants.APP_NAME}/{normalize_version(constants.APP_VERSION)}"}
         with requests.get(download_url, headers=headers, stream=True, timeout=60) as resp:
+            if callable(cancel_closer):
+                cancel_closer(resp.close)
             resp.raise_for_status()
             total = int(resp.headers.get("content-length") or 0)
             downloaded = 0
             last_pct = -1
+            cancelled = False
             with open(dest_path, "wb") as f:
                 for chunk in resp.iter_content(chunk_size=65536):
                     if cancel_event is not None and cancel_event.is_set():
-                        return False, _("Update download cancelled.")
+                        cancelled = True
+                        break
                     if not chunk:
                         continue
                     f.write(chunk)
@@ -192,11 +215,25 @@ def download_and_verify_update(
                         if pct != last_pct:
                             last_pct = pct
                             progress_cb(pct)
+            if cancelled or (cancel_event is not None and cancel_event.is_set()):
+                try:
+                    if os.path.exists(dest_path):
+                        os.remove(dest_path)
+                except OSError:
+                    pass
+                return False, _("Update download cancelled.")
 
         if sha256_url:
             sha_resp = requests.get(sha256_url, headers=headers, timeout=15)
             sha_resp.raise_for_status()
-            expected_hash = sha_resp.text.strip().split()[0].lower()
+            tokens = sha_resp.text.strip().split()
+            expected_hash = tokens[0].lower() if tokens else ""
+            if not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
+                try:
+                    os.remove(dest_path)
+                except OSError:
+                    pass
+                return False, _("The downloaded update file could not be verified. Please try again.")
             h = hashlib.sha256()
             with open(dest_path, "rb") as f:
                 for blk in iter(lambda: f.read(65536), b""):
@@ -213,6 +250,11 @@ def download_and_verify_update(
                 with zipfile.ZipFile(dest_path, "r") as zf:
                     if zf.testzip() is not None:
                         raise zipfile.BadZipFile("Corrupt zip member")
+                    dest_real = os.path.realpath(dest_dir)
+                    for member in zf.infolist():
+                        member_real = os.path.realpath(os.path.join(dest_real, member.filename))
+                        if os.path.commonpath([dest_real, member_real]) != dest_real:
+                            raise zipfile.BadZipFile(f"Unsafe member path: {member.filename}")
             except Exception as ze:
                 print(f"Update archive integrity failure: {ze}")
                 try:
@@ -231,13 +273,40 @@ def download_and_verify_update(
                 os.remove(dest_path)
         except OSError:
             pass
+        if cancel_event is not None and cancel_event.is_set():
+            return False, _("Update download cancelled.")
         return False, _("Could not download the update right now. Please check your connection and try again.")
+    finally:
+        if callable(cancel_closer):
+            cancel_closer(None)
+
+
+def _is_dir_writable(target_dir: str) -> bool:
+    try:
+        probe = os.path.join(target_dir, f".tunevia_write_probe_{os.getpid()}")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("1")
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
 
 
 def launch_frozen_update_installer(package_path: str, app_dir: str, exe_name: str = "Tunevia.exe"):
     """Stages extracted update files and launches a detached script to swap files after app exit."""
     try:
-        stage_root = os.path.join(tempfile.gettempdir(), "tunevia_update_stage")
+        pkg_low = (package_path or "").lower()
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        # Standalone installer .exe: launch installer directly instead of overwriting Tunevia.exe.
+        if pkg_low.endswith(".exe"):
+            subprocess.Popen([package_path], close_fds=True)
+            return True, _("Update installer launched. Tunevia will now close to complete installation.")
+
+        if not pkg_low.endswith(".zip"):
+            return False, _("Unsupported update package format.")
+
+        stage_root = os.path.join(tempfile.gettempdir(), f"tunevia_update_stage_{os.getpid()}")
         if os.path.exists(stage_root):
             shutil.rmtree(stage_root, ignore_errors=True)
         os.makedirs(stage_root, exist_ok=True)
@@ -245,44 +314,57 @@ def launch_frozen_update_installer(package_path: str, app_dir: str, exe_name: st
         source_dir = os.path.join(stage_root, "payload")
         os.makedirs(source_dir, exist_ok=True)
 
-        if package_path.lower().endswith(".zip"):
-            with zipfile.ZipFile(package_path, "r") as zf:
-                zf.extractall(source_dir)
-            # If archive wraps files inside a single top-level directory (e.g. Tunevia/), unwrap it.
-            entries = os.listdir(source_dir)
-            if len(entries) == 1 and os.path.isdir(os.path.join(source_dir, entries[0])):
-                inner = os.path.join(source_dir, entries[0])
-                if os.path.exists(os.path.join(inner, exe_name)):
-                    source_dir = inner
-        else:
-            shutil.copy2(package_path, os.path.join(source_dir, exe_name))
+        with zipfile.ZipFile(package_path, "r") as zf:
+            _safe_extract_zip(zf, source_dir)
+        # If archive wraps files inside a single top-level directory (e.g. Tunevia/), unwrap it.
+        entries = os.listdir(source_dir)
+        if len(entries) == 1 and os.path.isdir(os.path.join(source_dir, entries[0])):
+            inner = os.path.join(source_dir, entries[0])
+            if os.path.exists(os.path.join(inner, exe_name)):
+                source_dir = inner
 
-        bat_path = os.path.join(stage_root, "apply_tunevia_update.bat")
+        # Place batch script outside STAGE_ROOT so rmdir /s /q "%STAGE_ROOT%" doesn't remove it mid-run.
+        bat_path = os.path.join(tempfile.gettempdir(), f"apply_tunevia_update_{os.getpid()}.bat")
         pid = os.getpid()
         target_exe = os.path.join(app_dir, exe_name)
         bat_lines = [
             "@echo off",
+            "chcp 65001 >nul",
             "setlocal",
-            f'set "APP_DIR={app_dir}"',
-            f'set "SRC_DIR={source_dir}"',
-            f'set "STAGE_ROOT={stage_root}"',
-            f'set "PKG_FILE={package_path}"',
+            f'set "APP_DIR={_escape_batch_value(app_dir)}"',
+            f'set "SRC_DIR={_escape_batch_value(source_dir)}"',
+            f'set "STAGE_ROOT={_escape_batch_value(stage_root)}"',
+            f'set "PKG_FILE={_escape_batch_value(package_path)}"',
+            f'set "TARGET_EXE={_escape_batch_value(target_exe)}"',
             ":waitloop",
             f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul',
             "if not errorlevel 1 (",
             "    timeout /t 1 /nobreak >nul",
             "    goto waitloop",
             ")",
-            'robocopy "%SRC_DIR%" "%APP_DIR%" /E /IS /IT /R:5 /W:1 /XF portable.dat portable.txt youtube_player_settings.json www.youtube.com_cookies.txt /XD data >nul',
-            f'start "" "{target_exe}"',
+            'robocopy "%SRC_DIR%" "%APP_DIR%" /E /IS /IT /R:5 /W:1 /XF portable.dat portable.txt youtube_player_settings.json www.youtube.com_cookies.txt cookies.txt /XD data >nul',
+            'start "" "%TARGET_EXE%"',
             'del "%PKG_FILE%" >nul 2>&1',
             'rmdir /s /q "%STAGE_ROOT%" >nul 2>&1',
+            '(goto) 2>nul & del "%~f0"',
         ]
         with open(bat_path, "w", encoding="utf-8") as bf:
             bf.write("\r\n".join(bat_lines) + "\r\n")
 
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=creation_flags, close_fds=True)
+        if _is_dir_writable(app_dir):
+            subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=creation_flags, close_fds=True)
+        else:
+            ps_bat = bat_path.replace("'", "''")
+            subprocess.Popen(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-Command",
+                    f"Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', '{ps_bat}' -Verb RunAs -WindowStyle Hidden",
+                ],
+                creationflags=creation_flags,
+                close_fds=True,
+            )
         return True, _("Update is ready. Tunevia will restart to complete installation.")
     except Exception as e:
         print(f"Update installer internal error: {e}")

@@ -5,7 +5,7 @@ import wx
 # --- Application Details ---
 APP_NAME = "Tunevia"
 APP_AUTHOR = "Technokers Lab"
-APP_VERSION = "1.7.4"
+APP_VERSION = "1.7.5"
 
 # --- App Update Endpoints (internal only; never expose to user UI) ---
 UPDATE_RELEASE_API_URL = "https://api.github.com/repos/muhamadalfian20892/YoutubePlayer-aplication/releases/latest"
@@ -48,11 +48,13 @@ SOUND_EVENTS = {
 }
 
 # --- Music Discovery ---
-DISCOVERY_CHARTS_URL = "https://www.youtube.com/playlist?list=PL4fGSI1pDJn6jJ8-5PjpGPF1tG5xI5d5e" # Top 100 Songs Global
+DISCOVERY_CHARTS_URL = "https://www.youtube.com/playlist?list=PL4fGSI1pDJn6t3TXLGiiJdD-sZbrG3tG0" # Daily Top Music Videos - Global
 DISCOVERY_NEW_RELEASES_URL = "https://www.youtube.com/playlist?list=PL4fGSI1pDJn5kI81J1dP15Uuk7wReDkVl" # New Music Friday
 
 # --- Language and Translation ---
-DEFAULT_PREFERRED_LANGUAGE = "en"
+DEFAULT_UI_LANGUAGE = "en"
+DEFAULT_PREFERRED_LANGUAGE = DEFAULT_UI_LANGUAGE
+DEFAULT_PREFERRED_AUDIO_LANGUAGE = ""
 AVAILABLE_LANGUAGES = {
     "en": "English",
     "id": "Bahasa Indonesia",
@@ -121,6 +123,8 @@ EQUALIZER_PRESETS = {
 PREAMP_MIN_PERCENT = 0
 PREAMP_MAX_PERCENT = 200
 DEFAULT_PREAMP_PERCENT = 100
+EQUALIZER_PREAMP_MIN_DB = -12.0
+EQUALIZER_PREAMP_MAX_DB = 12.0
 
 # --- Spatial Audio & Enhanced DSP Processing ---
 DSP_SAMPLE_RATE = 48000

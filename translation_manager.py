@@ -1,4 +1,5 @@
 import gettext
+import locale
 import os
 import sys
 import wx
@@ -79,6 +80,7 @@ def set_wx_locale(lang_code=None, settings=None):
                 lang_code = constants.DEFAULT_PREFERRED_LANGUAGE
 
     try:
+        _wx_locale = None
         if lang_code:
             lang_info = wx.Locale.FindLanguageInfo(lang_code)
             if lang_info:
@@ -93,6 +95,12 @@ def set_wx_locale(lang_code=None, settings=None):
                 print(f"Warning: wxPython does not have info for language code '{lang_code}'.")
     except Exception as e:
         print(f"Error setting wx.Locale: {e}")
+    finally:
+        # Keep C numeric decimal separator as '.' so libvlc/C float parsers work under comma locales (e.g. Indonesian).
+        try:
+            locale.setlocale(locale.LC_NUMERIC, "C")
+        except Exception:
+            pass
 
 def _(text):
     """

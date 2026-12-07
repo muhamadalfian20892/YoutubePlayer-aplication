@@ -16,14 +16,16 @@ def get_resource_path(relative_path):
             paths_to_check.append(meipass)
         paths_to_check.append(base_path)
     else:
-        base_path = os.path.dirname(os.path.abspath(sys.argv[0]))
-        paths_to_check = [base_path]
+        paths_to_check = []
         try:
             current_file_dir = os.path.dirname(os.path.abspath(__file__))
-            if current_file_dir not in paths_to_check:
+            if current_file_dir:
                 paths_to_check.append(current_file_dir)
         except NameError:
             pass
+        argv_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+        if argv_dir and argv_dir not in paths_to_check:
+            paths_to_check.append(argv_dir)
 
     # Build relative candidates (e.g. check both 'plugins' and 'libs/plugins')
     normalized_rel = os.path.normpath(relative_path)

@@ -529,19 +529,38 @@ class TestWXDialogsAndBugFixes(unittest.TestCase):
             self.assertEqual(yt_url, "https://example.com/774.webm")
             self.assertEqual(yt_id, "774")
 
-            # Live toggle Lossless ON upgrades active YouTube track URL to peak bitrate track
+            # Live toggle Lossless ON upgrades active YouTube track URL seamlessly without stopping current playback
             panel.main_frame.settings["lossless_mode"] = False
             panel.is_loaded = True
             panel.is_playing = True
+            panel._using_dsp_output = True
             panel.current_audio_format_id = "140"
             panel.audio_url = "https://example.com/140.m4a"
             panel.available_audio_tracks = [
                 {"id": "140", "url": "https://example.com/140.m4a", "bitrate": 128, "acodec": "mp4a.40.2", "asr": 44100},
                 {"id": "251", "url": "https://example.com/251.webm", "bitrate": 160, "acodec": "opus", "asr": 48000},
             ]
-            with patch.object(panel, "_play_media_with_vlc"), patch.object(panel.player, "stop"):
+            captured_targets = []
+
+            def _fake_swap(target_track, was_playing=True):
+                captured_targets.append((target_track, was_playing))
+                panel._staging_generation += 1
+                fake_staging = MagicMock()
+                fake_staging.get_time.return_value = 0
+                fake_staging.get_length.return_value = 180000
+                panel._staging_player = fake_staging
+                panel._staging_callbacks = ("cb",)
+                panel._complete_seamless_swap(panel._staging_generation, target_track, was_playing)
+                return True
+
+            with patch.object(panel, "_start_seamless_stream_swap", side_effect=_fake_swap), \
+                 patch.object(panel.player, "stop") as mock_stop, \
+                 patch.object(panel, "_bind_vlc_events"), \
+                 patch.object(panel, "_release_vlc_player_async"):
                 with patch("audio_player_panel.nvda.speak"):
                     panel.on_toggle_lossless_mode(None)
+            mock_stop.assert_not_called()
+            self.assertEqual(len(captured_targets), 1)
             self.assertTrue(panel.main_frame.settings["lossless_mode"])
             self.assertEqual(panel.audio_url, "https://example.com/251.webm")
             self.assertEqual(panel.current_audio_format_id, "251")
@@ -576,7 +595,7 @@ class TestWXDialogsAndBugFixes(unittest.TestCase):
                         self.assertEqual(panel.loop_a_ms, 5000)
                         panel.on_toggle_ab_loop(None)
                         self.assertEqual(panel.loop_b_ms, 12000)
-                        mock_seek.assert_called_with(5000)
+                        mock_seek.assert_called_with(5000, announce=False)
                         panel.on_toggle_ab_loop(None)
                         self.assertIsNone(panel.loop_a_ms)
                         self.assertIsNone(panel.loop_b_ms)
@@ -594,7 +613,7 @@ class TestWXDialogsAndBugFixes(unittest.TestCase):
             with patch.object(panel, "seek_to") as mock_seek:
                 with patch("audio_player_panel.nvda.speak"):
                     panel.seek_to_percent(50)
-                    mock_seek.assert_called_once_with(100000)
+                    mock_seek.assert_called_once_with(100000, announce=False)
         finally:
             panel.cleanup_on_exit()
             frame.Destroy()

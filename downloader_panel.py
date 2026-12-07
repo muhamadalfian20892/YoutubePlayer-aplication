@@ -1,4 +1,5 @@
 import wx
+import json
 import os
 import sys
 import threading
@@ -14,7 +15,7 @@ import utils
 import feature_manager
 from translation_manager import _
 import yt_dlp_manager
-from ui_components import PlaylistCountDialog, MultiLinkEntryDialog
+from ui_components import PlaylistCountDialog, MultiLinkEntryDialog, ThemeManager
 
 # --- Download Item Statuses ---
 STATUS_QUEUED = "Queued"
@@ -23,6 +24,12 @@ STATUS_CONVERTING = "Converting"
 STATUS_FINISHED = "Finished"
 STATUS_ERROR = "Error"
 STATUS_SKIPPED = "Skipped (Exists)"
+STATUS_CANCELLED = "Cancelled"
+
+
+class _DownloadCancelled(Exception):
+    """Internal exception raised from yt-dlp hooks when user cancels active download."""
+    pass
 
 
 class YoutubeDLPanel(wx.Panel):
@@ -39,7 +46,10 @@ class YoutubeDLPanel(wx.Panel):
         self.download_thread = None
         self.is_downloading = False
         self.is_busy_fetching_info = False # Flag for info-fetching state
+        self.is_updating_ytdlp = False
         self.is_destroyed = False # Flag to check if the panel object is destroyed
+        self._cancel_event = threading.Event()
+        self._worker_item_state = {}
         self.current_download_idx = -1
         self._last_progress_ui_time = 0
         
@@ -96,10 +106,12 @@ class YoutubeDLPanel(wx.Panel):
         # Bottom buttons
         hbox_bottom = wx.BoxSizer(wx.HORIZONTAL)
         self.download_button = wx.Button(self, label="")
+        self.cancel_button = wx.Button(self, label="")
         self.update_ytdlp_button = wx.Button(self, label="")
         self.close_button = wx.Button(self, label="")
 
         hbox_bottom.Add(self.download_button, 0, wx.RIGHT, 10)
+        hbox_bottom.Add(self.cancel_button, 0, wx.RIGHT, 10)
         hbox_bottom.Add(self.update_ytdlp_button, 0)
         hbox_bottom.AddStretchSpacer(1)
         hbox_bottom.Add(self.close_button)
@@ -118,6 +130,7 @@ class YoutubeDLPanel(wx.Panel):
         self.format_choice.Bind(wx.EVT_CHOICE, self.on_format_choice_changed)
         self.browse_button.Bind(wx.EVT_BUTTON, self.on_browse)
         self.download_button.Bind(wx.EVT_BUTTON, self.on_download)
+        self.cancel_button.Bind(wx.EVT_BUTTON, self.on_cancel_download)
         self.update_ytdlp_button.Bind(wx.EVT_BUTTON, self.on_update_ytdlp)
         self.close_button.Bind(wx.EVT_BUTTON, self.on_close)
         self.url_list_ctrl.Bind(wx.EVT_LIST_ITEM_SELECTED, lambda e: self.update_button_states())
@@ -176,6 +189,9 @@ class YoutubeDLPanel(wx.Panel):
         self.download_button.SetLabel(_("Download All"))
         self.download_button.SetName(_("Download All"))
         self.download_button.SetToolTip(_("Start downloading all items in the list"))
+        self.cancel_button.SetLabel(_("Cancel Download"))
+        self.cancel_button.SetName(_("Cancel Download"))
+        self.cancel_button.SetToolTip(_("Cancel the active download"))
         self.update_ytdlp_button.SetLabel(_("Update yt-dlp"))
         self.update_ytdlp_button.SetName(_("Update yt-dlp"))
         self.update_ytdlp_button.SetToolTip(_("Check for and install updates for the yt-dlp library"))
@@ -234,16 +250,19 @@ class YoutubeDLPanel(wx.Panel):
         sel = self.format_choice.GetSelection()
         if 0 <= sel < len(self.audio_formats):
             self.main_frame.settings["download_audio_format"] = self.audio_formats[sel][0]
+            if hasattr(self.main_frame, 'save_settings'):
+                self.main_frame.save_settings()
         if event: event.Skip()
 
     def on_add_url(self, event=None, url=None):
-        if self.is_downloading or self.is_busy_fetching_info: return
+        if self.is_downloading or self.is_busy_fetching_info or self.is_updating_ytdlp: return
         
         urls_to_add = []
         if url:
             urls_to_add = url if isinstance(url, list) else [url]
         else:
             with MultiLinkEntryDialog(self, title=_("Add Link(s)"), message=_("Enter one or more YouTube links (one per line):")) as dlg:
+                ThemeManager.apply_from_parent(dlg)
                 if dlg.ShowModal() == wx.ID_OK:
                     raw_text = dlg.get_value()
                     urls_to_add = [line.strip() for line in raw_text.splitlines() if line.strip()]
@@ -253,6 +272,7 @@ class YoutubeDLPanel(wx.Panel):
         if urls_to_add:
             self._log(_("Fetching info for {} item(s)...").format(len(urls_to_add)))
             self.is_busy_fetching_info = True
+            self.update_button_states()
             wx.BeginBusyCursor()
             threading.Thread(target=self._fetch_info_for_list_thread, args=(urls_to_add,), daemon=True).start()
 
@@ -267,17 +287,20 @@ class YoutubeDLPanel(wx.Panel):
             self.is_busy_fetching_info = False
             if not self.is_destroyed:
                 wx.CallAfter(lambda: wx.EndBusyCursor() if wx.IsBusy() else None)
+                wx.CallAfter(self.update_button_states)
     
     def _process_single_url_info(self, url):
         """Fetches info for a single URL. Called by the worker thread."""
         import yt_dlp
         try:
+            import yt_dlp_manager
             ydl_opts = {
                 'skip_download': True,
                 'extract_flat': True,
                 'no_color': True,
                 'nocheckcertificate': True,
             }
+            ydl_opts.update(yt_dlp_manager.get_js_runtime_opts())
             import settings_manager
             cookies_path = settings_manager.get_effective_cookies_path(self.main_frame.settings)
             if cookies_path and os.path.exists(cookies_path):
@@ -287,6 +310,9 @@ class YoutubeDLPanel(wx.Panel):
                 info = ydl.extract_info(url, download=False)
 
             if self.is_destroyed: return
+            if not info:
+                wx.CallAfter(self._log, _("Could not retrieve info for '{}'.").format(url))
+                return
 
             if 'entries' in info and info.get('entries'): # Playlist or Channel
                 wx.CallAfter(self._show_playlist_count_dialog, info)
@@ -306,6 +332,7 @@ class YoutubeDLPanel(wx.Panel):
         playlist_type = _("Playlist") if playlist_info.get('_type') == 'playlist' else _("Channel")
         
         with PlaylistCountDialog(self, playlist_type, playlist_info.get('title', 'N/A'), len(entries)) as dlg:
+            ThemeManager.apply_from_parent(dlg)
             if dlg.ShowModal() == wx.ID_OK:
                 count = dlg.get_selection_count()
                 if count > 0:
@@ -344,7 +371,7 @@ class YoutubeDLPanel(wx.Panel):
         self.update_button_states()
 
     def on_download(self, event):
-        if self.is_downloading: return
+        if self.is_downloading or self.is_updating_ytdlp: return
         
         download_dir = self.download_dir_text.GetValue().strip()
         if not download_dir or not os.path.isdir(download_dir):
@@ -361,147 +388,222 @@ class YoutubeDLPanel(wx.Panel):
         sel_idx = self.format_choice.GetSelection()
         audio_format = self.audio_formats[sel_idx][0] if (hasattr(self, 'audio_formats') and 0 <= sel_idx < len(self.audio_formats)) else "mp3"
         self.main_frame.settings["download_audio_format"] = audio_format
+        if hasattr(self.main_frame, 'save_settings'):
+            self.main_frame.save_settings()
 
+        self._cancel_event.clear()
         self.is_downloading = True
         self.update_button_states()
         self._log(_("Starting download process..."))
         self.download_thread = threading.Thread(target=self._download_thread, args=(download_dir, convert_to_audio, audio_format), daemon=True)
         self.download_thread.start()
 
+    def on_cancel_download(self, event=None):
+        if not self.is_downloading:
+            return
+        self._cancel_event.set()
+        self.cancel_button.Disable()
+        self._log(_("Cancelling download..."))
+        nvda.speak(_("Cancelling download..."), constants.NVDA_VERBOSITY_DEFAULT)
+
+    @staticmethod
+    def _archive_path(download_dir):
+        return os.path.join(download_dir, ".tunevia_downloads.json")
+
+    def _load_download_archive(self, download_dir):
+        path = self._archive_path(download_dir)
+        if not os.path.isfile(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_download_archive(self, download_dir, archive):
+        path = self._archive_path(download_dir)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(archive, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
     def _download_thread(self, download_dir, convert_to_audio, audio_format):
         import yt_dlp
-        
+
         try:
-             version = yt_dlp.version.__version__
-             wx.CallAfter(self._log, f"yt-dlp version: {version}")
-        except Exception:
-             pass
-        
-        out_tmpl = os.path.join(download_dir, '%(title)s.%(ext)s')
-
-        # Resolve bundled FFmpeg directory (in libs/)
-        ffmpeg_dir = path_utils.get_resource_path('libs')
-        ffmpeg_exe = os.path.join(ffmpeg_dir, 'ffmpeg.exe')
-        has_bundled_ffmpeg = os.path.exists(ffmpeg_exe)
-
-        for idx, item in enumerate(self.download_list_data):
-            if self.is_destroyed:
-                break
-            if item['status'] != STATUS_QUEUED:
-                continue
-
-            self.current_download_idx = idx
-            wx.CallAfter(self._update_item_progress_row, idx, STATUS_DOWNLOADING, '0%', '-', '-', '-')
-            wx.CallAfter(self._log, _("Starting download ({}/{}): {}").format(idx + 1, len(self.download_list_data), item['title']))
-
-            ydl_opts = {
-                'progress_hooks': [self._yt_dlp_hook],
-                'ignoreerrors': True,
-                'outtmpl': out_tmpl,
-                'download_archive': os.path.join(download_dir, 'downloaded.txt'),
-                'retries': 10,
-                'fragment_retries': 10,
-                'file_access_retries': 3,
-                'nocheckcertificate': True,
-                'no_color': True,
-                # High-speed optimizations:
-                'concurrent_fragment_downloads': 8, # Multi-threaded parallel chunk downloads
-                'http_chunk_size': 10485760,         # 10MB chunk size prevents YouTube rate-limiting
-                'buffersize': 1024 * 1024,           # 1MB buffer reduces disk I/O overhead
-                'socket_timeout': 20,
-                'extractor_args': {
-                    'youtube': {
-                        'player_client': ['android', 'web'],
-                    }
-                },
-            }
-            if has_bundled_ffmpeg:
-                ydl_opts['ffmpeg_location'] = ffmpeg_dir
-
-            import settings_manager
-            cookies_path = settings_manager.get_effective_cookies_path(self.main_frame.settings)
-            if cookies_path and os.path.exists(cookies_path):
-                ydl_opts['cookiefile'] = cookies_path
-
-            if convert_to_audio:
-                ydl_opts['format'] = 'ba/b'
-                pp_dict = {'key': 'FFmpegExtractAudio'}
-                
-                # Format options matching fast BotTeamTalk parameters (-threads 0)
-                if audio_format == 'mp3':
-                    pp_dict['preferredcodec'] = 'mp3'
-                    pp_dict['preferredquality'] = '192'
-                    ydl_opts['postprocessor_args'] = {
-                        'FFmpegExtractAudio': ['-threads', '0', '-ar', '44100', '-ac', '2', '-b:a', '192k'],
-                        'ffmpeg': ['-threads', '0']
-                    }
-                elif audio_format == 'm4a':
-                    pp_dict['preferredcodec'] = 'm4a'
-                    pp_dict['preferredquality'] = '192'
-                    ydl_opts['postprocessor_args'] = {
-                        'FFmpegExtractAudio': ['-threads', '0', '-c:a', 'aac', '-b:a', '192k'],
-                        'ffmpeg': ['-threads', '0']
-                    }
-                elif audio_format == 'flac':
-                    pp_dict['preferredcodec'] = 'flac'
-                    ydl_opts['postprocessor_args'] = {
-                        'FFmpegExtractAudio': ['-threads', '0', '-compression_level', '5'],
-                        'ffmpeg': ['-threads', '0']
-                    }
-                elif audio_format == 'opus':
-                    pp_dict['preferredcodec'] = 'opus'
-                    pp_dict['preferredquality'] = '128'
-                    ydl_opts['postprocessor_args'] = {
-                        'FFmpegExtractAudio': ['-threads', '0', '-c:a', 'libopus', '-b:a', '128k'],
-                        'ffmpeg': ['-threads', '0']
-                    }
-                elif audio_format == 'wav':
-                    pp_dict['preferredcodec'] = 'wav'
-                    ydl_opts['postprocessor_args'] = {
-                        'FFmpegExtractAudio': ['-threads', '0'],
-                        'ffmpeg': ['-threads', '0']
-                    }
-                else:
-                    pp_dict['preferredcodec'] = 'mp3'
-                    pp_dict['preferredquality'] = '192'
-                    ydl_opts['postprocessor_args'] = {'ffmpeg': ['-threads', '0']}
-
-                postprocessors = [pp_dict]
-                if audio_format in ('mp3', 'm4a', 'opus', 'flac'):
-                    ydl_opts['writethumbnail'] = True
-                    postprocessors.append({'key': 'EmbedThumbnail'})
-                ydl_opts['postprocessors'] = postprocessors
-            else:
-                ydl_opts['format'] = 'bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best'
-                ydl_opts['postprocessors'] = [{'key': 'FFmpegVideoRemuxer', 'preferedformat': 'mp4'}]
-                ydl_opts['postprocessor_args'] = {
-                    'ffmpeg': ['-threads', '0', '-c:v', 'copy', '-c:a', 'aac']
-                }
-
             try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    ydl.download([item['url']])
-                if not self.is_destroyed and self.download_list_data[idx]['status'] not in (STATUS_FINISHED, STATUS_SKIPPED, STATUS_ERROR):
-                    wx.CallAfter(self._update_item_progress_row, idx, STATUS_FINISHED, '100%', '-', '-', None)
-            except Exception as e:
-                wx.CallAfter(self._update_item_progress_row, idx, STATUS_ERROR, '-', '-', '-', '-')
-                wx.CallAfter(self._log, _("Error downloading '{}': {}").format(item['title'], e))
-        
-        if not self.is_destroyed:
-            wx.CallAfter(self._finalize_downloads)
+                version = yt_dlp.version.__version__
+                wx.CallAfter(self._log, f"yt-dlp version: {version}")
+            except Exception:
+                pass
+
+            out_tmpl = os.path.join(download_dir, '%(title)s.%(ext)s')
+            ffmpeg_dir = path_utils.get_resource_path('libs')
+            ffmpeg_exe = os.path.join(ffmpeg_dir, 'ffmpeg.exe')
+            has_bundled_ffmpeg = os.path.exists(ffmpeg_exe)
+
+            mode_key = f"audio:{audio_format}" if convert_to_audio else "video:mp4"
+            archive = self._load_download_archive(download_dir)
+
+            for idx, item in enumerate(self.download_list_data):
+                if self.is_destroyed or self._cancel_event.is_set():
+                    if self._cancel_event.is_set() and item.get('status') == STATUS_QUEUED:
+                        wx.CallAfter(self._update_item_progress_row, idx, STATUS_CANCELLED, '-', '-', '-', '-')
+                    continue
+                if item['status'] != STATUS_QUEUED:
+                    continue
+
+                vid = utils.get_youtube_video_id(item.get('url'))
+                archive_key = f"{vid}|{mode_key}" if vid else None
+                if archive_key and archive_key in archive:
+                    recorded_path = archive[archive_key]
+                    if recorded_path and os.path.isfile(recorded_path):
+                        wx.CallAfter(self._update_item_progress_row, idx, STATUS_SKIPPED, '100%', '-', '-', '-')
+                        wx.CallAfter(self._log, _("Skipped (already exists): {}").format(item['title']))
+                        continue
+
+                self.current_download_idx = idx
+                self._worker_item_state[idx] = {'status': None, 'filepath': None, 'size_str': '-'}
+                wx.CallAfter(self._update_item_progress_row, idx, STATUS_DOWNLOADING, '0%', '-', '-', '-')
+                wx.CallAfter(self._log, _("Starting download ({}/{}): {}").format(idx + 1, len(self.download_list_data), item['title']))
+
+                def _pp_hook(d, item_idx=idx):
+                    if self._cancel_event.is_set():
+                        raise _DownloadCancelled("Download cancelled by user")
+                    if d.get('status') == 'finished':
+                        fp = d.get('info_dict', {}).get('filepath') or d.get('info_dict', {}).get('_filename')
+                        if fp:
+                            self._worker_item_state.setdefault(item_idx, {})['filepath'] = fp
+
+                import yt_dlp_manager
+                ydl_opts = {
+                    'progress_hooks': [self._yt_dlp_hook],
+                    'postprocessor_hooks': [_pp_hook],
+                    'ignoreerrors': False,
+                    'outtmpl': out_tmpl,
+                    'retries': 10,
+                    'fragment_retries': 10,
+                    'file_access_retries': 3,
+                    'nocheckcertificate': True,
+                    'no_color': True,
+                    'concurrent_fragment_downloads': 8,
+                    'http_chunk_size': 10485760,
+                    'buffersize': 1024 * 1024,
+                    'socket_timeout': 20,
+                }
+                ydl_opts.update(yt_dlp_manager.get_js_runtime_opts())
+                if has_bundled_ffmpeg:
+                    ydl_opts['ffmpeg_location'] = ffmpeg_dir
+
+                import settings_manager
+                cookies_path = settings_manager.get_effective_cookies_path(self.main_frame.settings)
+                if cookies_path and os.path.exists(cookies_path):
+                    ydl_opts['cookiefile'] = cookies_path
+
+                if convert_to_audio:
+                    ydl_opts['format'] = 'ba/b'
+                    pp_dict = {'key': 'FFmpegExtractAudio'}
+                    if audio_format == 'mp3':
+                        pp_dict['preferredcodec'] = 'mp3'
+                        pp_dict['preferredquality'] = '192'
+                        ydl_opts['postprocessor_args'] = {
+                            'FFmpegExtractAudio': ['-threads', '0', '-ar', '44100', '-ac', '2', '-b:a', '192k'],
+                            'ffmpeg': ['-threads', '0']
+                        }
+                    elif audio_format == 'm4a':
+                        pp_dict['preferredcodec'] = 'm4a'
+                        pp_dict['preferredquality'] = '192'
+                        ydl_opts['postprocessor_args'] = {
+                            'FFmpegExtractAudio': ['-threads', '0', '-c:a', 'aac', '-b:a', '192k'],
+                            'ffmpeg': ['-threads', '0']
+                        }
+                    elif audio_format == 'flac':
+                        pp_dict['preferredcodec'] = 'flac'
+                        ydl_opts['postprocessor_args'] = {
+                            'FFmpegExtractAudio': ['-threads', '0', '-compression_level', '5'],
+                            'ffmpeg': ['-threads', '0']
+                        }
+                    elif audio_format == 'opus':
+                        pp_dict['preferredcodec'] = 'opus'
+                        pp_dict['preferredquality'] = '128'
+                        ydl_opts['postprocessor_args'] = {
+                            'FFmpegExtractAudio': ['-threads', '0', '-c:a', 'libopus', '-b:a', '128k'],
+                            'ffmpeg': ['-threads', '0']
+                        }
+                    elif audio_format == 'wav':
+                        pp_dict['preferredcodec'] = 'wav'
+                        ydl_opts['postprocessor_args'] = {
+                            'FFmpegExtractAudio': ['-threads', '0'],
+                            'ffmpeg': ['-threads', '0']
+                        }
+                    else:
+                        pp_dict['preferredcodec'] = 'mp3'
+                        pp_dict['preferredquality'] = '192'
+                        ydl_opts['postprocessor_args'] = {'ffmpeg': ['-threads', '0']}
+
+                    postprocessors = [pp_dict]
+                    if audio_format in ('mp3', 'm4a', 'opus', 'flac'):
+                        ydl_opts['writethumbnail'] = True
+                        postprocessors.append({'key': 'EmbedThumbnail'})
+                    ydl_opts['postprocessors'] = postprocessors
+                else:
+                    ydl_opts['format'] = 'bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best'
+                    ydl_opts['postprocessors'] = [{'key': 'FFmpegVideoRemuxer', 'preferedformat': 'mp4'}]
+                    ydl_opts['postprocessor_args'] = {
+                        'ffmpeg': ['-threads', '0', '-c:v', 'copy', '-c:a', 'aac']
+                    }
+
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        ret_code = ydl.download([item['url']])
+                    state = self._worker_item_state.get(idx, {})
+                    out_file = state.get('filepath')
+                    size_str = state.get('size_str') or '-'
+                    if self._cancel_event.is_set():
+                        wx.CallAfter(self._update_item_progress_row, idx, STATUS_CANCELLED, '-', '-', '-', '-')
+                    elif ret_code == 0 and state.get('status') != STATUS_ERROR and (not out_file or os.path.isfile(out_file)):
+                        if archive_key and out_file:
+                            archive[archive_key] = out_file
+                            self._save_download_archive(download_dir, archive)
+                        wx.CallAfter(self._update_item_progress_row, idx, STATUS_FINISHED, '100%', '-', '-', size_str)
+                        wx.CallAfter(self._log, _("Finished downloading: {}").format(os.path.basename(out_file) if out_file else item['title']))
+                        if feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_DOWNLOAD_NOTIFICATIONS):
+                            wx.CallAfter(utils.play_sound, self.main_frame.settings, "download_item_complete")
+                    else:
+                        wx.CallAfter(self._update_item_progress_row, idx, STATUS_ERROR, '-', '-', '-', '-')
+                        wx.CallAfter(self._log, _("Error downloading '{}': download did not complete.").format(item['title']))
+                except _DownloadCancelled:
+                    wx.CallAfter(self._update_item_progress_row, idx, STATUS_CANCELLED, '-', '-', '-', '-')
+                    wx.CallAfter(self._log, _("Cancelled download: {}").format(item['title']))
+                except Exception as e:
+                    wx.CallAfter(self._update_item_progress_row, idx, STATUS_ERROR, '-', '-', '-', '-')
+                    wx.CallAfter(self._log, _("Error downloading '{}': {}").format(item['title'], e))
+        finally:
+            self.is_downloading = False
+            if not self.is_destroyed:
+                wx.CallAfter(self._finalize_downloads)
 
     def _finalize_downloads(self):
         if self.is_destroyed: return
         self.is_downloading = False
         self.current_download_idx = -1
         self.update_button_states()
-        self._log(_("Download process finished."))
-        if feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_DOWNLOAD_NOTIFICATIONS):
-            nvda.speak(_("All downloads are complete."))
+        if self._cancel_event.is_set():
+            self._log(_("Download cancelled."))
+            nvda.speak(_("Download cancelled."))
+        else:
+            self._log(_("Download process finished."))
+            if feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_DOWNLOAD_NOTIFICATIONS):
+                nvda.speak(_("All downloads are complete."))
 
     def _yt_dlp_hook(self, d):
-        if self.is_destroyed: return
-        
+        if self.is_destroyed:
+            return
+        if self._cancel_event.is_set():
+            raise _DownloadCancelled("Download cancelled by user")
+
         current_item_idx = getattr(self, 'current_download_idx', -1)
         if current_item_idx == -1:
             for i, item in enumerate(self.download_list_data):
@@ -513,22 +615,17 @@ class YoutubeDLPanel(wx.Panel):
         status = d.get('status')
         filename = d.get('filename')
         info_dict = d.get('info_dict', {})
+        state = self._worker_item_state.setdefault(current_item_idx, {'status': None, 'filepath': None, 'size_str': '-'})
 
         if status == 'finished':
-            if info_dict.get('was_downloaded') is False:
-                wx.CallAfter(self._update_item_progress_row, current_item_idx, STATUS_SKIPPED, '100%', '-', '-', '-')
-                wx.CallAfter(self._log, _("Skipped (already exists): {}").format(info_dict.get('title') or (os.path.basename(filename) if filename else 'File')))
-            else:
-                total_bytes = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
-                size_str = utils.format_filesize(total_bytes) if total_bytes > 0 else '-'
-                if not d.get('postprocessor'):
-                    wx.CallAfter(self._update_item_progress_row, current_item_idx, STATUS_FINISHED, '100%', '-', '-', size_str)
-                    wx.CallAfter(self._log, _("Finished downloading: {}").format(os.path.basename(filename) if filename else 'File'))
-                    if feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_DOWNLOAD_NOTIFICATIONS):
-                        wx.CallAfter(utils.play_sound, self.main_frame.settings, "download_item_complete")
-                else:
-                    wx.CallAfter(self._update_item_progress_row, current_item_idx, STATUS_CONVERTING, '100%', '-', '-', size_str)
-                    wx.CallAfter(self._log, _("Converting: {}").format(os.path.basename(filename) if filename else 'File'))
+            if filename:
+                state['filepath'] = filename
+            total_bytes = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
+            size_str = utils.format_filesize(total_bytes) if total_bytes > 0 else '-'
+            state['size_str'] = size_str
+            # Keep status in Converting/Processing until postprocessors and ydl.download() complete cleanly.
+            wx.CallAfter(self._update_item_progress_row, current_item_idx, STATUS_CONVERTING, '100%', '-', '-', size_str)
+            wx.CallAfter(self._log, _("Processing: {}").format(os.path.basename(filename) if filename else 'File'))
 
         elif status == 'downloading':
             downloaded = d.get('downloaded_bytes', 0)
@@ -580,6 +677,7 @@ class YoutubeDLPanel(wx.Panel):
             wx.CallAfter(self._log, _("Converting: {}").format(os.path.basename(filename) if filename else 'File'))
 
         elif status == 'error':
+            state['status'] = STATUS_ERROR
             wx.CallAfter(self._update_item_progress_row, current_item_idx, STATUS_ERROR, '-', '-', '-', '-')
             wx.CallAfter(self._log, _("Error during download."))
 
@@ -657,12 +755,14 @@ class YoutubeDLPanel(wx.Panel):
         has_items = len(self.download_list_data) > 0
         has_queued_items = any(item['status'] == STATUS_QUEUED for item in self.download_list_data)
         
-        is_busy = self.is_downloading or self.is_busy_fetching_info
+        is_busy = self.is_downloading or self.is_busy_fetching_info or self.is_updating_ytdlp
         
         self.add_button.Enable(not is_busy)
         self.remove_button.Enable(has_selection and not is_busy)
         self.clear_list_button.Enable(has_items and not is_busy)
-        self.download_button.Enable(has_queued_items and not self.is_downloading)
+        self.download_button.Enable(has_queued_items and not is_busy)
+        if hasattr(self, 'cancel_button'):
+            self.cancel_button.Enable(self.is_downloading and not self._cancel_event.is_set())
         self.update_ytdlp_button.Enable(not is_busy)
         
         has_mp3 = feature_manager.is_feature_enabled(self.main_frame.settings, feature_manager.FEATURE_MP3_CONVERSION)
@@ -675,10 +775,16 @@ class YoutubeDLPanel(wx.Panel):
     def on_browse(self, event):
         with wx.DirDialog(self, _("Choose download directory"), self.download_dir_text.GetValue(), wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST) as dlg:
             if dlg.ShowModal() == wx.ID_OK:
-                self.download_dir_text.SetValue(dlg.GetPath())
+                new_dir = dlg.GetPath()
+                self.download_dir_text.SetValue(new_dir)
+                self.main_frame.settings["download_dir"] = new_dir
+                if hasattr(self.main_frame, 'save_settings'):
+                    self.main_frame.save_settings()
 
     def on_update_ytdlp(self, event):
-        if self.is_downloading or self.is_busy_fetching_info: return
+        if self.is_downloading or self.is_busy_fetching_info or self.is_updating_ytdlp: return
+        self.is_updating_ytdlp = True
+        self.update_button_states()
         self._log(_("Checking for yt-dlp updates..."))
         wx.BeginBusyCursor()
         threading.Thread(target=self.run_update_ytdlp, daemon=True).start()
@@ -695,8 +801,11 @@ class YoutubeDLPanel(wx.Panel):
             self._log(error_msg)
             nvda.speak(error_msg)
         finally:
+            self.is_updating_ytdlp = False
             def _end_busy():
                 if wx.IsBusy(): wx.EndBusyCursor()
+                if not self.is_destroyed:
+                    self.update_button_states()
             wx.CallAfter(_end_busy)
 
     def on_close(self, event):

@@ -15,6 +15,7 @@ import constants
 import utils
 import feature_manager
 from translation_manager import _
+from ui_components import ThemeManager
 
 
 class OnboardingDialog(wx.Dialog):
@@ -41,6 +42,8 @@ class OnboardingDialog(wx.Dialog):
         self.feature_checkboxes = {}
 
         self.InitUI()
+        ThemeManager.apply_from_parent(self)
+        self.Bind(wx.EVT_CHAR_HOOK, self.on_char_hook)
         self.CentreOnScreen()
         self.show_page(1)
 
@@ -160,6 +163,7 @@ class OnboardingDialog(wx.Dialog):
 
         # Radio options with descriptions
         self.preset_choices = [
+            feature_manager.PRESET_RECOMMENDED,
             feature_manager.PRESET_MUSIC_PLAYER,
             feature_manager.PRESET_MUSIC_DISCOVERY,
             feature_manager.PRESET_POWER_USER,
@@ -226,10 +230,15 @@ class OnboardingDialog(wx.Dialog):
                 desc = feature_manager.get_feature_description(fid)
 
                 # Label contains full name and description for clear screen reader reading
+                is_core = spec.get("is_core", False)
                 cb_label = f"{name} - {desc}"
+                if is_core:
+                    cb_label = f"{cb_label} ({_('Required')})"
                 cb = wx.CheckBox(self.scrolled_window, label=cb_label)
-                cb.SetValue(self.feature_states.get(fid, spec["default"]))
+                cb.SetValue(True if is_core else self.feature_states.get(fid, spec["default"]))
                 cb.SetToolTip(desc)
+                if is_core:
+                    cb.Enable(False)
 
                 # Bind toggle event
                 cb.Bind(wx.EVT_CHECKBOX, lambda evt, f_id=fid: self.on_feature_checkbox_toggled(evt, f_id))
@@ -303,9 +312,10 @@ class OnboardingDialog(wx.Dialog):
             self.continue_button.SetLabel(_("&Continue"))
             self.skip_button.Hide()
             self.scrolled_window.Layout()
-            # Focus the first checkbox
-            first_fid = list(self.feature_checkboxes.keys())[0]
-            self.feature_checkboxes[first_fid].SetFocus()
+            # Focus the first enabled checkbox
+            first_enabled = next((cb for cb in self.feature_checkboxes.values() if cb.IsEnabled()), None)
+            if first_enabled:
+                first_enabled.SetFocus()
             nvda.speak(_("Feature selection. Check or uncheck features."))
 
         elif step_number == 4:
@@ -336,14 +346,21 @@ class OnboardingDialog(wx.Dialog):
 
     def on_feature_checkbox_toggled(self, event, feature_id):
         cb = event.GetEventObject()
+        spec = feature_manager.FEATURE_REGISTRY.get(feature_id, {})
+        if spec.get("is_core", False):
+            cb.SetValue(True)
+            cb.Enable(False)
+            nvda.speak(_("This core feature is required and cannot be disabled."))
+            return
+
         is_checked = cb.IsChecked()
         self.feature_states[feature_id] = is_checked
-
-        spec = feature_manager.FEATURE_REGISTRY.get(feature_id, {})
         feat_name = feature_manager.get_feature_name(feature_id)
+        messages = []
 
         # Handle dependencies
         if is_checked:
+            messages.append(_("{feature} enabled.").format(feature=feat_name))
             # Check parents
             for dep_id in spec.get("dependencies", []):
                 if not self.feature_states.get(dep_id):
@@ -351,19 +368,19 @@ class OnboardingDialog(wx.Dialog):
                     if dep_id in self.feature_checkboxes:
                         self.feature_checkboxes[dep_id].SetValue(True)
                     parent_name = feature_manager.get_feature_name(dep_id)
-                    nvda.speak(_("Enabled {parent} because {child} requires it.").format(parent=parent_name, child=feat_name))
-            nvda.speak(_("{feature} enabled.").format(feature=feat_name))
+                    messages.append(_("Enabled {parent} because {child} requires it.").format(parent=parent_name, child=feat_name))
         else:
+            messages.append(_("{feature} disabled.").format(feature=feat_name))
             # Uncheck children
             for other_id, other_spec in feature_manager.FEATURE_REGISTRY.items():
-                if feature_id in other_spec.get("dependencies", []):
+                if feature_id in other_spec.get("dependencies", []) and not other_spec.get("is_core", False):
                     if self.feature_states.get(other_id):
                         self.feature_states[other_id] = False
                         if other_id in self.feature_checkboxes:
                             self.feature_checkboxes[other_id].SetValue(False)
                         child_name = feature_manager.get_feature_name(other_id)
-                        nvda.speak(_("Disabled {child} because it requires {parent}.").format(child=child_name, parent=feat_name))
-            nvda.speak(_("{feature} disabled.").format(feature=feat_name))
+                        messages.append(_("Disabled {child} because it requires {parent}.").format(child=child_name, parent=feat_name))
+        nvda.speak(" ".join(messages))
 
     def on_continue(self, event):
         if self.current_step == 1:
@@ -439,10 +456,19 @@ class OnboardingDialog(wx.Dialog):
         else:
             self.Hide()
 
+    def on_char_hook(self, event):
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.Close()
+            return
+        event.Skip()
+
     def on_close(self, event):
         # If user closes the window without finishing, apply recommended defaults
         # so Tunevia is left in a safe, fully usable state
         if not self.settings.get("first_launch_completed", False):
             self.on_use_recommended(None)
-        if event:
+            return
+        if self.IsModal():
+            self.EndModal(wx.ID_CANCEL)
+        elif event:
             event.Skip()
