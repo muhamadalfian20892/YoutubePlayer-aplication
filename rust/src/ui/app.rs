@@ -3485,7 +3485,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                         src,
                         LB_ITEMFROMPOINT,
                         WPARAM(0),
-                        LPARAM(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)),
+                        LPARAM((((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)) as isize),
                     )
                     .0 as u32;
                     if (hit >> 16) == 0 {

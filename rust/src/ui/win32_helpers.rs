@@ -236,7 +236,7 @@ pub fn browse_folder_dialog(parent: HWND, title: &str) -> Option<PathBuf> {
             return None;
         }
         let mut buf = [0u16; 1024];
-        let ok = SHGetPathFromIDListW(pidl, windows::core::PWSTR(buf.as_mut_ptr())).as_bool();
+        let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
         CoTaskMemFree(Some(pidl as *const _));
         if !ok {
             return None;
