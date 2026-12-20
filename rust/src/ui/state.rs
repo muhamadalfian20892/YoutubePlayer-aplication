@@ -221,6 +221,13 @@ impl AppState {
     }
 
     pub fn dsp_params(&self) -> DspParams {
+        let mut eq_bands = [0.0f32; 10];
+        for (dst, &src) in eq_bands
+            .iter_mut()
+            .zip(self.settings.equalizer_bands.iter())
+        {
+            *dst = src;
+        }
         DspParams {
             spatial_enabled: self.settings.spatial_audio_enabled,
             width: self.settings.spatial_audio_width,
@@ -233,6 +240,9 @@ impl AppState {
             vocal_clarity: self.settings.vocal_clarity_enabled,
             night_mode: self.settings.night_mode_enabled,
             duck_factor: 1.0,
+            eq_enabled: self.settings.equalizer_enabled,
+            eq_preamp: self.settings.equalizer_preamp,
+            eq_bands,
         }
     }
 
@@ -242,7 +252,6 @@ impl AppState {
         let params = self.dsp_params();
         self.dsp.configure(params);
         if let Some(vlc) = &self.vlc {
-            vlc.configure_dsp(params);
             vlc.set_volume(self.settings.volume);
             vlc.set_rate(self.settings.playback_rate);
             vlc.apply_equalizer(
@@ -298,6 +307,23 @@ mod tests {
         assert_eq!(
             video.display_row(),
             "https://www.youtube.com/watch?v=xyz12345678 | Video (MP4) | Downloading, 50.0% complete"
+        );
+    }
+
+    #[test]
+    fn dsp_params_maps_equalizer_settings() {
+        let mut settings = AppSettings::default();
+        settings.equalizer_enabled = true;
+        settings.equalizer_preamp = 135;
+        settings.equalizer_bands = vec![4.0, 2.5, -1.0, 0.0, 1.5, 3.0, -2.0, 0.5, 5.0, -3.5];
+
+        let st = AppState::new(settings);
+        let p = st.dsp_params();
+        assert!(p.eq_enabled);
+        assert_eq!(p.eq_preamp, 135);
+        assert_eq!(
+            p.eq_bands,
+            [4.0, 2.5, -1.0, 0.0, 1.5, 3.0, -2.0, 0.5, 5.0, -3.5]
         );
     }
 }

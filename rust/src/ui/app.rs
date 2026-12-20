@@ -74,7 +74,7 @@ use crate::core::nvda;
 use crate::core::paths;
 use crate::core::playlists::top_played_from_history;
 use crate::core::settings::{
-    load_settings, save_settings, BookmarkItem, TrackItem,
+    load_settings, save_settings, save_settings_debounced, BookmarkItem, TrackItem,
 };
 use crate::core::updater::{self, UpdateStatus};
 use crate::core::utils::{
@@ -4305,7 +4305,7 @@ impl MainUi {
                     st.settings.volume = (st.settings.volume + VOLUME_ADJUST_STEP_PERCENT).clamp(0, 100);
                     let v = st.settings.volume;
                     st.sync_dsp_from_settings();
-                    save_settings(&st.settings);
+                    save_settings_debounced(&st.settings);
                     v
                 };
                 unsafe { SendMessageW(self.pl_vol, TBM_SETPOS, WPARAM(1), LPARAM(v as isize)); }
@@ -4317,7 +4317,7 @@ impl MainUi {
                     st.settings.volume = (st.settings.volume - VOLUME_ADJUST_STEP_PERCENT).clamp(0, 100);
                     let v = st.settings.volume;
                     st.sync_dsp_from_settings();
-                    save_settings(&st.settings);
+                    save_settings_debounced(&st.settings);
                     v
                 };
                 unsafe { SendMessageW(self.pl_vol, TBM_SETPOS, WPARAM(1), LPARAM(v as isize)); }
@@ -4368,7 +4368,7 @@ impl MainUi {
                     let mut st = self.state.lock().unwrap();
                     st.settings.mono_audio = !st.settings.mono_audio;
                     st.sync_dsp_from_settings();
-                    save_settings(&st.settings);
+                    save_settings_debounced(&st.settings);
                     st.settings.mono_audio
                 };
                 self.refresh_player_flags();
@@ -4379,7 +4379,7 @@ impl MainUi {
                     let mut st = self.state.lock().unwrap();
                     st.settings.spatial_audio_enabled = !st.settings.spatial_audio_enabled;
                     st.sync_dsp_from_settings();
-                    save_settings(&st.settings);
+                    save_settings_debounced(&st.settings);
                     (
                         st.settings.spatial_audio_enabled,
                         st.settings.spatial_audio_preset.clone(),
@@ -4432,7 +4432,7 @@ impl MainUi {
                         _ => 0,
                     };
                     st.sync_dsp_from_settings();
-                    save_settings(&st.settings);
+                    save_settings_debounced(&st.settings);
                     st.settings.bass_boost
                 };
                 self.refresh_player_flags();
@@ -4443,7 +4443,7 @@ impl MainUi {
                     let mut st = self.state.lock().unwrap();
                     st.settings.vocal_clarity_enabled = !st.settings.vocal_clarity_enabled;
                     st.sync_dsp_from_settings();
-                    save_settings(&st.settings);
+                    save_settings_debounced(&st.settings);
                     st.settings.vocal_clarity_enabled
                 };
                 self.refresh_player_flags();
@@ -4454,7 +4454,7 @@ impl MainUi {
                     let mut st = self.state.lock().unwrap();
                     st.settings.night_mode_enabled = !st.settings.night_mode_enabled;
                     st.sync_dsp_from_settings();
-                    save_settings(&st.settings);
+                    save_settings_debounced(&st.settings);
                     st.settings.night_mode_enabled
                 };
                 self.refresh_player_flags();
@@ -4466,7 +4466,7 @@ impl MainUi {
                     st.settings.nvda_ducking_enabled = !st.settings.nvda_ducking_enabled;
                     let on = st.settings.nvda_ducking_enabled;
                     st.nvda_ducking_flag.store(on, Ordering::Relaxed);
-                    save_settings(&st.settings);
+                    save_settings_debounced(&st.settings);
                     on
                 };
                 self.refresh_player_flags();
@@ -6199,7 +6199,11 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 remove_tray(self.hwnd);
                 st.tray_active = false;
             }
-            save_settings(&st.settings);
+            if announce {
+                save_settings(&st.settings);
+            } else {
+                save_settings_debounced(&st.settings);
+            }
         }
 
         trackbar_set_pos(self.pl_vol, vol);
@@ -6337,7 +6341,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let mut st = ui.state.lock().unwrap();
                     st.settings.volume = clamped;
                     st.sync_dsp_from_settings();
-                    save_settings(&st.settings);
+                    save_settings_debounced(&st.settings);
                     drop(st);
                     trackbar_set_pos(ui.set_volume, clamped);
                     set_text(ui.set_volume_lbl, &format!("{} ({}%):", t("Volume"), clamped));

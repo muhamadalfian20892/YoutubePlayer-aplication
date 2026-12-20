@@ -38,7 +38,9 @@ use crate::core::constants::{
 use crate::core::features;
 use crate::core::i18n::t;
 use crate::core::nvda;
-use crate::core::settings::{save_settings, BookmarkItem, SoundEventSetting, TrackItem};
+use crate::core::settings::{
+    save_settings, save_settings_debounced, BookmarkItem, SoundEventSetting, TrackItem,
+};
 use crate::core::utils::{copy_text_to_clipboard, format_time_ms, read_clipboard_text};
 use crate::network::ytdlp::{self, CommentItem};
 
@@ -290,20 +292,7 @@ fn rebuild_eq_presets(ctx: &mut EqCtx, active_name: &str) {
     }
 }
 
-fn apply_eq_from_ui(ctx: &EqCtx) {
-    let enabled = checkbox_get(ctx.chk_enable);
-    let preamp = trackbar_get_pos(ctx.sld_preamp);
-    let bands = read_eq_slider_bands(&ctx.sliders);
-    let preset_name = if let Ok(mut st) = ctx.state.lock() {
-        st.settings.equalizer_enabled = enabled;
-        st.settings.equalizer_preamp = preamp;
-        st.settings.equalizer_bands = bands;
-        st.sync_dsp_from_settings();
-        save_settings(&st.settings);
-        st.settings.equalizer_preset_name.clone()
-    } else {
-        EQ_CUSTOM_LABEL.to_string()
-    };
+fn update_eq_status_label(ctx: &EqCtx, enabled: bool, preset_name: &str, preamp: i32) {
     set_text(
         ctx.lbl_status,
         &format!(
@@ -313,6 +302,27 @@ fn apply_eq_from_ui(ctx: &EqCtx) {
             preamp
         ),
     );
+}
+
+fn apply_eq_from_ui(ctx: &EqCtx, persist_now: bool) {
+    let enabled = checkbox_get(ctx.chk_enable);
+    let preamp = trackbar_get_pos(ctx.sld_preamp);
+    let bands = read_eq_slider_bands(&ctx.sliders);
+    let preset_name = if let Ok(mut st) = ctx.state.lock() {
+        st.settings.equalizer_enabled = enabled;
+        st.settings.equalizer_preamp = preamp;
+        st.settings.equalizer_bands = bands;
+        st.sync_dsp_from_settings();
+        if persist_now {
+            save_settings(&st.settings);
+        } else {
+            save_settings_debounced(&st.settings);
+        }
+        st.settings.equalizer_preset_name.clone()
+    } else {
+        EQ_CUSTOM_LABEL.to_string()
+    };
+    update_eq_status_label(ctx, enabled, &preset_name, preamp);
 }
 
 unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -334,7 +344,7 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                         let _ = EnableWindow(ctx.btn_delete, false);
                     }
-                    apply_eq_from_ui(ctx);
+                    apply_eq_from_ui(ctx, false);
                 }
             });
             return LRESULT(0);
@@ -345,7 +355,7 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if id == ID_EQ_ENABLE {
                 EQ_CTX.with(|c| {
                     if let Some(ctx) = c.borrow().as_ref() {
-                        apply_eq_from_ui(ctx);
+                        apply_eq_from_ui(ctx, false);
                     }
                 });
                 return LRESULT(0);
@@ -382,7 +392,7 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 st.settings.equalizer_preset_name = name.clone();
                             }
                             rebuild_eq_presets(ctx, &name);
-                            apply_eq_from_ui(ctx);
+                            apply_eq_from_ui(ctx, false);
                             nvda::speak(&format!("Preset {}", name));
                         }
                     }
@@ -400,7 +410,7 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             st.settings.equalizer_preset_name = "Flat".to_string();
                         }
                         rebuild_eq_presets(ctx, "Flat");
-                        apply_eq_from_ui(ctx);
+                        apply_eq_from_ui(ctx, false);
                         nvda::speak(&t("Equalizer reset to Flat"));
                     }
                 });
@@ -441,10 +451,9 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     if let Ok(mut st) = ctx.state.lock() {
                                         st.settings.equalizer_presets.insert(trimmed.clone(), bands);
                                         st.settings.equalizer_preset_name = trimmed.clone();
-                                        save_settings(&st.settings);
                                     }
                                     rebuild_eq_presets(ctx, &trimmed);
-                                    apply_eq_from_ui(ctx);
+                                    apply_eq_from_ui(ctx, true);
                                     nvda::speak(&format!("Saved preset {}", trimmed));
                                 }
                             });
@@ -476,10 +485,9 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 if let Ok(mut st) = ctx.state.lock() {
                                     st.settings.equalizer_presets.remove(&name);
                                     st.settings.equalizer_preset_name = EQ_CUSTOM_LABEL.to_string();
-                                    save_settings(&st.settings);
                                 }
                                 rebuild_eq_presets(ctx, EQ_CUSTOM_LABEL);
-                                apply_eq_from_ui(ctx);
+                                apply_eq_from_ui(ctx, true);
                                 nvda::speak(&format!("Deleted preset {}", name));
                             }
                         });
@@ -492,7 +500,7 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if id == ID_OK || id == ID_CANCEL {
                 EQ_CTX.with(|c| {
                     if let Some(ctx) = c.borrow().as_ref() {
-                        apply_eq_from_ui(ctx);
+                        apply_eq_from_ui(ctx, true);
                     }
                 });
                 let _ = DestroyWindow(hwnd);
@@ -500,6 +508,11 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         WM_CLOSE => {
+            EQ_CTX.with(|c| {
+                if let Some(ctx) = c.borrow().as_ref() {
+                    apply_eq_from_ui(ctx, true);
+                }
+            });
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
@@ -597,7 +610,7 @@ pub fn show_equalizer_dialog(parent: HWND, font: HFONT, state: SharedState) {
             preset_names: Vec::new(),
         };
         rebuild_eq_presets(&mut ctx, &preset_name);
-        apply_eq_from_ui(&ctx);
+        update_eq_status_label(&ctx, enabled, &preset_name, preamp);
         *c.borrow_mut() = Some(ctx);
     });
 
@@ -638,7 +651,7 @@ fn format_spatial_status(enabled: bool, preset: &str, width: i32, room: i32, dep
     )
 }
 
-fn apply_spatial_from_ui(ctx: &SpatialCtx) {
+fn apply_spatial_from_ui(ctx: &SpatialCtx, persist_now: bool) {
     unsafe {
         let sp = SendMessageW(ctx.chk_spatial, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED;
         let width = SendMessageW(ctx.sld_width, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32;
@@ -658,7 +671,11 @@ fn apply_spatial_from_ui(ctx: &SpatialCtx) {
             st.settings.night_mode_enabled = night;
             st.settings.audio_normalization = norm;
             st.sync_dsp_from_settings();
-            save_settings(&st.settings);
+            if persist_now {
+                save_settings(&st.settings);
+            } else {
+                save_settings_debounced(&st.settings);
+            }
             (st.settings.spatial_audio_preset.clone(), st.settings.lossless_mode)
         } else {
             (String::from("Concert Hall"), false)
@@ -675,7 +692,7 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_HSCROLL => {
             SPATIAL_CTX.with(|c| {
                 if let Some(ctx) = c.borrow().as_ref() {
-                    apply_spatial_from_ui(ctx);
+                    apply_spatial_from_ui(ctx, false);
                 }
             });
             return LRESULT(0);
@@ -696,7 +713,7 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             if let Ok(mut st) = ctx.state.lock() {
                                 st.settings.spatial_audio_preset = name.to_string();
                             }
-                            apply_spatial_from_ui(ctx);
+                            apply_spatial_from_ui(ctx, false);
                             nvda::speak(&format!("Spatial: {}", name));
                         }
                     }
@@ -706,7 +723,7 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if matches!(id, 301 | 307 | 308 | 309) {
                 SPATIAL_CTX.with(|c| {
                     if let Some(ctx) = c.borrow().as_ref() {
-                        apply_spatial_from_ui(ctx);
+                        apply_spatial_from_ui(ctx, false);
                         if id == 301 {
                             let on = SendMessageW(ctx.chk_spatial, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED;
                             let preset = ctx
@@ -727,7 +744,7 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if id == ID_OK || id == ID_CANCEL {
                 SPATIAL_CTX.with(|c| {
                     if let Some(ctx) = c.borrow().as_ref() {
-                        apply_spatial_from_ui(ctx);
+                        apply_spatial_from_ui(ctx, true);
                     }
                 });
                 let _ = DestroyWindow(hwnd);
@@ -735,6 +752,11 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
         }
         WM_CLOSE => {
+            SPATIAL_CTX.with(|c| {
+                if let Some(ctx) = c.borrow().as_ref() {
+                    apply_spatial_from_ui(ctx, true);
+                }
+            });
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }

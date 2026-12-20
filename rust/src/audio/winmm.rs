@@ -38,6 +38,14 @@ pub(crate) fn encode_pcm_samples(samples: &[f32], use_float: bool) -> Box<[u8]> 
 }
 
 pub const WINMM_WAVE_MAPPER: u32 = u32::MAX;
+#[allow(dead_code)]
+pub(crate) const NUM_SLOTS: usize = 4;
+#[allow(dead_code)]
+pub(crate) const SLOT_MS: u32 = 20;
+#[allow(dead_code)]
+pub(crate) const PREBUFFER_SLOTS: usize = 2;
+#[allow(dead_code)]
+pub(crate) const MAX_FIFO_MS: u32 = 320;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WinMmDevice {
@@ -124,16 +132,16 @@ mod inner {
         ) -> *mut std::ffi::c_void;
     }
 
-    use super::{encode_pcm_into, match_device_index, WinMmDevice};
+    use super::super::dsp::SpatialAudioProcessor;
+    use super::{
+        encode_pcm_into, match_device_index, WinMmDevice, MAX_FIFO_MS, NUM_SLOTS, PREBUFFER_SLOTS,
+        SLOT_MS,
+    };
 
     const WAVE_FORMAT_PCM: u16 = 0x0001;
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
     const WHDR_DONE: u32 = 0x0000_0001;
     const WHDR_PREPARED: u32 = 0x0000_0002;
-    const NUM_SLOTS: usize = 12;
-    const SLOT_MS: u32 = 20;
-    const PREBUFFER_SLOTS: usize = 3;
-    const MAX_FIFO_MS: u32 = 500;
 
     pub fn list_winmm_devices() -> Vec<WinMmDevice> {
         let count = unsafe { waveOutGetNumDevs() };
@@ -352,11 +360,15 @@ mod inner {
     }
 
     impl WinMmOutput {
-        pub fn open(sample_rate: u32) -> Option<Self> {
-            Self::open_device(sample_rate, None)
+        pub fn open(sample_rate: u32, dsp: Arc<SpatialAudioProcessor>) -> Option<Self> {
+            Self::open_device(sample_rate, None, dsp)
         }
 
-        pub fn open_device(sample_rate: u32, device_hint: Option<&str>) -> Option<Self> {
+        pub fn open_device(
+            sample_rate: u32,
+            device_hint: Option<&str>,
+            dsp: Arc<SpatialAudioProcessor>,
+        ) -> Option<Self> {
             let sr = sample_rate.max(8_000);
             let slot_frames = ((sr as usize * SLOT_MS as usize) / 1000).max(256);
             let slot_samples = slot_frames * 2;
@@ -396,7 +408,7 @@ mod inner {
             let fifo_bg = Arc::clone(&fifo);
             let feeder = std::thread::Builder::new()
                 .name("winmm-feeder".to_string())
-                .spawn(move || Self::feeder_loop(hw_bg, fifo_bg, event_raw))
+                .spawn(move || Self::feeder_loop(hw_bg, fifo_bg, dsp, event_raw))
                 .ok()?;
 
             Some(Self {
@@ -409,7 +421,12 @@ mod inner {
             })
         }
 
-        fn feeder_loop(hw: Arc<Mutex<Option<HwOutput>>>, fifo: Arc<FifoState>, event_raw: usize) {
+        fn feeder_loop(
+            hw: Arc<Mutex<Option<HwOutput>>>,
+            fifo: Arc<FifoState>,
+            dsp: Arc<SpatialAudioProcessor>,
+            event_raw: usize,
+        ) {
             unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
             }
@@ -511,7 +528,10 @@ mod inner {
                     g
                 };
 
-                // Step 3: Encode directly into pre-prepared slot buffer and submit to WinMM.
+                // Step 3: Run real-time DSP post-FIFO right before encoding & waveOutWrite (~40-60ms latency).
+                dsp.process_interleaved(&mut scratch);
+
+                // Step 4: Encode directly into pre-prepared slot buffer and submit to WinMM.
                 let Ok(mut guard) = hw.lock() else {
                     break;
                 };
@@ -652,6 +672,9 @@ mod inner {
 
 #[cfg(not(windows))]
 mod inner {
+    use std::sync::Arc;
+
+    use super::super::dsp::SpatialAudioProcessor;
     use super::{match_device_index, WinMmDevice, WINMM_WAVE_MAPPER};
 
     pub fn list_winmm_devices() -> Vec<WinMmDevice> {
@@ -661,16 +684,22 @@ mod inner {
     pub struct WinMmOutput {
         sample_rate: u32,
         device_id: std::sync::atomic::AtomicU32,
+        _dsp: Arc<SpatialAudioProcessor>,
     }
     impl WinMmOutput {
-        pub fn open(sample_rate: u32) -> Option<Self> {
-            Self::open_device(sample_rate, None)
+        pub fn open(sample_rate: u32, dsp: Arc<SpatialAudioProcessor>) -> Option<Self> {
+            Self::open_device(sample_rate, None, dsp)
         }
-        pub fn open_device(sample_rate: u32, device_hint: Option<&str>) -> Option<Self> {
+        pub fn open_device(
+            sample_rate: u32,
+            device_hint: Option<&str>,
+            dsp: Arc<SpatialAudioProcessor>,
+        ) -> Option<Self> {
             let id = match_device_index(&list_winmm_devices(), device_hint);
             Some(Self {
                 sample_rate,
                 device_id: std::sync::atomic::AtomicU32::new(id),
+                _dsp: dsp,
             })
         }
         pub fn switch_device(&self, device_hint: Option<&str>) -> bool {
@@ -771,5 +800,13 @@ mod tests {
         // Substring match preferring stereo over mono
         assert_eq!(match_device_index(&devices, Some("Headphones")), 1);
         assert_eq!(match_device_index(&devices, Some("sony")), 1);
+    }
+
+    #[test]
+    fn low_latency_slot_and_fifo_budget_is_tuned_for_post_fifo_dsp() {
+        assert_eq!(super::SLOT_MS, 20);
+        assert_eq!(super::NUM_SLOTS, 4);
+        assert_eq!(super::PREBUFFER_SLOTS, 2);
+        assert_eq!(super::MAX_FIFO_MS, 320);
     }
 }

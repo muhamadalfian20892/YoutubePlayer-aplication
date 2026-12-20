@@ -2,6 +2,14 @@ use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::core::constants::{
+    DEFAULT_PREAMP_PERCENT, EQUALIZER_BANDS, EQUALIZER_FREQUENCIES, EQUALIZER_MAX_GAIN,
+    EQUALIZER_MIN_GAIN, PREAMP_MAX_PERCENT, PREAMP_MIN_PERCENT,
+};
+
+const EQ_Q: f64 = 1.41;
+const EQ_ACTIVE_THRESHOLD_DB: f32 = 0.05;
+
 #[derive(Debug, Clone, Copy)]
 pub struct DspParams {
     pub spatial_enabled: bool,
@@ -15,6 +23,9 @@ pub struct DspParams {
     pub vocal_clarity: bool,
     pub night_mode: bool,
     pub duck_factor: f32,
+    pub eq_enabled: bool,
+    pub eq_preamp: i32,
+    pub eq_bands: [f32; EQUALIZER_BANDS],
 }
 
 impl Default for DspParams {
@@ -31,11 +42,23 @@ impl Default for DspParams {
             vocal_clarity: false,
             night_mode: false,
             duck_factor: 1.0,
+            eq_enabled: false,
+            eq_preamp: DEFAULT_PREAMP_PERCENT,
+            eq_bands: [0.0; EQUALIZER_BANDS],
         }
     }
 }
 
 impl DspParams {
+    pub fn eq_active(&self) -> bool {
+        self.eq_enabled
+            && (self.eq_preamp != DEFAULT_PREAMP_PERCENT
+                || self
+                    .eq_bands
+                    .iter()
+                    .any(|&g| g.is_finite() && g.abs() >= EQ_ACTIVE_THRESHOLD_DB))
+    }
+
     pub fn any_dsp_active(&self) -> bool {
         self.spatial_enabled
             || self.mono_enabled
@@ -44,6 +67,7 @@ impl DspParams {
             || self.vocal_clarity
             || self.night_mode
             || self.duck_factor < 0.99
+            || self.eq_active()
     }
 }
 
@@ -71,6 +95,98 @@ pub fn volume_gain(percent: i32) -> f32 {
     } else {
         let x = percent as f32 / 100.0;
         x * x * x
+    }
+}
+
+/// Converts EQ preamp slider (0..=200, default 100 -> -12 dB..+12 dB) into linear gain.
+#[inline]
+pub fn eq_preamp_gain(preamp_percent: i32) -> f32 {
+    let clamped = preamp_percent.clamp(PREAMP_MIN_PERCENT, PREAMP_MAX_PERCENT);
+    if clamped == DEFAULT_PREAMP_PERCENT {
+        return 1.0;
+    }
+    let db = ((clamped - 100) as f32 / 100.0) * 12.0;
+    10.0_f32.powf(db / 20.0)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BiquadCoeffs {
+    active: bool,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+impl BiquadCoeffs {
+    const fn bypass() -> Self {
+        Self {
+            active: false,
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+        }
+    }
+
+    /// RBJ Audio EQ Cookbook peaking EQ biquad coefficients (Q = 1.41).
+    fn peaking(sample_rate: u32, freq_hz: u32, gain_db: f32) -> Self {
+        if !gain_db.is_finite() || gain_db.abs() < EQ_ACTIVE_THRESHOLD_DB {
+            return Self::bypass();
+        }
+        let fs = sample_rate.max(8_000) as f64;
+        let f0 = (freq_hz as f64).min(fs * 0.45);
+        let gain = gain_db.clamp(EQUALIZER_MIN_GAIN, EQUALIZER_MAX_GAIN) as f64;
+        let a = 10.0_f64.powf(gain / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * EQ_Q);
+
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+        let inv_a0 = 1.0 / a0;
+
+        Self {
+            active: true,
+            b0: b0 * inv_a0,
+            b1: b1 * inv_a0,
+            b2: b2 * inv_a0,
+            a1: a1 * inv_a0,
+            a2: a2 * inv_a0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BiquadState {
+    z1_l: f64,
+    z2_l: f64,
+    z1_r: f64,
+    z2_r: f64,
+}
+
+impl BiquadState {
+    #[inline]
+    fn flush_denormals(&mut self) {
+        if self.z1_l.abs() < 1e-25 {
+            self.z1_l = 0.0;
+        }
+        if self.z2_l.abs() < 1e-25 {
+            self.z2_l = 0.0;
+        }
+        if self.z1_r.abs() < 1e-25 {
+            self.z1_r = 0.0;
+        }
+        if self.z2_r.abs() < 1e-25 {
+            self.z2_r = 0.0;
+        }
     }
 }
 
@@ -103,6 +219,11 @@ struct DspState {
     last_night_gain: f32,
     last_gain: Option<f32>,
     was_spatial: bool,
+    eq_cached_bands: [f32; EQUALIZER_BANDS],
+    eq_coeffs: [BiquadCoeffs; EQUALIZER_BANDS],
+    eq_states: [BiquadState; EQUALIZER_BANDS],
+    last_eq_preamp: f32,
+    was_eq: bool,
 }
 
 impl DspState {
@@ -117,6 +238,30 @@ impl DspState {
         self.tank_lp_l = 0.0;
         self.tank_lp_r = 0.0;
         self.was_spatial = false;
+    }
+
+    fn clear_eq(&mut self) {
+        self.eq_states = [BiquadState::default(); EQUALIZER_BANDS];
+        self.last_eq_preamp = 1.0;
+        self.was_eq = false;
+    }
+
+    fn update_eq_coeffs(&mut self, bands: &[f32; EQUALIZER_BANDS]) {
+        for i in 0..EQUALIZER_BANDS {
+            let target = if bands[i].is_finite() {
+                bands[i].clamp(EQUALIZER_MIN_GAIN, EQUALIZER_MAX_GAIN)
+            } else {
+                0.0
+            };
+            if (target - self.eq_cached_bands[i]).abs() > 1e-4 {
+                self.eq_cached_bands[i] = target;
+                self.eq_coeffs[i] =
+                    BiquadCoeffs::peaking(self.sample_rate, EQUALIZER_FREQUENCIES[i], target);
+                if !self.eq_coeffs[i].active {
+                    self.eq_states[i] = BiquadState::default();
+                }
+            }
+        }
     }
 }
 
@@ -161,6 +306,11 @@ impl SpatialAudioProcessor {
             last_night_gain: 1.0,
             last_gain: None,
             was_spatial: false,
+            eq_cached_bands: [0.0; EQUALIZER_BANDS],
+            eq_coeffs: [BiquadCoeffs::bypass(); EQUALIZER_BANDS],
+            eq_states: [BiquadState::default(); EQUALIZER_BANDS],
+            last_eq_preamp: 1.0,
+            was_eq: false,
         };
         Arc::new(Self {
             params: Mutex::new(DspParams::default()),
@@ -176,6 +326,14 @@ impl SpatialAudioProcessor {
         next.volume_percent = next.volume_percent.clamp(0, 100);
         next.bass_boost = next.bass_boost.clamp(0, 100);
         next.duck_factor = next.duck_factor.clamp(0.15, 1.0);
+        next.eq_preamp = next.eq_preamp.clamp(PREAMP_MIN_PERCENT, PREAMP_MAX_PERCENT);
+        for g in &mut next.eq_bands {
+            *g = if g.is_finite() {
+                g.clamp(EQUALIZER_MIN_GAIN, EQUALIZER_MAX_GAIN)
+            } else {
+                0.0
+            };
+        }
         if let Ok(mut guard) = self.params.lock() {
             *guard = next;
         }
@@ -196,6 +354,7 @@ impl SpatialAudioProcessor {
     pub fn reset(&self) {
         if let Ok(mut st) = self.state.lock() {
             st.clear_spatial();
+            st.clear_eq();
             st.bass_lp_l = 0.0;
             st.bass_lp_r = 0.0;
             st.vc_prev_in = 0.0;
@@ -248,6 +407,9 @@ impl SpatialAudioProcessor {
         if !p.any_dsp_active() && active_duck >= 0.99 {
             if st.was_spatial {
                 st.clear_spatial();
+            }
+            if st.was_eq {
+                st.clear_eq();
             }
             st.bass_lp_l = 0.0;
             st.bass_lp_r = 0.0;
@@ -448,6 +610,56 @@ impl SpatialAudioProcessor {
             frame[1] = rv;
         }
 
+        // 3. Real-time 10-band stereo peaking biquad EQ + preamp (zero heap allocs).
+        if p.eq_active() {
+            st.update_eq_coeffs(&p.eq_bands);
+            st.was_eq = true;
+            for band in 0..EQUALIZER_BANDS {
+                let c = st.eq_coeffs[band];
+                if !c.active {
+                    continue;
+                }
+                let s = &mut st.eq_states[band];
+                let mut z1_l = s.z1_l;
+                let mut z2_l = s.z2_l;
+                let mut z1_r = s.z1_r;
+                let mut z2_r = s.z2_r;
+                for frame in samples.chunks_exact_mut(2) {
+                    let xl = frame[0] as f64;
+                    let yl = c.b0 * xl + z1_l;
+                    z1_l = c.b1 * xl - c.a1 * yl + z2_l;
+                    z2_l = c.b2 * xl - c.a2 * yl;
+                    frame[0] = yl as f32;
+
+                    let xr = frame[1] as f64;
+                    let yr = c.b0 * xr + z1_r;
+                    z1_r = c.b1 * xr - c.a1 * yr + z2_r;
+                    z2_r = c.b2 * xr - c.a2 * yr;
+                    frame[1] = yr as f32;
+                }
+                s.z1_l = z1_l;
+                s.z2_l = z2_l;
+                s.z1_r = z1_r;
+                s.z2_r = z2_r;
+                s.flush_denormals();
+            }
+
+            let target_preamp = eq_preamp_gain(p.eq_preamp);
+            let prev_preamp = st.last_eq_preamp;
+            st.last_eq_preamp = target_preamp;
+            if (target_preamp - 1.0).abs() > 1e-4 || (prev_preamp - 1.0).abs() > 1e-4 {
+                let preamp_step = (target_preamp - prev_preamp) / n_frames as f32;
+                let mut cur_preamp = prev_preamp;
+                for frame in samples.chunks_exact_mut(2) {
+                    cur_preamp += preamp_step;
+                    frame[0] *= cur_preamp;
+                    frame[1] *= cur_preamp;
+                }
+            }
+        } else if st.was_eq {
+            st.clear_eq();
+        }
+
         // 4. Night Listening Mode smooth peak limiter.
         let (prev_night, night_step) = if p.night_mode {
             let mut sq_sum = 0.0f32;
@@ -644,6 +856,139 @@ mod tests {
             "Concert Hall too quiet relative to dry: hall={} dry={}",
             hall_rms,
             dry_rms
+        );
+    }
+
+    #[test]
+    fn eq_disabled_or_flat_is_bit_transparent() {
+        let orig = vec![0.42f32, -0.31, 0.15, 0.77, -0.62, 0.08, -0.05, 0.33];
+
+        // Disabled EQ with extreme band/preamp values must remain bit-transparent.
+        let dsp_off = SpatialAudioProcessor::new(48_000);
+        dsp_off.configure(DspParams {
+            eq_enabled: false,
+            eq_preamp: 180,
+            eq_bands: [12.0; EQUALIZER_BANDS],
+            volume_percent: 100,
+            ..Default::default()
+        });
+        let mut buf_off = orig.clone();
+        dsp_off.process_interleaved(&mut buf_off);
+        assert_eq!(buf_off, orig);
+
+        // Enabled EQ with flat bands (all 0 dB) and default preamp (100%) must also be bit-transparent.
+        let dsp_flat = SpatialAudioProcessor::new(48_000);
+        dsp_flat.configure(DspParams {
+            eq_enabled: true,
+            eq_preamp: 100,
+            eq_bands: [0.0; EQUALIZER_BANDS],
+            volume_percent: 100,
+            ..Default::default()
+        });
+        let mut buf_flat = orig.clone();
+        dsp_flat.process_interleaved(&mut buf_flat);
+        assert_eq!(buf_flat, orig);
+    }
+
+    #[test]
+    fn eq_1000hz_peaking_biquad_boosts_and_cuts_cleanly() {
+        let sr = 48_000u32;
+        let frames = 9_600; // 200ms at 48 kHz
+        let mut sine = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let v = 0.12 * (2.0 * PI * 1000.0 * t).sin();
+            sine[i * 2] = v;
+            sine[i * 2 + 1] = v;
+        }
+        let rms = |slice: &[f32]| -> f32 {
+            (slice.iter().map(|&x| x * x).sum::<f32>() / slice.len() as f32).sqrt()
+        };
+        let dry_rms = rms(&sine[frames..]);
+
+        // Band index 4 is 1000 Hz.
+        assert_eq!(EQUALIZER_FREQUENCIES[4], 1000);
+
+        let mut boost_bands = [0.0f32; EQUALIZER_BANDS];
+        boost_bands[4] = 12.0;
+        let dsp_boost = SpatialAudioProcessor::new(sr);
+        dsp_boost.configure(DspParams {
+            eq_enabled: true,
+            eq_preamp: 100,
+            eq_bands: boost_bands,
+            volume_percent: 100,
+            ..Default::default()
+        });
+        let mut boosted = sine.clone();
+        dsp_boost.process_interleaved(&mut boosted);
+        let boost_ratio = rms(&boosted[frames..]) / dry_rms;
+        // +12 dB == 10^(12/20) ~= 3.981x
+        assert!(
+            (boost_ratio - 3.981).abs() < 0.15,
+            "expected ~3.98x boost at 1000 Hz, got {:.3}x",
+            boost_ratio
+        );
+
+        let mut cut_bands = [0.0f32; EQUALIZER_BANDS];
+        cut_bands[4] = -12.0;
+        let dsp_cut = SpatialAudioProcessor::new(sr);
+        dsp_cut.configure(DspParams {
+            eq_enabled: true,
+            eq_preamp: 100,
+            eq_bands: cut_bands,
+            volume_percent: 100,
+            ..Default::default()
+        });
+        let mut cut = sine.clone();
+        dsp_cut.process_interleaved(&mut cut);
+        let cut_ratio = rms(&cut[frames..]) / dry_rms;
+        // -12 dB == 10^(-12/20) ~= 0.251x
+        assert!(
+            (cut_ratio - 0.251).abs() < 0.03,
+            "expected ~0.251x cut at 1000 Hz, got {:.3}x",
+            cut_ratio
+        );
+
+        // Verify reset clears internal biquad delay state so silence stays strictly silent.
+        dsp_boost.reset();
+        let mut silence = vec![0.0f32; 512];
+        dsp_boost.process_interleaved(&mut silence);
+        assert!(silence.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn eq_max_boost_with_concert_hall_stays_bounded_by_soft_clip() {
+        let sr = 48_000u32;
+        let frames = 4_800; // 100ms
+        let mut buf = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            buf[i * 2] = 0.85 * (2.0 * PI * 1000.0 * t).sin() + 0.4 * (2.0 * PI * 170.0 * t).sin();
+            buf[i * 2 + 1] =
+                0.80 * (2.0 * PI * 3000.0 * t).sin() + 0.4 * (2.0 * PI * 60.0 * t).sin();
+        }
+
+        let dsp = SpatialAudioProcessor::new(sr);
+        dsp.configure(DspParams {
+            spatial_enabled: true,
+            width: 250,
+            room_size: 100,
+            depth: 100,
+            bass_boost: 100,
+            eq_enabled: true,
+            eq_preamp: 200,
+            eq_bands: [20.0; EQUALIZER_BANDS],
+            volume_percent: 100,
+            ..Default::default()
+        });
+        dsp.process_interleaved(&mut buf);
+
+        assert!(buf.iter().all(|x| x.is_finite()));
+        let peak = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(
+            peak > 0.92 && peak < 1.0,
+            "expected soft-clipped bounded peak in (0.92, 1.0), got {}",
+            peak
         );
     }
 }

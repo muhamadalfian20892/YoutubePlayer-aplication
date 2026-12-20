@@ -11,7 +11,10 @@ use libloading::Library;
 
 use super::dsp::{DspParams, SpatialAudioProcessor};
 use super::winmm::WinMmOutput;
-use crate::core::constants::{DSP_SAMPLE_RATE, EQUALIZER_BANDS};
+use crate::core::constants::{
+    DSP_SAMPLE_RATE, EQUALIZER_BANDS, EQUALIZER_MAX_GAIN, EQUALIZER_MIN_GAIN, PREAMP_MAX_PERCENT,
+    PREAMP_MIN_PERCENT,
+};
 use crate::core::paths;
 
 #[repr(C)]
@@ -150,7 +153,7 @@ unsafe impl Sync for SyncPtr {}
 struct EqConfig {
     enabled: bool,
     preamp_percent: i32,
-    bands: Vec<f32>,
+    bands: [f32; EQUALIZER_BANDS],
 }
 
 impl Default for EqConfig {
@@ -158,9 +161,47 @@ impl Default for EqConfig {
         Self {
             enabled: false,
             preamp_percent: 100,
-            bands: vec![0.0; EQUALIZER_BANDS],
+            bands: [0.0; EQUALIZER_BANDS],
         }
     }
+}
+
+fn normalize_eq_bands(bands: &[f32]) -> [f32; EQUALIZER_BANDS] {
+    let mut out = [0.0f32; EQUALIZER_BANDS];
+    for (dst, &src) in out.iter_mut().zip(bands.iter()) {
+        *dst = if src.is_finite() {
+            src.clamp(EQUALIZER_MIN_GAIN, EQUALIZER_MAX_GAIN)
+        } else {
+            0.0
+        };
+    }
+    out
+}
+
+fn eq_config_changed(prev: &EqConfig, next: &EqConfig) -> bool {
+    prev.enabled != next.enabled
+        || prev.preamp_percent != next.preamp_percent
+        || prev
+            .bands
+            .iter()
+            .zip(next.bands.iter())
+            .any(|(a, b)| (a - b).abs() > 0.01)
+}
+
+fn should_apply_eq_on_player_create(want_dsp: bool, eq_enabled: bool) -> bool {
+    !want_dsp && eq_enabled
+}
+
+fn should_apply_vlc_equalizer(dsp_active: bool, eq_changed: bool) -> bool {
+    !dsp_active && eq_changed
+}
+
+fn should_call_vlc_volume(dsp_active: bool) -> bool {
+    !dsp_active
+}
+
+fn should_update_vlc_rate(cached_rate: f32, target_rate: f32) -> bool {
+    (cached_rate - target_rate).abs() >= 0.005
 }
 
 #[derive(Clone)]
@@ -229,7 +270,7 @@ fn apply_config_to_player(
                 (api.libvlc_audio_output_device_set)(player, std::ptr::null(), c_dev.as_ptr());
             }
         }
-        if cfg.eq.enabled {
+        if should_apply_eq_on_player_create(want_dsp, cfg.eq.enabled) {
             apply_eq_to_player(
                 api,
                 player,
@@ -238,7 +279,9 @@ fn apply_config_to_player(
                 &cfg.eq.bands,
             );
         }
-        let _ = (api.libvlc_audio_set_volume)(player, cfg.volume.clamp(0, 100));
+        if !want_dsp {
+            let _ = (api.libvlc_audio_set_volume)(player, cfg.volume.clamp(0, 100));
+        }
         if (cfg.rate - 1.0).abs() > 0.01 {
             let _ = (api.libvlc_media_player_set_rate)(player, cfg.rate.clamp(0.25, 2.0));
         }
@@ -280,7 +323,6 @@ unsafe extern "C" fn on_pcm_play(data: *mut c_void, samples: *const c_void, coun
             return;
         }
         decode_s16n_to_f32(src, &mut buf);
-        bridge.dsp.process_interleaved(&mut buf);
         if !bridge.paused.load(Ordering::Acquire) && bridge.dsp_active.load(Ordering::Acquire) {
             bridge.winmm.write_f32(&buf);
         }
@@ -328,6 +370,7 @@ pub struct VlcEngine {
     config: Arc<Mutex<PlayerConfig>>,
     video_hwnd: Arc<AtomicUsize>,
     dsp_active: Arc<AtomicBool>,
+    vlc_eq_applied: Arc<AtomicBool>,
     dsp: Arc<SpatialAudioProcessor>,
     pcm_bridge: Option<Box<PcmBridge>>,
     paused: Arc<AtomicBool>,
@@ -522,7 +565,8 @@ impl VlcEngine {
 
         let paused = Arc::new(AtomicBool::new(false));
         let dsp_active = Arc::new(AtomicBool::new(false));
-        let pcm_bridge = WinMmOutput::open(DSP_SAMPLE_RATE).map(|winmm| {
+        let vlc_eq_applied = Arc::new(AtomicBool::new(false));
+        let pcm_bridge = WinMmOutput::open(DSP_SAMPLE_RATE, dsp.clone()).map(|winmm| {
             Box::new(PcmBridge {
                 dsp: dsp.clone(),
                 winmm,
@@ -542,6 +586,7 @@ impl VlcEngine {
         let worker_config = config.clone();
         let worker_video_hwnd = video_hwnd.clone();
         let worker_dsp_active = dsp_active.clone();
+        let worker_vlc_eq_applied = vlc_eq_applied.clone();
         let worker_instance_addr = instance as usize;
         let worker_bridge_addr = pcm_bridge
             .as_deref()
@@ -756,6 +801,13 @@ impl VlcEngine {
                                         &cfg_snapshot,
                                         want_dsp,
                                     );
+                                    worker_vlc_eq_applied.store(
+                                        should_apply_eq_on_player_create(
+                                            want_dsp,
+                                            cfg_snapshot.eq.enabled,
+                                        ),
+                                        Ordering::Release,
+                                    );
                                     let old_player = {
                                         let mut slot = worker_active_player
                                             .write()
@@ -774,6 +826,14 @@ impl VlcEngine {
 
                             if want_dsp && !dsp_attached {
                                 worker_dsp_active.store(true, Ordering::Release);
+                                if worker_vlc_eq_applied.swap(false, Ordering::AcqRel) {
+                                    unsafe {
+                                        let _ = (worker_api.libvlc_media_player_set_equalizer)(
+                                            player_ptr,
+                                            std::ptr::null_mut(),
+                                        );
+                                    }
+                                }
                                 let fmt = CString::new(AMEM_PCM_FORMAT).unwrap();
                                 unsafe {
                                     (worker_api.libvlc_audio_set_format)(
@@ -806,7 +866,9 @@ impl VlcEngine {
                                 (worker_api.libvlc_media_player_set_hwnd)(player_ptr, target_hwnd);
                                 (worker_api.libvlc_media_player_set_media)(player_ptr, media);
                                 (worker_api.libvlc_media_release)(media);
-                                let _ = (worker_api.libvlc_audio_set_volume)(player_ptr, volume);
+                                if !want_dsp {
+                                    let _ = (worker_api.libvlc_audio_set_volume)(player_ptr, volume);
+                                }
                                 let _ = (worker_api.libvlc_media_player_play)(player_ptr);
                                 if (cfg_snapshot.rate - 1.0).abs() > 0.01 {
                                     let _ = (worker_api.libvlc_media_player_set_rate)(
@@ -873,6 +935,7 @@ impl VlcEngine {
             config,
             video_hwnd,
             dsp_active,
+            vlc_eq_applied,
             dsp,
             pcm_bridge,
             paused,
@@ -917,6 +980,7 @@ impl VlcEngine {
             .map_err(|_| "VLC control thread is no longer running".to_string())
     }
 
+    #[allow(dead_code)]
     pub fn configure_dsp(&self, params: DspParams) {
         self.dsp.configure(params);
     }
@@ -1051,12 +1115,14 @@ impl VlcEngine {
         if let Ok(mut cfg) = self.config.lock() {
             cfg.volume = clamped;
         }
-        let player = self
-            .active_player
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            let _ = (self.api.libvlc_audio_set_volume)(player.0, clamped);
+        if should_call_vlc_volume(self.dsp_active.load(Ordering::Acquire)) {
+            let player = self
+                .active_player
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let _ = (self.api.libvlc_audio_set_volume)(player.0, clamped);
+            }
         }
     }
 
@@ -1071,6 +1137,9 @@ impl VlcEngine {
     pub fn set_rate(&self, rate: f32) {
         let clamped = rate.clamp(0.25, 2.0);
         if let Ok(mut cfg) = self.config.lock() {
+            if !should_update_vlc_rate(cfg.rate, clamped) {
+                return;
+            }
             cfg.rate = clamped;
         }
         let player = self
@@ -1092,18 +1161,36 @@ impl VlcEngine {
     }
 
     pub fn apply_equalizer(&self, enabled: bool, preamp_percent: i32, bands: &[f32]) {
-        if let Ok(mut cfg) = self.config.lock() {
-            cfg.eq = EqConfig {
-                enabled,
-                preamp_percent,
-                bands: bands.to_vec(),
-            };
+        let clamped_preamp = preamp_percent.clamp(PREAMP_MIN_PERCENT, PREAMP_MAX_PERCENT);
+        let norm_bands = normalize_eq_bands(bands);
+
+        let mut p = self.dsp.params();
+        p.eq_enabled = enabled;
+        p.eq_preamp = clamped_preamp;
+        p.eq_bands = norm_bands;
+        self.dsp.configure(p);
+
+        let next_eq = EqConfig {
+            enabled,
+            preamp_percent: clamped_preamp,
+            bands: norm_bands,
+        };
+        let changed = if let Ok(mut cfg) = self.config.lock() {
+            let c = eq_config_changed(&cfg.eq, &next_eq);
+            cfg.eq = next_eq;
+            c
+        } else {
+            true
+        };
+
+        if should_apply_vlc_equalizer(self.dsp_active.load(Ordering::Acquire), changed) {
+            self.vlc_eq_applied.store(enabled, Ordering::Release);
+            let player = self
+                .active_player
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            apply_eq_to_player(&self.api, player.0, enabled, clamped_preamp, &norm_bands);
         }
-        let player = self
-            .active_player
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        apply_eq_to_player(&self.api, player.0, enabled, preamp_percent, bands);
     }
 
     pub fn list_audio_devices(&self) -> Vec<AudioDeviceInfo> {
@@ -1339,5 +1426,47 @@ mod tests {
             Some("Headphones (USB)")
         );
         assert_eq!(winmm_device_hint("USB Audio", ""), Some("USB Audio"));
+    }
+
+    #[test]
+    fn skips_libvlc_aout_restart_calls_when_dsp_active_or_unchanged() {
+        // Equalizer must never call LibVLC when DSP is active, nor when unchanged.
+        assert!(!should_apply_vlc_equalizer(true, true));
+        assert!(!should_apply_vlc_equalizer(true, false));
+        assert!(!should_apply_vlc_equalizer(false, false));
+        assert!(should_apply_vlc_equalizer(false, true));
+
+        // Player creation applies LibVLC EQ only in non-DSP mode when enabled.
+        assert!(!should_apply_eq_on_player_create(true, true));
+        assert!(!should_apply_eq_on_player_create(true, false));
+        assert!(!should_apply_eq_on_player_create(false, false));
+        assert!(should_apply_eq_on_player_create(false, true));
+
+        // Volume skips LibVLC when DSP is active.
+        assert!(!should_call_vlc_volume(true));
+        assert!(should_call_vlc_volume(false));
+
+        // Playback rate skips redundant LibVLC calls when delta < 0.005.
+        assert!(!should_update_vlc_rate(1.0, 1.0));
+        assert!(!should_update_vlc_rate(1.0, 1.004));
+        assert!(should_update_vlc_rate(1.0, 1.01));
+        assert!(should_update_vlc_rate(1.0, 1.25));
+
+        // EqConfig change detection.
+        let base = EqConfig::default();
+        let same = EqConfig {
+            enabled: false,
+            preamp_percent: 100,
+            bands: [0.005; EQUALIZER_BANDS],
+        };
+        assert!(!eq_config_changed(&base, &same));
+        let toggled = EqConfig {
+            enabled: true,
+            ..base.clone()
+        };
+        assert!(eq_config_changed(&base, &toggled));
+        let mut band_changed = base.clone();
+        band_changed.bands[4] = 3.0;
+        assert!(eq_config_changed(&base, &band_changed));
     }
 }

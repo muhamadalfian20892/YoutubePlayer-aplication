@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,6 +12,114 @@ use super::constants::*;
 use super::paths;
 
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+const DEBOUNCE_SAVE_DELAY: Duration = Duration::from_millis(350);
+
+struct DebounceInner {
+    pending: Option<(PathBuf, AppSettings, u64)>,
+    deadline: Option<Instant>,
+    running: bool,
+}
+
+struct SettingsDebouncer {
+    state: Mutex<DebounceInner>,
+    cond: Condvar,
+    next_gen: AtomicU64,
+    min_valid_gen: AtomicU64,
+    writes_completed: AtomicU64,
+    delay: Duration,
+}
+
+impl SettingsDebouncer {
+    fn spawn(delay: Duration) -> Arc<Self> {
+        let debouncer = Arc::new(Self {
+            state: Mutex::new(DebounceInner {
+                pending: None,
+                deadline: None,
+                running: true,
+            }),
+            cond: Condvar::new(),
+            next_gen: AtomicU64::new(1),
+            min_valid_gen: AtomicU64::new(0),
+            writes_completed: AtomicU64::new(0),
+            delay,
+        });
+        let bg = Arc::clone(&debouncer);
+        let _ = std::thread::Builder::new()
+            .name("settings-save-debounce".to_string())
+            .spawn(move || bg.worker_loop());
+        debouncer
+    }
+
+    fn enqueue(&self, path: PathBuf, settings: &AppSettings) {
+        let save_gen = self.next_gen.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.running {
+            return;
+        }
+        guard.pending = Some((path, settings.clone(), save_gen));
+        guard.deadline = Some(Instant::now() + self.delay);
+        self.cond.notify_one();
+    }
+
+    fn cancel_pending_and_supersede(&self) {
+        let supersede_gen = self.next_gen.fetch_add(1, Ordering::AcqRel);
+        self.min_valid_gen.store(supersede_gen, Ordering::Release);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending = None;
+        guard.deadline = None;
+        self.cond.notify_one();
+    }
+
+    #[cfg(test)]
+    fn shutdown(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.running = false;
+        guard.pending = None;
+        guard.deadline = None;
+        self.cond.notify_all();
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let job = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if !guard.running {
+                        return;
+                    }
+                    match guard.deadline {
+                        None => {
+                            guard = self.cond.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        Some(dl) => {
+                            let now = Instant::now();
+                            if now >= dl {
+                                guard.deadline = None;
+                                break guard.pending.take();
+                            }
+                            let wait_dur = dl.saturating_duration_since(now);
+                            let (g2, _) = self
+                                .cond
+                                .wait_timeout(guard, wait_dur)
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = g2;
+                        }
+                    }
+                }
+            };
+            if let Some((path, snapshot, save_gen)) = job {
+                if matches!(
+                    save_settings_to_if_fresh(&path, &snapshot, save_gen, &self.min_valid_gen),
+                    Ok(true)
+                ) {
+                    self.writes_completed.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+}
+
+static SETTINGS_DEBOUNCER: OnceLock<Arc<SettingsDebouncer>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SoundEventSetting {
@@ -407,12 +516,44 @@ pub fn load_settings_from(path: &std::path::Path) -> AppSettings {
 }
 
 pub fn save_settings(settings: &AppSettings) {
+    if let Some(debouncer) = SETTINGS_DEBOUNCER.get() {
+        debouncer.cancel_pending_and_supersede();
+    }
     let path = paths::get_settings_path();
     let _ = save_settings_to(&path, settings);
 }
 
+/// Non-blocking settings persistence that coalesces rapid updates over 350 ms on a single
+/// lazy background thread before writing atomically to disk.
+pub fn save_settings_debounced(settings: &AppSettings) {
+    let path = paths::get_settings_path();
+    let debouncer = SETTINGS_DEBOUNCER.get_or_init(|| SettingsDebouncer::spawn(DEBOUNCE_SAVE_DELAY));
+    debouncer.enqueue(path, settings);
+}
+
 pub fn save_settings_to(path: &std::path::Path, settings: &AppSettings) -> std::io::Result<()> {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_settings_atomic_locked(path, settings)
+}
+
+fn save_settings_to_if_fresh(
+    path: &std::path::Path,
+    settings: &AppSettings,
+    save_gen: u64,
+    min_valid_gen: &AtomicU64,
+) -> std::io::Result<bool> {
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if save_gen < min_valid_gen.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+    write_settings_atomic_locked(path, settings)?;
+    Ok(true)
+}
+
+fn write_settings_atomic_locked(
+    path: &std::path::Path,
+    settings: &AppSettings,
+) -> std::io::Result<()> {
     let mut normalized = settings.clone();
     normalized.clamp_and_normalize();
     if let Some(parent) = path.parent() {
@@ -477,6 +618,50 @@ mod tests {
         assert_eq!(loaded.play_counts.get("dQw4w9WgXcQ"), Some(&7));
         assert_eq!(loaded.total_listening_seconds, 3665);
         assert_eq!(loaded.video_listening_seconds, 420);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn debounced_save_coalesces_rapid_updates_and_respects_sync_override() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("tunevia_debounce_test_{}.json", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let debouncer = SettingsDebouncer::spawn(Duration::from_millis(80));
+        let mut settings = AppSettings::default();
+        for vol in (10..=80).step_by(5) {
+            settings.volume = vol;
+            debouncer.enqueue(path.clone(), &settings);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+
+        // Immediately after rapid enqueues, the write should still be pending (non-blocking).
+        assert_eq!(debouncer.writes_completed.load(Ordering::Acquire), 0);
+
+        // Wait for the single coalesced atomic write to complete.
+        let wait_start = Instant::now();
+        while debouncer.writes_completed.load(Ordering::Acquire) == 0
+            && wait_start.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(debouncer.writes_completed.load(Ordering::Acquire), 1);
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.volume, 80);
+
+        // A synchronous save must supersede any pending debounced update.
+        settings.volume = 25;
+        debouncer.enqueue(path.clone(), &settings);
+        debouncer.cancel_pending_and_supersede();
+        settings.volume = 95;
+        save_settings_to(&path, &settings).unwrap();
+
+        std::thread::sleep(Duration::from_millis(140));
+        assert_eq!(debouncer.writes_completed.load(Ordering::Acquire), 1);
+        let loaded_after = load_settings_from(&path);
+        assert_eq!(loaded_after.volume, 95);
+
+        debouncer.shutdown();
         let _ = fs::remove_file(&path);
     }
 }
