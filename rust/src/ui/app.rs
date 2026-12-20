@@ -76,7 +76,7 @@ use crate::core::utils::{
     parse_playlist_file, read_clipboard_text, sanitize_filename, save_playlist_file,
     ParsedPlaylistEntry,
 };
-use crate::network::{innertube, lyrics, sponsorblock, ytdlp};
+use crate::network::{innertube, lyrics, sponsorblock, stream_proxy, ytdlp};
 
 const TIMER_TICK_ID: usize = 1;
 const TIMER_CLIPBOARD_ID: usize = 2;
@@ -1923,7 +1923,7 @@ impl MainUi {
                 let use_dsp = st.dsp_params().any_dsp_active() || st.settings.nvda_ducking_enabled;
                 let lossless = st.settings.lossless_mode;
                 if let Some(vlc) = st.vlc.as_mut() {
-                    vlc.load_and_play(&track.url, true, use_dsp, lossless)
+                    vlc.load_and_play(&track.url, true, use_dsp, lossless, video_mode)
                 } else {
                     Err("Audio engine is still initializing or libvlc.dll is missing.".to_string())
                 }
@@ -2008,14 +2008,13 @@ impl MainUi {
             self.start_lyrics_search(track.title.clone(), track.uploader.clone());
         }
 
-        // TurboStream pre-buffering for next 2 queued items.
-        let next_urls: Vec<String> = {
+        // Pure-Rust pre-warming for the next 1 queued item only.
+        let next_url: Option<String> = {
             let st = self.state.lock().unwrap();
-            st.queue.iter().take(2).map(|t| t.url.clone()).collect()
+            st.queue.front().map(|t| t.url.clone())
         };
-        let cookies2 = self.state.lock().unwrap().settings.effective_cookies_path();
-        for u in next_urls {
-            ytdlp::prebuffer_async(u, cookies2.clone(), prefer_hi);
+        if let Some(u) = next_url {
+            ytdlp::prebuffer_async(u, None, prefer_hi);
         }
     }
 
@@ -2243,22 +2242,21 @@ impl MainUi {
                         st.search_results.extend(items);
                         st.search_continuation = continuation;
                     }
-                    let (count, prebuffer_urls, cookies, prefer_hi) = {
+                    let (count, prebuffer_url, prefer_hi) = {
                         let st = self.state.lock().unwrap();
-                        let urls: Vec<String> = if !append {
-                            st.search_results.iter().take(2).map(|t| t.url.clone()).collect()
+                        let url = if !append {
+                            st.search_results.first().map(|t| t.url.clone())
                         } else {
-                            Vec::new()
+                            None
                         };
                         (
                             st.search_results.len(),
-                            urls,
-                            st.settings.effective_cookies_path(),
+                            url,
                             st.settings.prefer_high_bitrate_audio,
                         )
                     };
-                    for u in prebuffer_urls {
-                        ytdlp::prebuffer_async(u, cookies.clone(), prefer_hi);
+                    if let Some(u) = prebuffer_url {
+                        ytdlp::prebuffer_async(u, None, prefer_hi);
                     }
                     let msg = if count == 0 {
                         t("No results found.")
@@ -2325,7 +2323,7 @@ impl MainUi {
                                     vlc.set_hwnd(vh.0);
                                 }
                             }
-                            let r = vlc.load_and_play(&stream_url, false, use_dsp, lossless);
+                            let r = vlc.load_and_play(&stream_url, false, use_dsp, lossless, video_mode);
                             if r.is_ok() {
                                 if let Some(pos) = saved_pos {
                                     if pos > 3000 {
@@ -2536,21 +2534,51 @@ impl MainUi {
         }
 
         if streamguard_recover {
-            let (url, resume_ms, use_dsp, lossless) = {
+            let (url, track, resume_ms, use_dsp, lossless, prefer_hi, cookies) = {
                 let st = self.state.lock().unwrap();
                 (
                     st.current_stream_url.clone(),
+                    st.current_track.clone(),
                     st.last_known_pos_ms,
                     st.dsp_params().any_dsp_active() || st.settings.nvda_ducking_enabled,
                     st.settings.lossless_mode,
+                    st.settings.prefer_high_bitrate_audio,
+                    st.settings.effective_cookies_path(),
                 )
             };
             if let Some(u) = url {
-                let mut st = self.state.lock().unwrap();
-                if let Some(vlc) = st.vlc.as_mut() {
-                    if vlc.load_and_play(&u, false, use_dsp, lossless).is_ok() {
-                        vlc.set_time_ms(resume_ms);
-                        self.set_status("StreamGuard recovered playback.");
+                if stream_proxy::extract_token_from_proxy_url(&u).is_some()
+                    && !stream_proxy::is_proxy_url_registered(&u)
+                {
+                    if let Some(tr) = track {
+                        ytdlp::invalidate_cached_stream(&tr.url);
+                        let tx = self.tx.clone();
+                        let hwnd_raw = self.hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            if let Ok(resolved) =
+                                ytdlp::resolve_stream(&tr.url, cookies.as_deref(), prefer_hi, false)
+                            {
+                                Self::post_event_from_bg(
+                                    hwnd_raw,
+                                    &tx,
+                                    UiEvent::StreamResolved {
+                                        track: tr,
+                                        stream_url: resolved.stream_url,
+                                        chapters: resolved.chapters,
+                                        video_mode: false,
+                                    },
+                                );
+                            }
+                        });
+                        self.set_status("StreamGuard refreshing expired stream...");
+                    }
+                } else {
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(vlc) = st.vlc.as_mut() {
+                        if vlc.load_and_play(&u, false, use_dsp, lossless, false).is_ok() {
+                            vlc.set_time_ms(resume_ms);
+                            self.set_status("StreamGuard recovered playback.");
+                        }
                     }
                 }
             }

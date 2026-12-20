@@ -18,8 +18,9 @@ This guide explains how Tunevia Rust is structured, which invariants must stay i
 - `src/audio/winmm.rs`: Windows WinMM `waveOut` 32-bit IEEE float stereo output for the DSP callback pipeline.
 - `src/audio/sound_fx.rs`: Background `rodio` mixer for UI sound effects in `sound/` with 50 ms per-event throttle and master/per-event volume scaling.
 - `src/audio/vlc.rs`: Dynamic FFI binding to `libvlc.dll` and `libvlccore.dll`, including 10-band equalizer, audio device enumeration, video `HWND` attachment, and PCM callback routing to `SpatialAudioProcessor` -> `WinMmOutput`.
-- `src/network/innertube.rs`: Direct YouTube and YouTube Music InnerTube search, related videos, channel videos, playlists, and search suggestions.
-- `src/network/ytdlp.rs`: Standalone `yt-dlp.exe` discovery and auto-update, TurboStream 15-minute stream cache, chapters, comments, and FFmpeg audio download pipeline.
+- `src/network/innertube.rs`: Direct YouTube and YouTube Music InnerTube search, related videos, channel videos, playlists, search suggestions, and pure-Rust `VISIONOS` (with 30-min session-cached `visitorData`, `IOS`/`ANDROID` fallback, `audio/mp4` preference, and bounded `&range=0-16383` probing) fast audio stream resolution.
+- `src/network/stream_proxy.rs`: Lazily started loopback HTTP/1.1 Range proxy (`127.0.0.1:0`) that translates LibVLC byte-range requests into YouTube-native bounded `&range=` chunks (256 KiB first chunk, 1 MiB subsequent chunks) over keep-alive `reqwest` with a 16-entry LRU registry and 2-entry (512 KiB max) RAM head cache.
+- `src/network/ytdlp.rs`: Single-flight stream resolver (pure-Rust InnerTube + local stream proxy for YouTube audio, serialized `yt-dlp.exe` fallback trying no-JS `visionos,web_safari,ios` first), single serial pure-Rust prebuffer worker, TurboStream 15-minute cache, chapters, comments, and FFmpeg audio download pipeline.
 - `src/network/sponsorblock.rs`: SponsorBlock segment lookup and active-segment skip checks.
 - `src/network/lyrics.rs`: LRCLIB lyrics lookup with cleaned track titles.
 - `src/ui/app.rs`: Native Win32 main window, 10 tabs, menus, keyboard accelerators, global hotkeys, system tray, Light/Dark theme brushes, and 500 ms playback/StreamGuard/SponsorBlock/Sleep Timer tick.

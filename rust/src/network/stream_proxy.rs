@@ -1,0 +1,707 @@
+//! Lightweight local loopback HTTP/1.1 Range proxy for YouTube `googlevideo.com` audio.
+//!
+//! LibVLC issues open-ended `Range: bytes=0-` requests, which YouTube GVS throttles down to
+//! ~25 KB/s on many tracks. This proxy translates LibVLC's byte-range requests into YouTube-native
+//! bounded `&range=start-end` chunks (256 KiB first chunk, then 1 MiB chunks) over a persistent
+//! keep-alive `reqwest::blocking::Client`, with a tiny 2-entry (512 KiB max) RAM head cache.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use reqwest::blocking::Client;
+
+pub const FIRST_CHUNK_BYTES: u64 = 256 * 1024;
+pub const NEXT_CHUNK_BYTES: u64 = 1024 * 1024;
+pub const MAX_REGISTRATIONS: usize = 16;
+pub const MAX_HEAD_CACHE_ENTRIES: usize = 2;
+
+#[derive(Debug, Clone)]
+struct RegisteredStream {
+    token: String,
+    upstream_url: String,
+    content_length: u64,
+    mime_type: String,
+    user_agent: String,
+}
+
+#[derive(Debug, Default)]
+struct StreamRegistry {
+    entries: VecDeque<RegisteredStream>,
+}
+
+impl StreamRegistry {
+    fn register(
+        &mut self,
+        next_id: &AtomicU64,
+        upstream_url: String,
+        content_length: u64,
+        mime_type: String,
+        user_agent: String,
+    ) -> (String, Option<String>) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.upstream_url == upstream_url)
+        {
+            if let Some(mut existing) = self.entries.remove(pos) {
+                existing.content_length = content_length;
+                existing.mime_type = mime_type;
+                existing.user_agent = user_agent;
+                let tok = existing.token.clone();
+                self.entries.push_back(existing);
+                return (tok, None);
+            }
+        }
+
+        let evicted = if self.entries.len() >= MAX_REGISTRATIONS {
+            self.entries.pop_front().map(|e| e.token)
+        } else {
+            None
+        };
+
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        let token = format!("s{}", id);
+        self.entries.push_back(RegisteredStream {
+            token: token.clone(),
+            upstream_url,
+            content_length,
+            mime_type,
+            user_agent,
+        });
+        (token, evicted)
+    }
+
+    fn get_and_touch(&mut self, token: &str) -> Option<RegisteredStream> {
+        let pos = self.entries.iter().position(|e| e.token == token)?;
+        let item = self.entries.remove(pos)?;
+        let cloned = item.clone();
+        self.entries.push_back(item);
+        Some(cloned)
+    }
+
+    fn contains(&self, token: &str) -> bool {
+        self.entries.iter().any(|e| e.token == token)
+    }
+}
+
+#[derive(Debug, Default)]
+struct HeadCache {
+    entries: VecDeque<(String, Arc<Vec<u8>>)>,
+}
+
+impl HeadCache {
+    fn get(&self, token: &str) -> Option<Arc<Vec<u8>>> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == token)
+            .map(|(_, v)| Arc::clone(v))
+    }
+
+    fn insert(&mut self, token: String, bytes: Arc<Vec<u8>>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &token) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= MAX_HEAD_CACHE_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((token, bytes));
+    }
+
+    fn remove(&mut self, token: &str) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == token) {
+            self.entries.remove(pos);
+        }
+    }
+}
+
+struct ProxyState {
+    port: u16,
+    next_id: AtomicU64,
+    registry: Mutex<StreamRegistry>,
+    head_cache: Mutex<HeadCache>,
+    client: Client,
+}
+
+impl ProxyState {
+    fn get_stream(&self, token: &str) -> Option<RegisteredStream> {
+        self.registry
+            .lock()
+            .ok()
+            .and_then(|mut reg| reg.get_and_touch(token))
+    }
+
+    fn head_cache_get(&self, token: &str) -> Option<Arc<Vec<u8>>> {
+        self.head_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(token))
+    }
+
+    fn head_cache_insert(&self, token: String, bytes: Arc<Vec<u8>>) {
+        if let Ok(mut cache) = self.head_cache.lock() {
+            cache.insert(token, bytes);
+        }
+    }
+}
+
+static PROXY_STATE: OnceLock<Arc<ProxyState>> = OnceLock::new();
+
+fn ensure_proxy() -> Result<&'static Arc<ProxyState>, String> {
+    if let Some(state) = PROXY_STATE.get() {
+        return Ok(state);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Failed to bind local stream proxy: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed to query stream proxy port: {}", e))?
+        .port();
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(4)
+        .build()
+        .map_err(|e| format!("Failed to build stream proxy HTTP client: {}", e))?;
+
+    let state = Arc::new(ProxyState {
+        port,
+        next_id: AtomicU64::new(1),
+        registry: Mutex::new(StreamRegistry::default()),
+        head_cache: Mutex::new(HeadCache::default()),
+        client,
+    });
+
+    if PROXY_STATE.set(Arc::clone(&state)).is_ok() {
+        let accept_state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("stream-proxy-accept".to_string())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(stream) = incoming else {
+                        continue;
+                    };
+                    let conn_state = Arc::clone(&accept_state);
+                    std::thread::spawn(move || {
+                        handle_connection(stream, conn_state);
+                    });
+                }
+            });
+    }
+
+    PROXY_STATE
+        .get()
+        .ok_or_else(|| "Stream proxy failed to initialize".to_string())
+}
+
+/// Returns true if `url` is a direct `googlevideo.com/videoplayback` stream with a known byte size.
+pub fn is_proxyable_youtube_stream(url: &str, content_length: Option<u64>) -> bool {
+    let Some(len) = content_length else {
+        return false;
+    };
+    if len == 0 {
+        return false;
+    }
+    let low = url.to_ascii_lowercase();
+    (low.starts_with("https://") || low.starts_with("http://"))
+        && low.contains("googlevideo.com")
+        && low.contains("/videoplayback")
+}
+
+/// Rewrites or appends YouTube's native `&range=start-end` query parameter without duplicating it.
+pub fn with_range_param(url: &str, start: u64, end: u64) -> String {
+    let range_param = format!("range={}-{}", start, end);
+    let Some((base, query)) = url.split_once('?') else {
+        return format!("{}?{}", url, range_param);
+    };
+    let mut kept: Vec<&str> = query
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("range="))
+        .collect();
+    kept.push(&range_param);
+    format!("{}?{}", base, kept.join("&"))
+}
+
+/// Parses an HTTP `Range: bytes=...` header value against `total_len` into an inclusive `(start, end)` range.
+pub fn parse_http_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let trimmed = header.trim();
+    let Some(prefix) = trimmed.get(..6) else {
+        return None;
+    };
+    if !prefix.eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    let first_spec = trimmed.get(6..)?.split(',').next()?.trim();
+    let (start_str, end_str) = first_spec.split_once('-')?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        // Suffix byte-range: `bytes=-N` means the last N bytes.
+        let suffix_len = end_str.parse::<u64>().ok()?;
+        if suffix_len == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix_len);
+        return Some((start, total_len - 1));
+    }
+
+    let start = start_str.parse::<u64>().ok()?;
+    if start >= total_len {
+        return None;
+    }
+
+    let end = if end_str.is_empty() {
+        total_len - 1
+    } else {
+        let parsed = end_str.parse::<u64>().ok()?;
+        parsed.min(total_len - 1)
+    };
+
+    if start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn extension_for_mime(mime: &str) -> &'static str {
+    let low = mime.to_ascii_lowercase();
+    if low.contains("mp4") || low.contains("aac") || low.contains("m4a") {
+        "m4a"
+    } else if low.contains("webm") || low.contains("opus") {
+        "webm"
+    } else {
+        "bin"
+    }
+}
+
+/// Extracts the registration token from a local stream proxy URL (`http://127.0.0.1:<port>/stream/<token>.m4a`).
+pub fn extract_token_from_proxy_url(url: &str) -> Option<String> {
+    if !url.starts_with("http://127.0.0.1:") {
+        return None;
+    }
+    let after = url.split_once("/stream/")?.1;
+    let path_part = after.split(['?', '/']).next()?;
+    let token = path_part.split('.').next()?.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+/// Returns true if `url` points to a currently registered token in this process's local stream proxy.
+pub fn is_proxy_url_registered(url: &str) -> bool {
+    let Some(token) = extract_token_from_proxy_url(url) else {
+        return false;
+    };
+    let Some(state) = PROXY_STATE.get() else {
+        return false;
+    };
+    state
+        .registry
+        .lock()
+        .map(|reg| reg.contains(&token))
+        .unwrap_or(false)
+}
+
+/// Registers a YouTube audio stream with the local proxy and returns its local loopback URL.
+pub fn register_stream(
+    upstream_url: String,
+    content_length: u64,
+    mime_type: String,
+    user_agent: String,
+) -> Result<String, String> {
+    if content_length == 0 {
+        return Err("Cannot register stream with zero content length".to_string());
+    }
+    let state = ensure_proxy()?;
+    let ext = extension_for_mime(&mime_type);
+    let (token, evicted) = {
+        let mut reg = state
+            .registry
+            .lock()
+            .map_err(|_| "Stream registry lock poisoned".to_string())?;
+        reg.register(
+            &state.next_id,
+            upstream_url,
+            content_length,
+            mime_type,
+            user_agent,
+        )
+    };
+    if let Some(old_tok) = evicted {
+        if let Ok(mut cache) = state.head_cache.lock() {
+            cache.remove(&old_tok);
+        }
+    }
+    Ok(format!(
+        "http://127.0.0.1:{}/stream/{}.{}",
+        state.port, token, ext
+    ))
+}
+
+/// Pre-fetches only the first 256 KiB (`&range=0-262143`) into the bounded 2-entry RAM head cache.
+pub fn prewarm_head(token: &str) -> bool {
+    let Some(state) = PROXY_STATE.get() else {
+        return false;
+    };
+    if state.head_cache_get(token).is_some() {
+        return true;
+    }
+    let Some(stream) = state.get_stream(token) else {
+        return false;
+    };
+    if stream.content_length == 0 {
+        return false;
+    }
+
+    let end = (stream.content_length - 1).min(FIRST_CHUNK_BYTES - 1);
+    let range_url = with_range_param(&stream.upstream_url, 0, end);
+    let Ok(resp) = state
+        .client
+        .get(&range_url)
+        .header("User-Agent", &stream.user_agent)
+        .send()
+    else {
+        return false;
+    };
+    let status = resp.status().as_u16();
+    if status != 200 && status != 206 {
+        return false;
+    }
+
+    let cap = (end + 1) as usize;
+    let mut bytes = Vec::with_capacity(cap);
+    if resp.take(FIRST_CHUNK_BYTES).read_to_end(&mut bytes).is_err() || bytes.is_empty() {
+        return false;
+    }
+    state.head_cache_insert(stream.token, Arc::new(bytes));
+    true
+}
+
+fn write_simple_error(stream: &mut TcpStream, status: &str, extra_header: Option<&str>) {
+    let extra = extra_header.unwrap_or("");
+    let resp = format!(
+        "HTTP/1.1 {}\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
+        status, extra
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let (method, path, range_header) = {
+        let mut reader = BufReader::new(&stream);
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+
+        let mut range_hdr: Option<String> = None;
+        for _ in 0..64 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("range") {
+                    range_hdr = Some(v.trim().to_string());
+                }
+            }
+        }
+        (method, path, range_hdr)
+    };
+
+    let is_head = if method.eq_ignore_ascii_case("HEAD") {
+        true
+    } else if method.eq_ignore_ascii_case("GET") {
+        false
+    } else {
+        write_simple_error(&mut stream, "405 Method Not Allowed", None);
+        return;
+    };
+
+    let token = path
+        .strip_prefix("/stream/")
+        .and_then(|s| s.split(['?', '/']).next())
+        .and_then(|s| s.split('.').next())
+        .unwrap_or("");
+    if token.is_empty() {
+        write_simple_error(&mut stream, "404 Not Found", None);
+        return;
+    }
+
+    let Some(reg) = state.get_stream(token) else {
+        write_simple_error(&mut stream, "404 Not Found", None);
+        return;
+    };
+
+    let total_len = reg.content_length;
+    let (is_partial, start, end) = if let Some(ref rh) = range_header {
+        match parse_http_range(rh, total_len) {
+            Some((s, e)) => (true, s, e),
+            None => {
+                let extra = format!("Content-Range: bytes */{}\r\n", total_len);
+                write_simple_error(&mut stream, "416 Range Not Satisfiable", Some(&extra));
+                return;
+            }
+        }
+    } else {
+        (false, 0, total_len - 1)
+    };
+
+    let content_len = end - start + 1;
+    let headers = if is_partial {
+        format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            reg.mime_type, start, end, total_len, content_len
+        )
+    } else {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            reg.mime_type, content_len
+        )
+    };
+
+    if stream.write_all(headers.as_bytes()).is_err() {
+        return;
+    }
+    let _ = stream.flush();
+    if is_head {
+        return;
+    }
+
+    let mut pos = start;
+
+    // Fast path: serve initial bytes immediately from the bounded 2-entry RAM head cache.
+    if let Some(head) = state.head_cache_get(&reg.token) {
+        let cached_len = head.len() as u64;
+        if pos < cached_len {
+            let slice_end = (end + 1).min(cached_len) as usize;
+            let slice_start = pos as usize;
+            if stream.write_all(&head[slice_start..slice_end]).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            pos = slice_end as u64;
+        }
+    }
+
+    let mut buf = [0u8; 32 * 1024];
+    let mut first_upstream = true;
+    while pos <= end {
+        let chunk_size = if first_upstream && pos == 0 {
+            FIRST_CHUNK_BYTES
+        } else {
+            NEXT_CHUNK_BYTES
+        };
+        first_upstream = false;
+        let chunk_end = pos.saturating_add(chunk_size - 1).min(end);
+        let expected = chunk_end - pos + 1;
+
+        let mut fetched_ok = false;
+        let mut retries = 0u8;
+        while retries < 2 {
+            let range_url = with_range_param(&reg.upstream_url, pos, chunk_end);
+            let resp = state
+                .client
+                .get(&range_url)
+                .header("User-Agent", &reg.user_agent)
+                .send();
+            let mut resp = match resp {
+                Ok(r) if r.status().as_u16() == 200 || r.status().as_u16() == 206 => r,
+                _ => {
+                    retries += 1;
+                    continue;
+                }
+            };
+
+            let capture_head = pos == 0
+                && retries == 0
+                && expected <= FIRST_CHUNK_BYTES
+                && (expected >= 64 * 1024 || expected == total_len);
+            let mut head_capture = if capture_head {
+                Some(Vec::with_capacity(expected as usize))
+            } else {
+                None
+            };
+
+            let mut copied: u64 = 0;
+            let mut upstream_err = false;
+            while copied < expected {
+                let want = ((expected - copied) as usize).min(buf.len());
+                match resp.read(&mut buf[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Some(ref mut cap) = head_capture {
+                            cap.extend_from_slice(&buf[..n]);
+                        }
+                        if stream.write_all(&buf[..n]).is_err() {
+                            // Client closed socket (seek/stop/skip); stop upstream work immediately.
+                            return;
+                        }
+                        copied += n as u64;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        upstream_err = true;
+                        break;
+                    }
+                }
+            }
+
+            if let Some(cap) = head_capture {
+                if !cap.is_empty() && copied == expected {
+                    state.head_cache_insert(reg.token.clone(), Arc::new(cap));
+                }
+            }
+
+            if copied > 0 {
+                pos += copied;
+                fetched_ok = true;
+                break;
+            }
+            if upstream_err {
+                retries += 1;
+            } else {
+                return;
+            }
+        }
+
+        if !fetched_ok {
+            return;
+        }
+    }
+    let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_and_invalid_http_ranges() {
+        assert_eq!(parse_http_range("bytes=0-", 1000), Some((0, 999)));
+        assert_eq!(parse_http_range("bytes=128-", 1000), Some((128, 999)));
+        assert_eq!(parse_http_range("bytes=0-16383", 1000), Some((0, 999)));
+        assert_eq!(parse_http_range("bytes=100-250", 1000), Some((100, 250)));
+        assert_eq!(parse_http_range("BYTES=10-20, 30-40", 1000), Some((10, 20)));
+        assert_eq!(parse_http_range("bytes=-200", 1000), Some((800, 999)));
+        assert_eq!(parse_http_range("bytes=-5000", 1000), Some((0, 999)));
+
+        assert_eq!(parse_http_range("bytes=-0", 1000), None);
+        assert_eq!(parse_http_range("bytes=1000-", 1000), None);
+        assert_eq!(parse_http_range("bytes=300-200", 1000), None);
+        assert_eq!(parse_http_range("items=0-10", 1000), None);
+        assert_eq!(parse_http_range("bytes=0-10", 0), None);
+    }
+
+    #[test]
+    fn rewrites_and_appends_youtube_range_param() {
+        assert_eq!(
+            with_range_param(
+                "https://rr1.googlevideo.com/videoplayback?expire=123&itag=140",
+                0,
+                262_143
+            ),
+            "https://rr1.googlevideo.com/videoplayback?expire=123&itag=140&range=0-262143"
+        );
+        assert_eq!(
+            with_range_param(
+                "https://rr1.googlevideo.com/videoplayback?expire=123&range=0-16383&itag=140",
+                262_144,
+                1_310_719
+            ),
+            "https://rr1.googlevideo.com/videoplayback?expire=123&itag=140&range=262144-1310719"
+        );
+        assert_eq!(
+            with_range_param("https://example.invalid/audio", 0, 16_383),
+            "https://example.invalid/audio?range=0-16383"
+        );
+    }
+
+    #[test]
+    fn head_cache_evicts_oldest_beyond_two_entries() {
+        let mut cache = HeadCache::default();
+        cache.insert("s1".to_string(), Arc::new(vec![1u8; 4]));
+        cache.insert("s2".to_string(), Arc::new(vec![2u8; 4]));
+        assert!(cache.get("s1").is_some());
+        assert!(cache.get("s2").is_some());
+
+        cache.insert("s3".to_string(), Arc::new(vec![3u8; 4]));
+        assert!(cache.get("s1").is_none());
+        assert_eq!(cache.get("s2").unwrap().as_slice(), &[2u8; 4]);
+        assert_eq!(cache.get("s3").unwrap().as_slice(), &[3u8; 4]);
+    }
+
+    #[test]
+    fn detects_proxyable_urls_and_extracts_tokens() {
+        assert!(is_proxyable_youtube_stream(
+            "https://rr2---sn-abc.googlevideo.com/videoplayback?itag=140",
+            Some(4_905_628)
+        ));
+        assert!(!is_proxyable_youtube_stream(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/foo.m3u8",
+            Some(4_905_628)
+        ));
+        assert!(!is_proxyable_youtube_stream(
+            "https://rr2---sn-abc.googlevideo.com/videoplayback?itag=140",
+            None
+        ));
+        assert_eq!(
+            extract_token_from_proxy_url("http://127.0.0.1:54321/stream/s7.m4a"),
+            Some("s7".to_string())
+        );
+        assert_eq!(
+            extract_token_from_proxy_url("https://rr1.googlevideo.com/videoplayback"),
+            None
+        );
+    }
+
+    #[test]
+    fn registry_evicts_oldest_beyond_cap_and_touches_active() {
+        let next_id = AtomicU64::new(1);
+        let mut reg = StreamRegistry::default();
+        for i in 0..MAX_REGISTRATIONS {
+            let (_, evicted) = reg.register(
+                &next_id,
+                format!("https://rr1.googlevideo.com/videoplayback?id={}", i),
+                1000,
+                "audio/mp4".to_string(),
+                "UA".to_string(),
+            );
+            assert!(evicted.is_none());
+        }
+        // Touch s1 so s2 becomes the oldest entry.
+        assert!(reg.get_and_touch("s1").is_some());
+
+        let (tok, evicted) = reg.register(
+            &next_id,
+            "https://rr1.googlevideo.com/videoplayback?id=new".to_string(),
+            1000,
+            "audio/mp4".to_string(),
+            "UA".to_string(),
+        );
+        assert_eq!(tok, "s17");
+        assert_eq!(evicted.as_deref(), Some("s2"));
+        assert!(reg.contains("s1"));
+        assert!(!reg.contains("s2"));
+        assert!(reg.contains("s17"));
+    }
+}
