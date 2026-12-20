@@ -23,3 +23,9 @@ libs/bass/
 libs/lua/
 libs/hrtfs/
 libs/locale/
+rust/target/
+rust/libs/
+rust/dist/
+rust/youtube_player_settings.json
+rust/playlists.json
+rust/data/

@@ -1,0 +1,238 @@
+use std::path::PathBuf;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, HFONT, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE,
+    FW_NORMAL, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, LoadIconW, MessageBoxW, SendMessageW,
+    SetWindowTextW, IDI_APPLICATION, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
+    WM_USER,
+};
+
+pub const WM_APP_EVENT: u32 = WM_USER + 100;
+pub const WM_TRAY_ICON: u32 = WM_USER + 101;
+pub const TRAY_ICON_ID: u32 = 1;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn create_ui_font() -> HFONT {
+    let face = wide("Segoe UI");
+    unsafe {
+        CreateFontW(
+            -15,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            PCWSTR(face.as_ptr()),
+        )
+    }
+}
+
+pub fn apply_font(hwnd: HWND, font: HFONT) {
+    unsafe {
+        SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    }
+}
+
+pub fn create_control(
+    class_name: &str,
+    text: &str,
+    style: WINDOW_STYLE,
+    ex_style: WINDOW_EX_STYLE,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    parent: HWND,
+    id: isize,
+    font: HFONT,
+) -> HWND {
+    let cls = wide(class_name);
+    let txt = wide(text);
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let hwnd = CreateWindowExW(
+            ex_style,
+            PCWSTR(cls.as_ptr()),
+            PCWSTR(txt.as_ptr()),
+            style,
+            x,
+            y,
+            w,
+            h,
+            parent,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _),
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if !hwnd.0.is_null() {
+            apply_font(hwnd, font);
+        }
+        hwnd
+    }
+}
+
+pub fn set_text(hwnd: HWND, text: &str) {
+    let w = wide(text);
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(w.as_ptr()));
+    }
+}
+
+pub fn get_text(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..copied as usize])
+    }
+}
+
+pub fn listbox_clear(hwnd: HWND) {
+    unsafe {
+        SendMessageW(hwnd, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn listbox_add(hwnd: HWND, text: &str) {
+    let w = wide(text);
+    unsafe {
+        SendMessageW(hwnd, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+    }
+}
+
+pub fn listbox_get_sel(hwnd: HWND) -> Option<usize> {
+    let idx = unsafe { SendMessageW(hwnd, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+    if idx >= 0 {
+        Some(idx as usize)
+    } else {
+        None
+    }
+}
+
+pub fn listbox_set_sel(hwnd: HWND, idx: usize) {
+    unsafe {
+        SendMessageW(hwnd, LB_SETCURSEL, WPARAM(idx), LPARAM(0));
+    }
+}
+
+pub fn show_info(parent: HWND, title: &str, msg: &str) {
+    let t = wide(title);
+    let m = wide(msg);
+    unsafe {
+        MessageBoxW(parent, PCWSTR(m.as_ptr()), PCWSTR(t.as_ptr()), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+pub fn show_error(parent: HWND, title: &str, msg: &str) {
+    let t = wide(title);
+    let m = wide(msg);
+    unsafe {
+        MessageBoxW(parent, PCWSTR(m.as_ptr()), PCWSTR(t.as_ptr()), MB_OK | MB_ICONERROR);
+    }
+}
+
+pub fn open_file_dialog(parent: HWND, title: &str, filter: &str) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 1024];
+    let title_w = wide(title);
+    let filter_w: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: parent,
+        lpstrFilter: PCWSTR(filter_w.as_ptr()),
+        lpstrFile: windows::core::PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title_w.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
+}
+
+pub fn save_file_dialog(parent: HWND, title: &str, default_name: &str, filter: &str) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 1024];
+    for (i, ch) in default_name.encode_utf16().take(1020).enumerate() {
+        file_buf[i] = ch;
+    }
+    let title_w = wide(title);
+    let filter_w: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: parent,
+        lpstrFilter: PCWSTR(filter_w.as_ptr()),
+        lpstrFile: windows::core::PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title_w.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    let ok = unsafe { GetSaveFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
+}
+
+pub fn add_or_update_tray(hwnd: HWND, tip: &str, add: bool) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        ..Default::default()
+    };
+    for (i, ch) in tip.encode_utf16().take(127).enumerate() {
+        nid.szTip[i] = ch;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
+    }
+}
+
+pub fn remove_tray(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}

@@ -1,0 +1,55 @@
+name: Build Tunevia Rust (Windows)
+
+on:
+  push:
+    branches: [rust-migration, main]
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust-build.yml"
+  pull_request:
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust-build.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Run unit tests
+        run: cargo test --verbose
+
+      - name: Build release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Stage release artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifact | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/Tunevia.exe artifact/Tunevia.exe
+          Get-FileHash artifact/Tunevia.exe -Algorithm SHA256 | Out-File artifact/Tunevia.exe.sha256
+
+      - name: Upload Tunevia.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tunevia-Rust-Windows-x64
+          path: |
+            rust/artifact/Tunevia.exe
+            rust/artifact/Tunevia.exe.sha256
+          retention-days: 30
