@@ -235,7 +235,7 @@ pub fn browse_folder_dialog(parent: HWND, title: &str) -> Option<PathBuf> {
         if pidl.is_null() {
             return None;
         }
-        let mut buf = [0u16; 1024];
+        let mut buf = [0u16; 260];
         let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
         CoTaskMemFree(Some(pidl as *const _));
         if !ok {
