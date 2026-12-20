@@ -1,7 +1,7 @@
 //! Dynamic FFI binding to bundled libvlc.dll + libvlccore.dll with PCM DSP callback support.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use libloading::Library;
@@ -184,6 +184,57 @@ pub struct VlcEngine {
 
 unsafe impl Send for VlcEngine {}
 
+fn configure_vlc_dll_search_path(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries: Vec<PathBuf> = std::env::split_paths(&existing).collect();
+    if !entries.iter().any(|p| p == dir) {
+        entries.insert(0, dir.to_path_buf());
+        if let Ok(joined) = std::env::join_paths(entries) {
+            std::env::set_var("PATH", joined);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::System::LibraryLoader::SetDllDirectoryW;
+
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = SetDllDirectoryW(PCWSTR(wide.as_ptr()));
+        }
+    }
+}
+
+fn build_vlc_init_args() -> Vec<CString> {
+    vec![
+        CString::new("--no-video-title-show").unwrap(),
+        CString::new("--quiet").unwrap(),
+        CString::new("--http-reconnect").unwrap(),
+    ]
+}
+
+fn build_media_options(is_local: bool, lossless_bypass: bool) -> Vec<CString> {
+    let mut opts = Vec::with_capacity(3);
+    if is_local {
+        opts.push(CString::new(":file-caching=500").unwrap());
+    } else {
+        opts.push(CString::new(":network-caching=1000").unwrap());
+        opts.push(CString::new(":http-reconnect").unwrap());
+    }
+    if lossless_bypass {
+        opts.push(CString::new(":audio-resampler=none").unwrap());
+    }
+    opts
+}
+
 impl VlcEngine {
     pub fn init(dsp: Arc<SpatialAudioProcessor>) -> Result<Self, String> {
         let vlc_dll = paths::get_resource_path("libs/libvlc.dll");
@@ -191,6 +242,12 @@ impl VlcEngine {
         if plugins_dir.is_dir() {
             paths::sync_vlc_plugins_cache(&plugins_dir);
             std::env::set_var("VLC_PLUGIN_PATH", &plugins_dir);
+        }
+
+        if let Some(vlc_dir) = vlc_dll.parent() {
+            if vlc_dll.exists() {
+                configure_vlc_dll_search_path(vlc_dir);
+            }
         }
 
         let core_path = vlc_dll
@@ -258,15 +315,7 @@ impl VlcEngine {
             }
         };
 
-        let mut c_args: Vec<CString> = vec![
-            CString::new("--no-video-title-show").unwrap(),
-            CString::new("--quiet").unwrap(),
-        ];
-        if plugins_dir.is_dir() {
-            if let Ok(s) = CString::new(format!("--plugin-path={}", plugins_dir.display())) {
-                c_args.push(s);
-            }
-        }
+        let c_args = build_vlc_init_args();
         let ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         let instance = unsafe { (api.libvlc_new)(ptrs.len() as c_int, ptrs.as_ptr()) };
         if instance.is_null() {
@@ -309,15 +358,9 @@ impl VlcEngine {
             return Err("Failed to create VLC media descriptor".to_string());
         }
 
-        let cache_opt = if is_local {
-            CString::new(":file-caching=500").unwrap()
-        } else {
-            CString::new(":network-caching=3000").unwrap()
-        };
+        let media_opts = build_media_options(is_local, lossless_bypass);
         unsafe {
-            (self.api.libvlc_media_add_option)(media, cache_opt.as_ptr());
-            if lossless_bypass {
-                let opt = CString::new(":audio-resampler=none").unwrap();
+            for opt in &media_opts {
                 (self.api.libvlc_media_add_option)(media, opt.as_ptr());
             }
         }
@@ -325,9 +368,11 @@ impl VlcEngine {
         let attach_dsp = use_dsp_pipeline && !lossless_bypass && self.pcm_bridge.is_some();
         self.set_dsp_callbacks(attach_dsp);
 
+        let vol = self.dsp.params().volume_percent.clamp(0, 100);
         unsafe {
             (self.api.libvlc_media_player_set_media)(self.player, media);
             (self.api.libvlc_media_release)(media);
+            let _ = (self.api.libvlc_audio_set_volume)(self.player, vol);
             if (self.api.libvlc_media_player_play)(self.player) != 0 {
                 return Err("VLC failed to start playback".to_string());
             }
@@ -524,5 +569,44 @@ impl Drop for VlcEngine {
             (self.api.libvlc_media_player_release)(self.player);
             (self.api.libvlc_release)(self.instance);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vlc_init_args_omit_deprecated_plugin_path_and_enable_reconnect() {
+        let args: Vec<String> = build_vlc_init_args()
+            .into_iter()
+            .map(|c| c.into_string().unwrap())
+            .collect();
+        assert!(!args.iter().any(|a| a.starts_with("--plugin-path")));
+        assert!(args.iter().any(|a| a == "--http-reconnect"));
+    }
+
+    #[test]
+    fn media_options_include_reconnect_for_network_and_resampler_for_lossless() {
+        let net: Vec<String> = build_media_options(false, false)
+            .into_iter()
+            .map(|c| c.into_string().unwrap())
+            .collect();
+        assert!(net.iter().any(|o| o == ":http-reconnect"));
+        assert!(net.iter().any(|o| o.starts_with(":network-caching=")));
+
+        let local_lossless: Vec<String> = build_media_options(true, true)
+            .into_iter()
+            .map(|c| c.into_string().unwrap())
+            .collect();
+        assert!(local_lossless.iter().any(|o| o == ":file-caching=500"));
+        assert!(local_lossless.iter().any(|o| o == ":audio-resampler=none"));
+    }
+
+    #[test]
+    fn player_state_maps_raw_codes() {
+        assert_eq!(PlayerState::from_raw(3), PlayerState::Playing);
+        assert_eq!(PlayerState::from_raw(6), PlayerState::Ended);
+        assert_eq!(PlayerState::from_raw(99), PlayerState::Error);
     }
 }

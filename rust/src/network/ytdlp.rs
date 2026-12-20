@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -45,9 +46,74 @@ pub struct CommentItem {
 const TURBOSTREAM_TTL: Duration = Duration::from_secs(15 * 60);
 
 static STREAM_CACHE: OnceLock<Mutex<HashMap<String, ResolvedStream>>> = OnceLock::new();
+static JS_RUNTIME_ARGS: OnceLock<Vec<String>> = OnceLock::new();
+static AUTO_UPDATED_YTDLP: AtomicBool = AtomicBool::new(false);
 
 fn cache() -> &'static Mutex<HashMap<String, ResolvedStream>> {
     STREAM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Detects installed JS runtimes (deno, node, bun, quickjs) for yt-dlp EJS challenge solving.
+fn js_runtime_args() -> &'static [String] {
+    JS_RUNTIME_ARGS.get_or_init(|| {
+        let mut args = Vec::new();
+        #[cfg(windows)]
+        let runtimes: &[(&str, &[&str])] = &[
+            ("deno", &["deno.exe"]),
+            ("node", &["node.exe"]),
+            ("bun", &["bun.exe"]),
+            ("quickjs", &["qjs.exe", "quickjs.exe"]),
+        ];
+        #[cfg(not(windows))]
+        let runtimes: &[(&str, &[&str])] = &[
+            ("deno", &["deno"]),
+            ("node", &["node"]),
+            ("bun", &["bun"]),
+            ("quickjs", &["qjs", "quickjs"]),
+        ];
+
+        for (runtime, candidates) in runtimes {
+            if let Some(path) = find_in_path(candidates) {
+                args.push("--js-runtimes".to_string());
+                args.push(format!("{}:{}", runtime, path.display()));
+            }
+        }
+        if !args.is_empty() {
+            args.push("--remote-components".to_string());
+            args.push("ejs:github".to_string());
+        }
+        args
+    })
+}
+
+fn replace_file_atomic(tmp: &Path, dest: &Path) -> Result<(), String> {
+    if dest.exists() {
+        let backup = dest.with_extension("exe.old");
+        let _ = fs::remove_file(&backup);
+        if fs::rename(dest, &backup).is_ok() {
+            if let Err(e) = fs::rename(tmp, dest) {
+                let _ = fs::rename(&backup, dest);
+                return Err(e.to_string());
+            }
+            let _ = fs::remove_file(&backup);
+            return Ok(());
+        }
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(tmp, dest).map_err(|e| e.to_string())
 }
 
 pub fn find_yt_dlp_exe() -> Option<PathBuf> {
@@ -122,61 +188,55 @@ pub fn ensure_or_update_yt_dlp(force_update: bool) -> Result<PathBuf, String> {
     }
     file.flush().map_err(|e| e.to_string())?;
     drop(file);
-    fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+    replace_file_atomic(&tmp, &dest)?;
     Ok(dest)
 }
 
-pub fn resolve_stream(
-    url: &str,
-    cookies: Option<&Path>,
-    prefer_high_bitrate: bool,
-    video_mode: bool,
-) -> Result<ResolvedStream, String> {
-    let cache_key = format!("{}|{}|{}", url, prefer_high_bitrate, video_mode);
-    if let Ok(guard) = cache().lock() {
-        if let Some(hit) = guard.get(&cache_key) {
-            if hit.fetched_at.elapsed() < TURBOSTREAM_TTL {
-                return Ok(hit.clone());
-            }
-        }
+/// Checks that an HTTP(S) stream URL accepts VLC's open-ended Range request
+/// (catching clients such as ANDROID_VR that return HTTP 403 Forbidden to VLC).
+fn probe_stream_url(url: &str) -> bool {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return true;
     }
-
-    let exe = ensure_or_update_yt_dlp(false)?;
-    let fmt = if video_mode {
-        "best[ext=mp4]/best"
-    } else if prefer_high_bitrate {
-        "bestaudio[abr>=128]/bestaudio/best"
-    } else {
-        "bestaudio[abr<=96]/bestaudio/best"
+    let Ok(client) = Client::builder()
+        .timeout(Duration::from_secs(6))
+        .user_agent("VLC/3.0.21 LibVLC/3.0.21")
+        .build()
+    else {
+        return true;
     };
-
-    let mut cmd = Command::new(&exe);
-    cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings", "-f", fmt]);
-    if let Some(c) = cookies {
-        cmd.arg("--cookies").arg(c);
+    match client.get(url).header("Range", "bytes=0-").send() {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            code != 401 && code != 403 && code != 404 && code != 410
+        }
+        Err(_) => true,
     }
-    cmd.arg(url);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+}
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to start yt-dlp: {}", e))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("yt-dlp error: {}", err.lines().last().unwrap_or("unknown error")));
-    }
+fn has_audio_codec(fmt: &Value) -> bool {
+    fmt.get("acodec")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.is_empty() && s != "none")
+        .unwrap_or(false)
+}
 
-    let val: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("Failed to parse yt-dlp metadata: {}", e))?;
-
+fn parse_resolved_stream(val: &Value, video_mode: bool) -> Result<ResolvedStream, String> {
     let stream_url = val
         .get("url")
         .and_then(|v| v.as_str())
         .or_else(|| {
             val.get("requested_formats")
                 .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
+                .and_then(|arr| {
+                    if !video_mode {
+                        arr.iter()
+                            .find(|f| has_audio_codec(f) && f.get("url").and_then(|u| u.as_str()).is_some())
+                            .or_else(|| arr.first())
+                    } else {
+                        arr.first()
+                    }
+                })
                 .and_then(|f| f.get("url"))
                 .and_then(|u| u.as_str())
         })
@@ -219,22 +279,131 @@ pub fn resolve_stream(
         })
         .unwrap_or_default();
 
-    let resolved = ResolvedStream {
+    Ok(ResolvedStream {
         stream_url,
         title,
         uploader,
         duration_secs,
         chapters,
         fetched_at: Instant::now(),
-    };
+    })
+}
 
+fn run_yt_dlp_resolve(
+    exe: &Path,
+    url: &str,
+    fmt: &str,
+    cookies: Option<&Path>,
+    extractor_args: Option<&str>,
+    video_mode: bool,
+) -> Result<ResolvedStream, String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings", "-f", fmt]);
+    cmd.args(js_runtime_args());
+    if let Some(ea) = extractor_args {
+        cmd.arg("--extractor-args").arg(ea);
+    }
+    if let Some(c) = cookies {
+        cmd.arg("--cookies").arg(c);
+    }
+    cmd.arg(url);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to start yt-dlp: {}", e))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("yt-dlp error: {}", err.lines().last().unwrap_or("unknown error")));
+    }
+
+    let val: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Failed to parse yt-dlp metadata: {}", e))?;
+    parse_resolved_stream(&val, video_mode)
+}
+
+fn cache_resolved(cache_key: String, resolved: &ResolvedStream) {
     if let Ok(mut guard) = cache().lock() {
         if guard.len() > 40 {
             guard.retain(|_, v| v.fetched_at.elapsed() < TURBOSTREAM_TTL);
         }
         guard.insert(cache_key, resolved.clone());
     }
-    Ok(resolved)
+}
+
+pub fn resolve_stream(
+    url: &str,
+    cookies: Option<&Path>,
+    prefer_high_bitrate: bool,
+    video_mode: bool,
+) -> Result<ResolvedStream, String> {
+    let cache_key = format!("{}|{}|{}", url, prefer_high_bitrate, video_mode);
+    if let Ok(guard) = cache().lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            if hit.fetched_at.elapsed() < TURBOSTREAM_TTL {
+                return Ok(hit.clone());
+            }
+        }
+    }
+
+    let exe = ensure_or_update_yt_dlp(false)?;
+    let fmt = if video_mode {
+        "best[ext=mp4]/best"
+    } else if prefer_high_bitrate {
+        "bestaudio[abr>=128]/bestaudio/best"
+    } else {
+        "bestaudio[abr<=96]/bestaudio/best"
+    };
+    let fallback_fmt = if video_mode {
+        "best[ext=mp4]/best"
+    } else {
+        "bestaudio/best"
+    };
+
+    let attempts: [(&str, Option<&Path>, Option<&str>); 3] = [
+        (fmt, cookies, None),
+        (
+            fallback_fmt,
+            None,
+            Some("youtube:player_client=android,tv_simply,web_embedded"),
+        ),
+        (
+            fallback_fmt,
+            cookies,
+            Some("youtube:player_client=web,web_safari,mweb"),
+        ),
+    ];
+
+    let mut last_err = None;
+    for (attempt_fmt, attempt_cookies, attempt_ea) in attempts {
+        match run_yt_dlp_resolve(&exe, url, attempt_fmt, attempt_cookies, attempt_ea, video_mode) {
+            Ok(resolved) => {
+                if probe_stream_url(&resolved.stream_url) {
+                    cache_resolved(cache_key, &resolved);
+                    return Ok(resolved);
+                }
+                last_err = Some("Stream URL rejected HTTP playback (403 Forbidden)".to_string());
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    // If an outdated yt-dlp binary failed or returned only 403 streams, download latest once and retry.
+    if !AUTO_UPDATED_YTDLP.swap(true, Ordering::SeqCst) {
+        if let Ok(fresh_exe) = ensure_or_update_yt_dlp(true) {
+            if let Ok(resolved) = run_yt_dlp_resolve(&fresh_exe, url, fmt, cookies, None, video_mode) {
+                if probe_stream_url(&resolved.stream_url) {
+                    cache_resolved(cache_key, &resolved);
+                    return Ok(resolved);
+                }
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "Could not resolve a playable stream URL.".to_string()))
 }
 
 pub fn prebuffer_async(url: String, cookies: Option<PathBuf>, prefer_high_bitrate: bool) {
@@ -266,6 +435,7 @@ pub fn download_audio(
         "-o",
     ])
     .arg(template);
+    cmd.args(js_runtime_args());
 
     if let Some(ff) = find_ffmpeg_exe() {
         if let Some(ff_dir) = ff.parent() {
@@ -328,6 +498,7 @@ pub fn fetch_comments(url: &str, limit: usize, cookies: Option<&Path>) -> Result
         "--extractor-args",
         &format!("youtube:max_comments={},all,0,0", limit.clamp(5, 200)),
     ]);
+    cmd.args(js_runtime_args());
     if let Some(c) = cookies {
         cmd.arg("--cookies").arg(c);
     }
@@ -363,4 +534,62 @@ pub fn fetch_comments(url: &str, limit: usize, cookies: Option<&Path>) -> Result
         })
         .unwrap_or_default();
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_resolved_stream_prefers_audio_in_requested_formats() {
+        let val = json!({
+            "title": "Demo Track",
+            "uploader": "Demo Artist",
+            "duration": 185.4,
+            "requested_formats": [
+                {"url": "https://example.invalid/video.mp4", "acodec": "none", "vcodec": "avc1"},
+                {"url": "https://example.invalid/audio.webm", "acodec": "opus", "vcodec": "none"}
+            ],
+            "chapters": [
+                {"title": "Intro", "start_time": 0.0, "end_time": 12.5}
+            ]
+        });
+        let audio = parse_resolved_stream(&val, false).expect("should parse audio");
+        assert_eq!(audio.stream_url, "https://example.invalid/audio.webm");
+        assert_eq!(audio.title, "Demo Track");
+        assert_eq!(audio.uploader, "Demo Artist");
+        assert_eq!(audio.duration_secs, 185);
+        assert_eq!(audio.chapters.len(), 1);
+        assert_eq!(audio.chapters[0].end_ms, 12_500);
+
+        let video = parse_resolved_stream(&val, true).expect("should parse video");
+        assert_eq!(video.stream_url, "https://example.invalid/video.mp4");
+    }
+
+    #[test]
+    fn humanize_progress_formats_download_and_extract() {
+        assert_eq!(
+            humanize_progress_line("[download]  42.5% of 3.20MiB at 1.2MiB/s"),
+            Some("Downloading, 42.5% complete".to_string())
+        );
+        assert_eq!(
+            humanize_progress_line("[ExtractAudio] Destination: song.mp3"),
+            Some("Converting audio format, please wait.".to_string())
+        );
+        assert_eq!(humanize_progress_line("random line"), None);
+    }
+
+    #[test]
+    fn replace_file_atomic_overwrites_existing_dest() {
+        let dir = std::env::temp_dir().join(format!("tunevia_ytdlp_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let dest = dir.join("yt-dlp.exe");
+        let tmp = dir.join("yt-dlp.exe.tmp");
+        fs::write(&dest, b"old").unwrap();
+        fs::write(&tmp, b"new").unwrap();
+        replace_file_atomic(&tmp, &dest).expect("replace should succeed");
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

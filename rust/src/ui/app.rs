@@ -8,34 +8,38 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use rand::Rng;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, HBRUSH, HDC, HFONT, SetBkColor, SetTextColor,
+    ClientToScreen, CreateSolidBrush, DeleteObject, FillRect, InvalidateRect, ScreenToClient,
+    SetBkColor, SetTextColor, UpdateWindow, HBRUSH, HDC, HFONT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, NMHDR, TBM_SETPOS,
-    TBM_SETRANGEMAX, TBM_SETRANGEMIN, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW,
-    TCM_SETCURSEL, TCN_SELCHANGE,
+    InitCommonControlsEx, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, NMHDR, TBM_SETPOS, TCIF_TEXT,
+    TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT,
-    MOD_SHIFT,
+    MOD_SHIFT, VK_RETURN,
 };
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateAcceleratorTableW, CreateMenu, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyAcceleratorTable, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, GetWindowRect, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW,
-    LoadIconW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetMenu, SetTimer, SetWindowPos, ShowWindow, TranslateAcceleratorW, TranslateMessage,
-    ACCEL, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW,
-    CS_VREDRAW, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, FCONTROL, FSHIFT, FVIRTKEY, HACCEL,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, LBS_NOTIFY, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MSG, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_HOTKEY, WM_HSCROLL, WM_LBUTTONDBLCLK, WM_NOTIFY, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_BORDER, WS_CHILD, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    DefWindowProcW, DestroyAcceleratorTable, DestroyMenu, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetDlgCtrlID, GetMessageW, GetParent, GetWindowRect, IsDialogMessageW,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetMenu, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateAcceleratorW, TranslateMessage, ACCEL, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
+    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST,
+    CS_HREDRAW, CS_VREDRAW, DLGC_WANTMESSAGE, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, FCONTROL,
+    FSHIFT, FVIRTKEY, HACCEL, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
+    LBN_DBLCLK, LBN_SELCHANGE, LBS_NOTIFY, LB_GETITEMRECT, LB_ITEMFROMPOINT, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+    SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_HOTKEY, WM_HSCROLL,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_NOTIFY, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSW, WS_BORDER,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
     WS_VSCROLL,
 };
 
@@ -45,9 +49,11 @@ use super::dialogs::{
 };
 use super::state::{AppState, DownloadTask, SharedState, UiEvent};
 use super::win32_helpers::{
-    add_or_update_tray, create_control, create_ui_font, get_text, listbox_add, listbox_clear,
-    listbox_get_sel, listbox_set_sel, open_file_dialog, remove_tray, save_file_dialog, set_text,
-    show_error, show_info, wide, TBM_GETPOS, WM_APP_EVENT, WM_TRAY_ICON,
+    add_or_update_tray, browse_folder_dialog, checkbox_get, checkbox_set, combobox_add,
+    combobox_get_sel, combobox_set_sel, create_control, create_ui_font, get_text, listbox_add,
+    listbox_clear, listbox_get_sel, listbox_set_sel, open_file_dialog, remove_tray,
+    save_file_dialog, set_text, show_error, show_info, trackbar_get_pos, trackbar_set_pos,
+    trackbar_setup, wide, TBM_GETPOS, WM_APP_EVENT, WM_TRAY_ICON,
 };
 use crate::audio::sound_fx;
 use crate::audio::vlc::{PlayerState, VlcEngine};
@@ -110,7 +116,50 @@ const CMD_CHECK_UPDATES: usize = 1040;
 const CMD_UPDATE_YTDLP: usize = 1041;
 const CMD_SHOW_SHORTCUTS: usize = 1042;
 const CMD_SHOW_ABOUT: usize = 1043;
+const CMD_SHOW_README: usize = 1044;
+const CMD_SHOW_CHANGELOG: usize = 1045;
 const CMD_TAB_BASE: usize = 1100; // 1100..1109 for Ctrl+1..Ctrl+0
+
+const SEEK_INTERVAL_OPTIONS: &[(&str, i32)] = &[
+    ("3 Seconds", 3),
+    ("5 Seconds", 5),
+    ("10 Seconds", 10),
+    ("15 Seconds", 15),
+    ("30 Seconds", 30),
+    ("1 Minute", 60),
+    ("5 Minutes", 300),
+    ("10 Minutes", 600),
+    ("15 Minutes", 900),
+    ("30 Minutes", 1800),
+    ("1 Hour", 3600),
+];
+
+const PLAYBACK_RATE_OPTIONS: &[(&str, f32)] = &[
+    ("0.5x", 0.5),
+    ("0.75x", 0.75),
+    ("1.0x", 1.0),
+    ("1.25x", 1.25),
+    ("1.5x", 1.5),
+    ("1.75x", 1.75),
+    ("2.0x", 2.0),
+];
+
+const COMMENT_LIMIT_OPTIONS: &[usize] = &[20, 50, 100, 200];
+
+const SETTINGS_FEATURE_ITEMS: &[(&str, &str)] = &[
+    (features::FEATURE_DISCOVER, "Discovery Tab"),
+    (features::FEATURE_RADAR, "Radar Tab"),
+    (features::FEATURE_HISTORY, "History Tab"),
+    (features::FEATURE_FAVORITES, "Favorites Tab"),
+    (features::FEATURE_LYRICS_SEARCH, "Lyrics Tab"),
+    (features::FEATURE_STATS, "Listening Stats Tab"),
+    (features::FEATURE_DOWNLOADER, "YouTube Downloader"),
+    (features::FEATURE_GLOBAL_HOTKEYS, "Global Hotkeys"),
+    (features::FEATURE_SYSTEM_TRAY, "System Tray"),
+    (features::FEATURE_CLIPBOARD_DETECTION, "Clipboard URL Detection"),
+    (features::FEATURE_SPONSORBLOCK, "SponsorBlock Auto-Skip"),
+    (features::FEATURE_VIDEO_PLAYER, "Video Player Window"),
+];
 
 // Control IDs
 const IDC_TAB: isize = 2000;
@@ -128,6 +177,7 @@ const IDC_YT_COMMENTS_BTN: isize = 2020;
 const IDC_YT_MORE_BTN: isize = 2021;
 const IDC_YT_RELATED: isize = 2022;
 const IDC_YT_PLAY_REL_BTN: isize = 2023;
+const IDC_YT_DOWNLOADER_BTN: isize = 2024;
 
 const IDC_DISC_CHARTS_BTN: isize = 2030;
 const IDC_DISC_NEW_BTN: isize = 2031;
@@ -180,6 +230,7 @@ const IDC_LYR_SAVE: isize = 2095;
 const IDC_STATS_REFRESH: isize = 2100;
 const IDC_STATS_TEXT: isize = 2101;
 
+const IDC_SET_SIDEBAR: isize = 2109;
 const IDC_SET_LANG: isize = 2110;
 const IDC_SET_THEME: isize = 2111;
 const IDC_SET_VERBOSITY: isize = 2112;
@@ -193,13 +244,45 @@ const IDC_SET_TRAY: isize = 2119;
 const IDC_SET_TOP: isize = 2120;
 const IDC_SET_CLIPBOARD: isize = 2121;
 const IDC_SET_SAVE: isize = 2122;
+const IDC_SET_SEARCH_MODE: isize = 2123;
+const IDC_SET_PREF_AUDIO_LANG: isize = 2124;
+const IDC_SET_COMMENT_LIMIT: isize = 2125;
+const IDC_SET_AUTO_UPDATES: isize = 2126;
+const IDC_SET_SEARCH_SUGGEST: isize = 2127;
+const IDC_SET_SEEK_INTERVAL: isize = 2128;
+const IDC_SET_VOLUME: isize = 2129;
+const IDC_SET_PLAYBACK_RATE: isize = 2140;
+const IDC_SET_AUTOPLAY: isize = 2141;
+const IDC_SET_HIGH_BITRATE: isize = 2142;
+const IDC_SET_SPATIAL: isize = 2143;
+const IDC_SET_EQ: isize = 2144;
+const IDC_SET_LOSSLESS: isize = 2145;
+const IDC_SET_MONO: isize = 2146;
+const IDC_SET_NORMALIZE: isize = 2147;
+const IDC_SET_VOCAL: isize = 2148;
+const IDC_SET_NIGHT: isize = 2149;
+const IDC_SET_BASS: isize = 2150;
+const IDC_SET_OPEN_EQ: isize = 2151;
+const IDC_SET_OPEN_SPATIAL: isize = 2152;
+const IDC_SET_PLAYER_SHORTCUTS: isize = 2153;
+const IDC_SET_SFX_VOL: isize = 2154;
+const IDC_SET_SFX_TEST: isize = 2155;
+const IDC_SET_DL_DIR: isize = 2156;
+const IDC_SET_DL_DIR_BROWSE: isize = 2157;
+const IDC_SET_COOKIES_PATH: isize = 2158;
+const IDC_SET_COOKIES_BROWSE: isize = 2159;
+const IDC_SET_COOKIES_CLEAR: isize = 2160;
+const IDC_SET_OPEN_DOWNLOADER: isize = 2161;
+const IDC_SET_UPDATE_YTDLP: isize = 2162;
+const IDC_SET_FEAT_BASE: isize = 2200; // 2200..2219
 
 const IDC_HELP_SHORTCUTS: isize = 2130;
 const IDC_HELP_README: isize = 2131;
 const IDC_HELP_UPDATES: isize = 2132;
-const IDC_HELP_YTDLP: isize = 2133;
+const IDC_HELP_CHANGELOG: isize = 2133;
 const IDC_HELP_ABOUT: isize = 2134;
-const IDC_HELP_DOWNLOADER: isize = 2135;
+const IDC_HELP_TEXT: isize = 2135;
+const IDC_HELP_COPY: isize = 2136;
 
 struct MainUi {
     hwnd: HWND,
@@ -235,6 +318,7 @@ struct MainUi {
     pl_title: HWND,
     pl_time: HWND,
     pl_seek: HWND,
+    pl_play_pause: HWND,
     pl_vol: HWND,
     pl_rate: HWND,
     pl_device: HWND,
@@ -254,19 +338,52 @@ struct MainUi {
     // Stats tab
     stats_text: HWND,
 
-    // Settings tab
+    // Settings tab (category sidebar + 7 pages)
+    set_sidebar: HWND,
+    set_pages: Vec<HWND>,
+    set_page_first_ctrl: Vec<HWND>,
+    set_active_page: Cell<usize>,
     set_lang: HWND,
     set_theme: HWND,
-    set_verbosity: HWND,
-    set_dl_fmt: HWND,
-    set_ducking: HWND,
-    set_sponsorblock: HWND,
-    set_sfx: HWND,
+    set_search_mode: HWND,
+    set_pref_audio_lang: HWND,
+    set_comment_limit: HWND,
+    set_top: HWND,
+    set_tray: HWND,
+    set_clipboard: HWND,
+    set_auto_updates: HWND,
+    set_search_suggestions: HWND,
+    set_seek_interval: HWND,
+    set_volume: HWND,
+    set_volume_lbl: HWND,
+    set_playback_rate: HWND,
+    set_autoplay: HWND,
     set_auto_lyrics: HWND,
     set_remember_pos: HWND,
-    set_tray: HWND,
-    set_top: HWND,
-    set_clipboard: HWND,
+    set_sponsorblock: HWND,
+    set_high_bitrate: HWND,
+    set_spatial: HWND,
+    set_eq: HWND,
+    set_lossless: HWND,
+    set_mono: HWND,
+    set_normalize: HWND,
+    set_vocal: HWND,
+    set_night: HWND,
+    set_bass: HWND,
+    set_bass_lbl: HWND,
+    set_verbosity: HWND,
+    set_ducking: HWND,
+    set_player_shortcuts: HWND,
+    set_sfx: HWND,
+    set_sfx_vol: HWND,
+    set_sfx_vol_lbl: HWND,
+    set_feat_checks: Vec<(&'static str, HWND)>,
+    set_dl_dir: HWND,
+    set_dl_fmt: HWND,
+    set_cookies_path: HWND,
+
+    // Help tab
+    help_text: HWND,
 }
 
 thread_local! {
@@ -318,6 +435,7 @@ pub fn run_app() -> Result<(), String> {
     unsafe {
         RegisterClassW(&wc);
     }
+    ensure_tab_panel_class();
 
     let title = format!("{} v{} - {}", APP_NAME, APP_VERSION, APP_AUTHOR);
     let title_w = wide(&title);
@@ -412,6 +530,21 @@ pub fn run_app() -> Result<(), String> {
         SetTimer(hwnd, TIMER_CLIPBOARD_ID, 2000, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
+    if let Some(ui_rc) = current_ui() {
+        ui_rc.on_resize();
+        if let Some(&first_panel) = ui_rc.tab_panels.first() {
+            unsafe {
+                let _ = SetWindowPos(first_panel, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                let _ = InvalidateRect(first_panel, None, true);
+                let _ = UpdateWindow(first_panel);
+            }
+        }
+        if !ui_rc.yt_query.0.is_null() {
+            unsafe {
+                let _ = SetFocus(ui_rc.yt_query);
+            }
+        }
+    }
 
     let accel = create_accelerators();
     let mut msg = MSG::default();
@@ -504,7 +637,6 @@ fn build_menus(hwnd: HWND) {
         let m_file = CreatePopupMenu().unwrap();
         let _ = AppendMenuW(m_file, MF_STRING, CMD_OPEN_LOCAL, PCWSTR(wide(&t("Open Local / Lossless Audio...\tCtrl+O")).as_ptr()));
         let _ = AppendMenuW(m_file, MF_STRING, CMD_COMMAND_PALETTE, PCWSTR(wide(&t("Command Palette...\tCtrl+K")).as_ptr()));
-        let _ = AppendMenuW(m_file, MF_STRING, CMD_OPEN_DOWNLOADER, PCWSTR(wide(&t("Downloader...\tCtrl+D")).as_ptr()));
         let _ = AppendMenuW(m_file, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(m_file, MF_STRING, CMD_EXIT, PCWSTR(wide(&t("Exit\tAlt+F4")).as_ptr()));
         let _ = AppendMenuW(bar, MF_POPUP, m_file.0 as usize, PCWSTR(wide(&t("&File")).as_ptr()));
@@ -540,10 +672,16 @@ fn build_menus(hwnd: HWND) {
         let _ = AppendMenuW(m_audio, MF_STRING, CMD_TOGGLE_DUCKING, PCWSTR(wide(&t("Toggle NVDA Audio Ducking\tCtrl+Shift+D")).as_ptr()));
         let _ = AppendMenuW(bar, MF_POPUP, m_audio.0 as usize, PCWSTR(wide(&t("&Audio")).as_ptr()));
 
+        let m_tools = CreatePopupMenu().unwrap();
+        let _ = AppendMenuW(m_tools, MF_STRING, CMD_OPEN_DOWNLOADER, PCWSTR(wide(&t("YouTube Downloader...\tCtrl+D")).as_ptr()));
+        let _ = AppendMenuW(m_tools, MF_STRING, CMD_UPDATE_YTDLP, PCWSTR(wide(&t("Update yt-dlp Component")).as_ptr()));
+        let _ = AppendMenuW(bar, MF_POPUP, m_tools.0 as usize, PCWSTR(wide(&t("&Tools")).as_ptr()));
+
         let m_help = CreatePopupMenu().unwrap();
+        let _ = AppendMenuW(m_help, MF_STRING, CMD_SHOW_README, PCWSTR(wide(&t("User Guide (Readme)")).as_ptr()));
+        let _ = AppendMenuW(m_help, MF_STRING, CMD_SHOW_CHANGELOG, PCWSTR(wide(&t("What's New / Changelog")).as_ptr()));
         let _ = AppendMenuW(m_help, MF_STRING, CMD_SHOW_SHORTCUTS, PCWSTR(wide(&t("Keyboard Shortcuts")).as_ptr()));
-        let _ = AppendMenuW(m_help, MF_STRING, CMD_CHECK_UPDATES, PCWSTR(wide(&t("Check for Updates")).as_ptr()));
-        let _ = AppendMenuW(m_help, MF_STRING, CMD_UPDATE_YTDLP, PCWSTR(wide(&t("Update yt-dlp Component")).as_ptr()));
+        let _ = AppendMenuW(m_help, MF_STRING, CMD_CHECK_UPDATES, PCWSTR(wide(&t("Check for Updates...")).as_ptr()));
         let _ = AppendMenuW(m_help, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(m_help, MF_STRING, CMD_SHOW_ABOUT, PCWSTR(wide(&t("About Tunevia")).as_ptr()));
         let _ = AppendMenuW(bar, MF_POPUP, m_help.0 as usize, PCWSTR(wide(&t("&Help")).as_ptr()));
@@ -552,13 +690,182 @@ fn build_menus(hwnd: HWND) {
     }
 }
 
+const TAB_PANEL_CLASS: &str = "TuneviaTabPanel";
+
+fn ensure_tab_panel_class() {
+    let cls = wide(TAB_PANEL_CLASS);
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(panel_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH(6 as *mut _),
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    }
+}
+
+unsafe extern "system" fn panel_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND
+        | WM_HSCROLL
+        | WM_VSCROLL
+        | WM_NOTIFY
+        | WM_CONTEXTMENU
+        | WM_CTLCOLORSTATIC
+        | WM_CTLCOLOREDIT
+        | WM_CTLCOLORLISTBOX
+        | WM_CTLCOLORBTN => {
+            if let Ok(parent) = GetParent(hwnd) {
+                if !parent.0.is_null() {
+                    return SendMessageW(parent, msg, wparam, lparam);
+                }
+            }
+        }
+        WM_ERASEBKGND => {
+            if let Some(ui) = current_ui() {
+                let hdc = HDC(wparam.0 as *mut _);
+                let mut rc = RECT::default();
+                if GetClientRect(hwnd, &mut rc).is_ok() {
+                    let brush = if ui.is_dark.get() { ui.dark_bg } else { ui.light_bg };
+                    FillRect(hdc, &rc, brush);
+                    return LRESULT(1);
+                }
+            }
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn track_listbox_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_GETDLGCODE => {
+            if wparam.0 == VK_RETURN.0 as usize {
+                return LRESULT(DLGC_WANTMESSAGE as isize);
+            }
+            if lparam.0 != 0 {
+                let m = &*(lparam.0 as *const MSG);
+                if m.message == WM_KEYDOWN && m.wParam.0 == VK_RETURN.0 as usize {
+                    return LRESULT(DLGC_WANTMESSAGE as isize);
+                }
+            }
+        }
+        WM_KEYDOWN if wparam.0 == VK_RETURN.0 as usize => {
+            let id = GetDlgCtrlID(hwnd) as usize;
+            if let Ok(parent) = GetParent(hwnd) {
+                if !parent.0.is_null() {
+                    let wp = WPARAM(((LBN_DBLCLK as usize) << 16) | (id & 0xFFFF));
+                    SendMessageW(parent, WM_COMMAND, wp, LPARAM(hwnd.0 as isize));
+                    return LRESULT(0);
+                }
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn enter_action_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_GETDLGCODE => {
+            if wparam.0 == VK_RETURN.0 as usize {
+                return LRESULT(DLGC_WANTMESSAGE as isize);
+            }
+            if lparam.0 != 0 {
+                let m = &*(lparam.0 as *const MSG);
+                if m.message == WM_KEYDOWN && m.wParam.0 == VK_RETURN.0 as usize {
+                    return LRESULT(DLGC_WANTMESSAGE as isize);
+                }
+            }
+        }
+        WM_KEYDOWN if wparam.0 == VK_RETURN.0 as usize => {
+            if let Some(ui) = current_ui() {
+                match uid {
+                    1 => ui.start_search(false),
+                    2 => {
+                        let title = get_text(ui.lyr_title);
+                        let artist = get_text(ui.lyr_artist);
+                        ui.start_lyrics_search(title, artist);
+                    }
+                    3 => ui.focus_active_settings_page(),
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+fn subclass_track_listbox(hwnd: HWND) {
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = SetWindowSubclass(hwnd, Some(track_listbox_subclass_proc), 1, 0);
+        }
+    }
+}
+
+fn subclass_enter_action(hwnd: HWND, uid: usize) {
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = SetWindowSubclass(hwnd, Some(enter_action_subclass_proc), uid, 0);
+        }
+    }
+}
+
 fn make_panel(parent: HWND, font: HFONT, visible: bool) -> HWND {
     let style = if visible {
-        WS_CHILD | WS_VISIBLE
+        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN
     } else {
-        WS_CHILD
+        WS_CHILD | WS_CLIPCHILDREN
     };
-    create_control("STATIC", "", style, WS_EX_CONTROLPARENT, 12, 42, 860, 560, parent, 0, font)
+    create_control(
+        TAB_PANEL_CLASS,
+        "",
+        style,
+        WS_EX_CONTROLPARENT,
+        14,
+        40,
+        860,
+        560,
+        parent,
+        0,
+        font,
+    )
+}
+
+fn make_sub_panel(parent: HWND, font: HFONT, visible: bool, x: i32, y: i32, w: i32, h: i32) -> HWND {
+    let style = if visible {
+        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN
+    } else {
+        WS_CHILD | WS_CLIPCHILDREN
+    };
+    create_control(TAB_PANEL_CLASS, "", style, WS_EX_CONTROLPARENT, x, y, w, h, parent, 0, font)
 }
 
 fn build_ui(
@@ -586,7 +893,14 @@ fn build_ui(
     );
 
     for (idx, key) in tab_keys.iter().enumerate() {
-        let mut label = wide(&t(tab_display_name(key)));
+        let hint = if idx < 9 {
+            format!(" (Ctrl+{})", idx + 1)
+        } else if idx == 9 {
+            " (Ctrl+0)".to_string()
+        } else {
+            String::new()
+        };
+        let mut label = wide(&format!("{}{}", t(tab_display_name(key)), hint));
         let item = TCITEMW {
             mask: TCIF_TEXT,
             pszText: windows::core::PWSTR(label.as_mut_ptr()),
@@ -630,6 +944,7 @@ fn build_ui(
     let mut pl_title = HWND::default();
     let mut pl_time = HWND::default();
     let mut pl_seek = HWND::default();
+    let mut pl_play_pause = HWND::default();
     let mut pl_vol = HWND::default();
     let mut pl_rate = HWND::default();
     let mut pl_device = HWND::default();
@@ -642,18 +957,49 @@ fn build_ui(
     let mut lyr_text = HWND::default();
     let mut stats_text = HWND::default();
 
+    let mut set_sidebar = HWND::default();
+    let mut set_pages: Vec<HWND> = Vec::new();
+    let mut set_page_first_ctrl: Vec<HWND> = Vec::new();
     let mut set_lang = HWND::default();
     let mut set_theme = HWND::default();
-    let mut set_verbosity = HWND::default();
-    let mut set_dl_fmt = HWND::default();
-    let mut set_ducking = HWND::default();
-    let mut set_sponsorblock = HWND::default();
-    let mut set_sfx = HWND::default();
+    let mut set_search_mode = HWND::default();
+    let mut set_pref_audio_lang = HWND::default();
+    let mut set_comment_limit = HWND::default();
+    let mut set_top = HWND::default();
+    let mut set_tray = HWND::default();
+    let mut set_clipboard = HWND::default();
+    let mut set_auto_updates = HWND::default();
+    let mut set_search_suggestions = HWND::default();
+    let mut set_seek_interval = HWND::default();
+    let mut set_volume = HWND::default();
+    let mut set_volume_lbl = HWND::default();
+    let mut set_playback_rate = HWND::default();
+    let mut set_autoplay = HWND::default();
     let mut set_auto_lyrics = HWND::default();
     let mut set_remember_pos = HWND::default();
-    let mut set_tray = HWND::default();
-    let mut set_top = HWND::default();
-    let mut set_clipboard = HWND::default();
+    let mut set_sponsorblock = HWND::default();
+    let mut set_high_bitrate = HWND::default();
+    let mut set_spatial = HWND::default();
+    let mut set_eq = HWND::default();
+    let mut set_lossless = HWND::default();
+    let mut set_mono = HWND::default();
+    let mut set_normalize = HWND::default();
+    let mut set_vocal = HWND::default();
+    let mut set_night = HWND::default();
+    let mut set_bass = HWND::default();
+    let mut set_bass_lbl = HWND::default();
+    let mut set_verbosity = HWND::default();
+    let mut set_ducking = HWND::default();
+    let mut set_player_shortcuts = HWND::default();
+    let mut set_sfx = HWND::default();
+    let mut set_sfx_vol = HWND::default();
+    let mut set_sfx_vol_lbl = HWND::default();
+    let mut set_feat_checks: Vec<(&'static str, HWND)> = Vec::new();
+    let mut set_dl_dir = HWND::default();
+    let mut set_dl_fmt = HWND::default();
+    let mut set_cookies_path = HWND::default();
+
+    let mut help_text = HWND::default();
 
     for (idx, key) in tab_keys.iter().enumerate() {
         let p = make_panel(hwnd, font, idx == 0);
@@ -661,35 +1007,38 @@ fn build_ui(
             "youtube" => {
                 create_control("STATIC", &t("Search YouTube or paste a URL:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 220, 22, p, 0, font);
                 yt_query = create_control("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 8, 32, 470, 26, p, IDC_YT_QUERY, font);
+                subclass_enter_action(yt_query, 1);
                 yt_mode = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 488, 32, 130, 120, p, IDC_YT_MODE, font);
-                unsafe {
-                    SendMessageW(yt_mode, CB_ADDSTRING, WPARAM(0), LPARAM(wide("YouTube").as_ptr() as isize));
-                    SendMessageW(yt_mode, CB_ADDSTRING, WPARAM(0), LPARAM(wide("YT Music").as_ptr() as isize));
-                    SendMessageW(yt_mode, CB_SETCURSEL, WPARAM(if settings.search_mode == "ytmusic" { 1 } else { 0 }), LPARAM(0));
-                }
+                combobox_add(yt_mode, "YouTube");
+                combobox_add(yt_mode, "YT Music");
+                combobox_set_sel(yt_mode, if settings.search_mode == "ytmusic" { 1 } else { 0 });
                 create_control("BUTTON", &t("Search"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), 628, 31, 95, 28, p, IDC_YT_SEARCH_BTN, font);
                 create_control("BUTTON", &t("Load More"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 730, 31, 100, 28, p, IDC_YT_MORE_BTN, font);
 
                 yt_status = create_control("STATIC", &t("Enter a search query and press Enter."), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 66, 820, 22, p, 0, font);
                 yt_results = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 92, 822, 210, p, IDC_YT_RESULTS, font);
+                subclass_track_listbox(yt_results);
 
-                create_control("BUTTON", &t("Play"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 310, 80, 28, p, IDC_YT_PLAY_BTN, font);
-                create_control("BUTTON", &t("Add to Queue"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 96, 310, 110, 28, p, IDC_YT_QUEUE_BTN, font);
-                create_control("BUTTON", &t("Favorite"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 214, 310, 90, 28, p, IDC_YT_FAV_BTN, font);
-                create_control("BUTTON", &t("Download"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 312, 310, 95, 28, p, IDC_YT_DL_BTN, font);
-                create_control("BUTTON", &t("Channel Videos"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 415, 310, 120, 28, p, IDC_YT_CHANNEL_BTN, font);
-                create_control("BUTTON", &t("Start Radio"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 543, 310, 100, 28, p, IDC_YT_RADIO_BTN, font);
-                create_control("BUTTON", &t("Comments"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 651, 310, 100, 28, p, IDC_YT_COMMENTS_BTN, font);
+                create_control("BUTTON", &t("Play"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 310, 75, 28, p, IDC_YT_PLAY_BTN, font);
+                create_control("BUTTON", &t("Add to Queue"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 90, 310, 108, 28, p, IDC_YT_QUEUE_BTN, font);
+                create_control("BUTTON", &t("Favorite"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 205, 310, 85, 28, p, IDC_YT_FAV_BTN, font);
+                create_control("BUTTON", &t("Download"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 297, 310, 90, 28, p, IDC_YT_DL_BTN, font);
+                create_control("BUTTON", &t("Channel Videos"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 394, 310, 118, 28, p, IDC_YT_CHANNEL_BTN, font);
+                create_control("BUTTON", &t("Start Radio"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 519, 310, 95, 28, p, IDC_YT_RADIO_BTN, font);
+                create_control("BUTTON", &t("Comments"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 621, 310, 95, 28, p, IDC_YT_COMMENTS_BTN, font);
 
                 create_control("STATIC", &t("Related Videos:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 348, 200, 22, p, 0, font);
                 yt_related = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 372, 822, 130, p, IDC_YT_RELATED, font);
+                subclass_track_listbox(yt_related);
                 create_control("BUTTON", &t("Play Related"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 510, 120, 28, p, IDC_YT_PLAY_REL_BTN, font);
+                create_control("BUTTON", &t("Open YouTube Downloader"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 138, 510, 195, 28, p, IDC_YT_DOWNLOADER_BTN, font);
             }
             "discovery" => {
                 create_control("BUTTON", &t("Load Top Charts"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 10, 150, 30, p, IDC_DISC_CHARTS_BTN, font);
                 create_control("BUTTON", &t("Load New Releases"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 168, 10, 160, 30, p, IDC_DISC_NEW_BTN, font);
                 disc_status = create_control("STATIC", &t("Choose Charts or New Releases to browse trending music."), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 48, 820, 22, p, 0, font);
                 disc_list = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 76, 822, 410, p, IDC_DISC_LIST, font);
+                subclass_track_listbox(disc_list);
                 create_control("BUTTON", &t("Play Selected"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 496, 120, 30, p, IDC_DISC_PLAY_BTN, font);
                 create_control("BUTTON", &t("Add to Queue"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 138, 496, 120, 30, p, IDC_DISC_QUEUE_BTN, font);
             }
@@ -697,6 +1046,7 @@ fn build_ui(
                 create_control("BUTTON", &t("Refresh Radar Recommendations"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 10, 240, 30, p, IDC_RADAR_REFRESH_BTN, font);
                 radar_status = create_control("STATIC", &t("Radar suggests tracks based on your recent listening history."), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 48, 820, 22, p, 0, font);
                 radar_list = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 76, 822, 410, p, IDC_RADAR_LIST, font);
+                subclass_track_listbox(radar_list);
                 create_control("BUTTON", &t("Play Selected"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 496, 120, 30, p, IDC_RADAR_PLAY_BTN, font);
                 create_control("BUTTON", &t("Add to Queue"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 138, 496, 120, 30, p, IDC_RADAR_QUEUE_BTN, font);
             }
@@ -704,12 +1054,9 @@ fn build_ui(
                 pl_title = create_control("STATIC", &t("Nothing playing"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 14, 810, 28, p, 0, font);
                 pl_time = create_control("STATIC", "00:00 / 00:00", WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 48, 810, 24, p, 0, font);
                 pl_seek = create_control("msctls_trackbar32", "Playback Position", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 12, 78, 810, 32, p, IDC_PL_SEEK, font);
-                unsafe {
-                    SendMessageW(pl_seek, TBM_SETRANGEMIN, WPARAM(0), LPARAM(0));
-                    SendMessageW(pl_seek, TBM_SETRANGEMAX, WPARAM(0), LPARAM(1000));
-                }
+                trackbar_setup(pl_seek, 0, 1000, 0);
 
-                create_control("BUTTON", &t("Play / Pause"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 122, 110, 32, p, IDC_PL_PLAY_PAUSE, font);
+                pl_play_pause = create_control("BUTTON", &t("Play / Pause"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 122, 110, 32, p, IDC_PL_PLAY_PAUSE, font);
                 create_control("BUTTON", &t("Stop"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 130, 122, 80, 32, p, IDC_PL_STOP, font);
                 create_control("BUTTON", &t("Rewind"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 218, 122, 85, 32, p, IDC_PL_REWIND, font);
                 create_control("BUTTON", &t("Forward"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 311, 122, 85, 32, p, IDC_PL_FFWD, font);
@@ -718,29 +1065,21 @@ fn build_ui(
 
                 create_control("STATIC", &t("Volume (0-100%):"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 172, 130, 22, p, 0, font);
                 pl_vol = create_control("msctls_trackbar32", "Volume", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 148, 168, 280, 28, p, IDC_PL_VOL, font);
-                unsafe {
-                    SendMessageW(pl_vol, TBM_SETRANGEMIN, WPARAM(0), LPARAM(0));
-                    SendMessageW(pl_vol, TBM_SETRANGEMAX, WPARAM(0), LPARAM(100));
-                    SendMessageW(pl_vol, TBM_SETPOS, WPARAM(1), LPARAM(settings.volume as isize));
-                }
+                trackbar_setup(pl_vol, 0, 100, settings.volume);
 
                 create_control("STATIC", &t("Speed:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 450, 172, 60, 22, p, 0, font);
                 pl_rate = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 515, 168, 100, 180, p, IDC_PL_RATE, font);
-                for (i, label) in ["0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "1.75x", "2.0x"].iter().enumerate() {
-                    unsafe {
-                        SendMessageW(pl_rate, CB_ADDSTRING, WPARAM(0), LPARAM(wide(label).as_ptr() as isize));
-                        if *label == "1.0x" {
-                            SendMessageW(pl_rate, CB_SETCURSEL, WPARAM(i), LPARAM(0));
-                        }
+                for (i, (label, val)) in PLAYBACK_RATE_OPTIONS.iter().enumerate() {
+                    combobox_add(pl_rate, label);
+                    if (*val - settings.playback_rate).abs() < 0.05 {
+                        combobox_set_sel(pl_rate, i);
                     }
                 }
 
                 create_control("STATIC", &t("Audio Output Device:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 214, 150, 22, p, 0, font);
                 pl_device = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 168, 210, 447, 180, p, IDC_PL_DEVICE, font);
-                unsafe {
-                    SendMessageW(pl_device, CB_ADDSTRING, WPARAM(0), LPARAM(wide("System Default").as_ptr() as isize));
-                    SendMessageW(pl_device, CB_SETCURSEL, WPARAM(0), LPARAM(0));
-                }
+                combobox_add(pl_device, "System Default");
+                combobox_set_sel(pl_device, 0);
 
                 create_control("BUTTON", &t("Equalizer (Ctrl+E)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 256, 150, 30, p, IDC_PL_EQ, font);
                 create_control("BUTTON", &t("Spatial & DSP (Ctrl+Shift+E)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 170, 256, 200, 30, p, IDC_PL_SPATIAL, font);
@@ -756,6 +1095,7 @@ fn build_ui(
             "history" => {
                 create_control("STATIC", &t("Playback History:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 220, 22, p, 0, font);
                 hist_list = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 36, 822, 445, p, IDC_HIST_LIST, font);
+                subclass_track_listbox(hist_list);
                 create_control("BUTTON", &t("Replay Selected"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 492, 130, 30, p, IDC_HIST_PLAY, font);
                 create_control("BUTTON", &t("Copy Link"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 148, 492, 110, 30, p, IDC_HIST_COPY, font);
                 create_control("BUTTON", &t("Clear History"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 268, 492, 120, 30, p, IDC_HIST_CLEAR, font);
@@ -763,6 +1103,7 @@ fn build_ui(
             "favorites" => {
                 create_control("STATIC", &t("Favorites & Playlists:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 260, 22, p, 0, font);
                 fav_list = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 36, 822, 445, p, IDC_FAV_LIST, font);
+                subclass_track_listbox(fav_list);
                 create_control("BUTTON", &t("Play Selected"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 492, 120, 30, p, IDC_FAV_PLAY, font);
                 create_control("BUTTON", &t("Remove"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 136, 492, 95, 30, p, IDC_FAV_REMOVE, font);
                 create_control("BUTTON", &t("New Playlist"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 239, 492, 120, 30, p, IDC_FAV_NEW_PL, font);
@@ -772,8 +1113,10 @@ fn build_ui(
             "lyrics" => {
                 create_control("STATIC", &t("Song Title:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 12, 85, 22, p, 0, font);
                 lyr_title = create_control("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 96, 8, 260, 26, p, IDC_LYR_TITLE, font);
+                subclass_enter_action(lyr_title, 2);
                 create_control("STATIC", &t("Artist:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 368, 12, 60, 22, p, 0, font);
                 lyr_artist = create_control("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 432, 8, 250, 26, p, IDC_LYR_ARTIST, font);
+                subclass_enter_action(lyr_artist, 2);
                 create_control("BUTTON", &t("Search Lyrics"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 692, 7, 136, 28, p, IDC_LYR_SEARCH, font);
 
                 lyr_text = create_control(
@@ -809,77 +1152,266 @@ fn build_ui(
                 );
             }
             "settings" => {
-                create_control("STATIC", &t("Language:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 16, 150, 22, p, 0, font);
-                set_lang = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 170, 12, 200, 120, p, IDC_SET_LANG, font);
+                create_control("STATIC", &t("Settings Categories:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 200, 20, p, 0, font);
+                set_sidebar = create_control(
+                    "LISTBOX",
+                    "",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32),
+                    WINDOW_EX_STYLE(0),
+                    8,
+                    32,
+                    200,
+                    448,
+                    p,
+                    IDC_SET_SIDEBAR,
+                    font,
+                );
+                subclass_enter_action(set_sidebar, 3);
+                for cat in [
+                    "General",
+                    "Playback",
+                    "Audio & DSP",
+                    "Accessibility (NVDA)",
+                    "Sound Effects",
+                    "Features & Tabs",
+                    "Downloader & Cookies",
+                ] {
+                    listbox_add(set_sidebar, &t(cat));
+                }
+                listbox_set_sel(set_sidebar, 0);
+                create_control("BUTTON", &t("Save Settings"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 490, 200, 32, p, IDC_SET_SAVE, font);
+
+                // Page 0: General
+                let pg0 = make_sub_panel(p, font, true, 218, 8, 616, 514);
+                create_control("STATIC", &t("Language:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 12, 190, 22, pg0, 0, font);
+                set_lang = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 206, 8, 230, 140, pg0, IDC_SET_LANG, font);
                 for (i, (code, label)) in AVAILABLE_LANGUAGES.iter().enumerate() {
-                    unsafe {
-                        SendMessageW(set_lang, CB_ADDSTRING, WPARAM(0), LPARAM(wide(label).as_ptr() as isize));
-                        if *code == settings.language {
-                            SendMessageW(set_lang, CB_SETCURSEL, WPARAM(i), LPARAM(0));
-                        }
+                    combobox_add(set_lang, label);
+                    if *code == settings.language {
+                        combobox_set_sel(set_lang, i);
                     }
                 }
 
-                create_control("STATIC", &t("Theme:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 52, 150, 22, p, 0, font);
-                set_theme = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 170, 48, 200, 120, p, IDC_SET_THEME, font);
-                unsafe {
-                    SendMessageW(set_theme, CB_ADDSTRING, WPARAM(0), LPARAM(wide("Light").as_ptr() as isize));
-                    SendMessageW(set_theme, CB_ADDSTRING, WPARAM(0), LPARAM(wide("Dark").as_ptr() as isize));
-                    SendMessageW(set_theme, CB_SETCURSEL, WPARAM(if settings.theme == THEME_DARK { 1 } else { 0 }), LPARAM(0));
-                }
+                create_control("STATIC", &t("Theme:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 48, 190, 22, pg0, 0, font);
+                set_theme = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 206, 44, 230, 140, pg0, IDC_SET_THEME, font);
+                combobox_add(set_theme, &t("Light"));
+                combobox_add(set_theme, &t("Dark"));
+                combobox_set_sel(set_theme, if settings.theme == THEME_DARK { 1 } else { 0 });
 
-                create_control("STATIC", &t("NVDA Verbosity:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 88, 150, 22, p, 0, font);
-                set_verbosity = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 170, 84, 200, 140, p, IDC_SET_VERBOSITY, font);
-                for (i, v) in [NVDA_VERBOSITY_OFF, NVDA_VERBOSITY_QUIET, NVDA_VERBOSITY_DEFAULT, NVDA_VERBOSITY_VERBOSE].iter().enumerate() {
-                    unsafe {
-                        SendMessageW(set_verbosity, CB_ADDSTRING, WPARAM(0), LPARAM(wide(v).as_ptr() as isize));
-                        if *v == settings.nvda_verbosity {
-                            SendMessageW(set_verbosity, CB_SETCURSEL, WPARAM(i), LPARAM(0));
-                        }
+                create_control("STATIC", &t("Default Search Source:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 84, 190, 22, pg0, 0, font);
+                set_search_mode = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 206, 80, 230, 140, pg0, IDC_SET_SEARCH_MODE, font);
+                combobox_add(set_search_mode, &t("Standard YouTube"));
+                combobox_add(set_search_mode, &t("YouTube Music"));
+                combobox_set_sel(set_search_mode, if settings.search_mode == "ytmusic" { 1 } else { 0 });
+
+                create_control("STATIC", &t("Preferred Audio Language:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 120, 190, 22, pg0, 0, font);
+                set_pref_audio_lang = create_control("EDIT", &settings.preferred_audio_language, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 206, 116, 230, 26, pg0, IDC_SET_PREF_AUDIO_LANG, font);
+
+                create_control("STATIC", &t("Comment Fetch Limit:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 156, 190, 22, pg0, 0, font);
+                set_comment_limit = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 206, 152, 230, 140, pg0, IDC_SET_COMMENT_LIMIT, font);
+                for (i, &lim) in COMMENT_LIMIT_OPTIONS.iter().enumerate() {
+                    combobox_add(set_comment_limit, &lim.to_string());
+                    if lim == settings.comment_fetch_limit {
+                        combobox_set_sel(set_comment_limit, i);
                     }
                 }
+                if combobox_get_sel(set_comment_limit).is_none() {
+                    combobox_set_sel(set_comment_limit, 0);
+                }
 
-                create_control("STATIC", &t("Download Audio Format:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 124, 150, 22, p, 0, font);
-                set_dl_fmt = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 170, 120, 200, 140, p, IDC_SET_DL_FMT, font);
+                set_top = create_control("BUTTON", &t("Keep Tunevia window always on top"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 194, 460, 24, pg0, IDC_SET_TOP, font);
+                set_tray = create_control("BUTTON", &t("Minimize to Windows system tray"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 224, 460, 24, pg0, IDC_SET_TRAY, font);
+                set_clipboard = create_control("BUTTON", &t("Monitor clipboard for YouTube URLs"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 254, 460, 24, pg0, IDC_SET_CLIPBOARD, font);
+                set_auto_updates = create_control("BUTTON", &t("Automatically check for updates on startup"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 284, 460, 24, pg0, IDC_SET_AUTO_UPDATES, font);
+                set_search_suggestions = create_control("BUTTON", &t("Enable live search suggestions"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 314, 460, 24, pg0, IDC_SET_SEARCH_SUGGEST, font);
+                checkbox_set(set_top, settings.always_on_top);
+                checkbox_set(set_tray, settings.minimize_to_tray);
+                checkbox_set(set_clipboard, settings.monitor_clipboard_for_urls);
+                checkbox_set(set_auto_updates, settings.auto_check_updates);
+                checkbox_set(set_search_suggestions, settings.enable_search_suggestions);
+                set_pages.push(pg0);
+                set_page_first_ctrl.push(set_lang);
+
+                // Page 1: Playback
+                let pg1 = make_sub_panel(p, font, false, 218, 8, 616, 514);
+                create_control("STATIC", &t("Seek Interval:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 12, 175, 22, pg1, 0, font);
+                set_seek_interval = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 190, 8, 230, 220, pg1, IDC_SET_SEEK_INTERVAL, font);
+                for (i, (label, secs)) in SEEK_INTERVAL_OPTIONS.iter().enumerate() {
+                    combobox_add(set_seek_interval, &t(label));
+                    if *secs == settings.seek_interval {
+                        combobox_set_sel(set_seek_interval, i);
+                    }
+                }
+                if combobox_get_sel(set_seek_interval).is_none() {
+                    combobox_set_sel(set_seek_interval, 2);
+                }
+
+                set_volume_lbl = create_control("STATIC", &format!("{} ({}%):", t("Volume"), settings.volume), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 52, 175, 22, pg1, 0, font);
+                set_volume = create_control("msctls_trackbar32", "Default Volume", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 190, 48, 260, 28, pg1, IDC_SET_VOLUME, font);
+                trackbar_setup(set_volume, 0, 100, settings.volume);
+
+                create_control("STATIC", &t("Playback Speed:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 92, 175, 22, pg1, 0, font);
+                set_playback_rate = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 190, 88, 140, 180, pg1, IDC_SET_PLAYBACK_RATE, font);
+                for (i, (label, val)) in PLAYBACK_RATE_OPTIONS.iter().enumerate() {
+                    combobox_add(set_playback_rate, label);
+                    if (*val - settings.playback_rate).abs() < 0.05 {
+                        combobox_set_sel(set_playback_rate, i);
+                    }
+                }
+                if combobox_get_sel(set_playback_rate).is_none() {
+                    combobox_set_sel(set_playback_rate, 2);
+                }
+
+                set_autoplay = create_control("BUTTON", &t("Autoplay next track when current track ends"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 134, 480, 24, pg1, IDC_SET_AUTOPLAY, font);
+                set_auto_lyrics = create_control("BUTTON", &t("Automatically fetch lyrics when playing tracks"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 166, 480, 24, pg1, IDC_SET_AUTO_LYRICS, font);
+                set_remember_pos = create_control("BUTTON", &t("Remember playback position for tracks"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 198, 480, 24, pg1, IDC_SET_REMEMBER_POS, font);
+                set_sponsorblock = create_control("BUTTON", &t("Skip sponsor segments automatically (SponsorBlock)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 230, 480, 24, pg1, IDC_SET_SPONSORBLOCK, font);
+                set_high_bitrate = create_control("BUTTON", &t("Prefer high bitrate audio streams"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 262, 480, 24, pg1, IDC_SET_HIGH_BITRATE, font);
+                checkbox_set(set_autoplay, settings.autoplay_enabled);
+                checkbox_set(set_auto_lyrics, settings.auto_fetch_lyrics);
+                checkbox_set(set_remember_pos, settings.remember_playback_position);
+                checkbox_set(set_sponsorblock, settings.enable_sponsorblock);
+                checkbox_set(set_high_bitrate, settings.prefer_high_bitrate_audio);
+                set_pages.push(pg1);
+                set_page_first_ctrl.push(set_seek_interval);
+
+                // Page 2: Audio & DSP
+                let pg2 = make_sub_panel(p, font, false, 218, 8, 616, 514);
+                set_spatial = create_control("BUTTON", &t("Enable 48 kHz Spatial Audio"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 12, 360, 24, pg2, IDC_SET_SPATIAL, font);
+                set_eq = create_control("BUTTON", &t("Enable 10-Band Equalizer"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 42, 360, 24, pg2, IDC_SET_EQ, font);
+                set_lossless = create_control("BUTTON", &t("Lossless Bit-Perfect Mode (bypass DSP)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 72, 420, 24, pg2, IDC_SET_LOSSLESS, font);
+                set_mono = create_control("BUTTON", &t("Mono Audio (sum stereo channels)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 102, 420, 24, pg2, IDC_SET_MONO, font);
+                set_normalize = create_control("BUTTON", &t("Loudness Normalization"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 132, 420, 24, pg2, IDC_SET_NORMALIZE, font);
+                set_vocal = create_control("BUTTON", &t("Vocal Clarity Mode"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 162, 420, 24, pg2, IDC_SET_VOCAL, font);
+                set_night = create_control("BUTTON", &t("Night Listening Mode"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 192, 420, 24, pg2, IDC_SET_NIGHT, font);
+                checkbox_set(set_spatial, settings.spatial_audio_enabled);
+                checkbox_set(set_eq, settings.equalizer_enabled);
+                checkbox_set(set_lossless, settings.lossless_mode);
+                checkbox_set(set_mono, settings.mono_audio);
+                checkbox_set(set_normalize, settings.audio_normalization);
+                checkbox_set(set_vocal, settings.vocal_clarity_enabled);
+                checkbox_set(set_night, settings.night_mode_enabled);
+
+                set_bass_lbl = create_control("STATIC", &format!("{} ({}%):", t("Bass Boost"), settings.bass_boost), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 232, 165, 22, pg2, 0, font);
+                set_bass = create_control("msctls_trackbar32", "Bass Boost", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 180, 228, 260, 28, pg2, IDC_SET_BASS, font);
+                trackbar_setup(set_bass, 0, 100, settings.bass_boost);
+
+                create_control("BUTTON", &t("Open 10-Band Equalizer..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 274, 210, 30, pg2, IDC_SET_OPEN_EQ, font);
+                create_control("BUTTON", &t("Open Spatial Audio & DSP..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 228, 274, 220, 30, pg2, IDC_SET_OPEN_SPATIAL, font);
+                set_pages.push(pg2);
+                set_page_first_ctrl.push(set_spatial);
+
+                // Page 3: Accessibility (NVDA)
+                let pg3 = make_sub_panel(p, font, false, 218, 8, 616, 514);
+                create_control("STATIC", &t("NVDA Verbosity Level:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 12, 180, 22, pg3, 0, font);
+                set_verbosity = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 196, 8, 200, 140, pg3, IDC_SET_VERBOSITY, font);
+                for (i, (key, label)) in [
+                    (NVDA_VERBOSITY_OFF, "Off"),
+                    (NVDA_VERBOSITY_QUIET, "Quiet"),
+                    (NVDA_VERBOSITY_DEFAULT, "Default"),
+                    (NVDA_VERBOSITY_VERBOSE, "Verbose"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    combobox_add(set_verbosity, &t(label));
+                    if *key == settings.nvda_verbosity {
+                        combobox_set_sel(set_verbosity, i);
+                    }
+                }
+                set_ducking = create_control("BUTTON", &t("Smart NVDA Audio Ducking (lower music while screen reader speaks)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 52, 540, 24, pg3, IDC_SET_DUCKING, font);
+                set_player_shortcuts = create_control("BUTTON", &t("Enable player keyboard shortcuts"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 84, 420, 24, pg3, IDC_SET_PLAYER_SHORTCUTS, font);
+                checkbox_set(set_ducking, settings.nvda_ducking_enabled);
+                checkbox_set(set_player_shortcuts, settings.enable_player_shortcuts);
+                set_pages.push(pg3);
+                set_page_first_ctrl.push(set_verbosity);
+
+                // Page 4: Sound Effects
+                let pg4 = make_sub_panel(p, font, false, 218, 8, 616, 514);
+                set_sfx = create_control("BUTTON", &t("Enable UI sound effects"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 12, 340, 24, pg4, IDC_SET_SFX, font);
+                checkbox_set(set_sfx, settings.sound_effects_enabled);
+                set_sfx_vol_lbl = create_control("STATIC", &format!("{} ({}%):", t("Sound Effects Volume"), settings.sound_effects_volume), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 52, 210, 22, pg4, 0, font);
+                set_sfx_vol = create_control("msctls_trackbar32", "Sound Effects Volume", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 224, 48, 250, 28, pg4, IDC_SET_SFX_VOL, font);
+                trackbar_setup(set_sfx_vol, 0, 100, settings.sound_effects_volume);
+                create_control("BUTTON", &t("Test Sound Effect"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 94, 170, 30, pg4, IDC_SET_SFX_TEST, font);
+                set_pages.push(pg4);
+                set_page_first_ctrl.push(set_sfx);
+
+                // Page 5: Features & Tabs
+                let pg5 = make_sub_panel(p, font, false, 218, 8, 616, 514);
+                create_control("STATIC", &t("Enable or disable optional modules (tab changes apply on restart):"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 560, 22, pg5, 0, font);
+                for (i, &(feat_id, label)) in SETTINGS_FEATURE_ITEMS.iter().enumerate() {
+                    let col = (i % 2) as i32;
+                    let row = (i / 2) as i32;
+                    let x = 8 + col * 285;
+                    let y = 38 + row * 32;
+                    let cb = create_control(
+                        "BUTTON",
+                        &t(label),
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                        WINDOW_EX_STYLE(0),
+                        x,
+                        y,
+                        275,
+                        24,
+                        pg5,
+                        IDC_SET_FEAT_BASE + i as isize,
+                        font,
+                    );
+                    checkbox_set(cb, features::is_feature_enabled(&settings, feat_id));
+                    set_feat_checks.push((feat_id, cb));
+                }
+                set_pages.push(pg5);
+                set_page_first_ctrl.push(set_feat_checks.first().map(|(_, h)| *h).unwrap_or(pg5));
+
+                // Page 6: Downloader & Cookies
+                let pg6 = make_sub_panel(p, font, false, 218, 8, 616, 514);
+                create_control("STATIC", &t("Download Folder:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 12, 160, 22, pg6, 0, font);
+                set_dl_dir = create_control("EDIT", &settings.download_dir, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 8, 36, 470, 26, pg6, IDC_SET_DL_DIR, font);
+                create_control("BUTTON", &t("Browse..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 486, 35, 95, 28, pg6, IDC_SET_DL_DIR_BROWSE, font);
+
+                create_control("STATIC", &t("Download Audio Format:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 76, 175, 22, pg6, 0, font);
+                set_dl_fmt = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 190, 72, 150, 140, pg6, IDC_SET_DL_FMT, font);
                 for (i, f) in ["mp3", "m4a", "opus", "flac", "wav"].iter().enumerate() {
-                    unsafe {
-                        SendMessageW(set_dl_fmt, CB_ADDSTRING, WPARAM(0), LPARAM(wide(f).as_ptr() as isize));
-                        if *f == settings.download_audio_format {
-                            SendMessageW(set_dl_fmt, CB_SETCURSEL, WPARAM(i), LPARAM(0));
-                        }
+                    combobox_add(set_dl_fmt, f);
+                    if *f == settings.download_audio_format {
+                        combobox_set_sel(set_dl_fmt, i);
                     }
                 }
 
-                set_ducking = create_control("BUTTON", &t("Smart NVDA Audio Ducking (lower music while screen reader speaks)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 12, 162, 520, 24, p, IDC_SET_DUCKING, font);
-                set_sponsorblock = create_control("BUTTON", &t("SponsorBlock automatic segment skipping"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 12, 192, 420, 24, p, IDC_SET_SPONSORBLOCK, font);
-                set_sfx = create_control("BUTTON", &t("Enable UI sound effects"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 12, 222, 320, 24, p, IDC_SET_SFX, font);
-                set_auto_lyrics = create_control("BUTTON", &t("Automatically fetch lyrics when playing tracks"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 12, 252, 420, 24, p, IDC_SET_AUTO_LYRICS, font);
-                set_remember_pos = create_control("BUTTON", &t("Remember playback position for tracks"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 12, 282, 420, 24, p, IDC_SET_REMEMBER_POS, font);
-                set_tray = create_control("BUTTON", &t("Minimize to Windows system tray"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 12, 312, 420, 24, p, IDC_SET_TRAY, font);
-                set_top = create_control("BUTTON", &t("Keep Tunevia window always on top"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 12, 342, 420, 24, p, IDC_SET_TOP, font);
-                set_clipboard = create_control("BUTTON", &t("Monitor clipboard for YouTube URLs"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 12, 372, 420, 24, p, IDC_SET_CLIPBOARD, font);
+                create_control("STATIC", &t("Cookies File Path (cookies.txt):"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 116, 260, 22, pg6, 0, font);
+                set_cookies_path = create_control("EDIT", &settings.cookies_file_path, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 8, 140, 390, 26, pg6, IDC_SET_COOKIES_PATH, font);
+                create_control("BUTTON", &t("Browse..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 406, 139, 85, 28, pg6, IDC_SET_COOKIES_BROWSE, font);
+                create_control("BUTTON", &t("Clear"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 498, 139, 83, 28, pg6, IDC_SET_COOKIES_CLEAR, font);
 
-                unsafe {
-                    SendMessageW(set_ducking, BM_SETCHECK, WPARAM(settings.nvda_ducking_enabled as usize), LPARAM(0));
-                    SendMessageW(set_sponsorblock, BM_SETCHECK, WPARAM(settings.enable_sponsorblock as usize), LPARAM(0));
-                    SendMessageW(set_sfx, BM_SETCHECK, WPARAM(settings.sound_effects_enabled as usize), LPARAM(0));
-                    SendMessageW(set_auto_lyrics, BM_SETCHECK, WPARAM(settings.auto_fetch_lyrics as usize), LPARAM(0));
-                    SendMessageW(set_remember_pos, BM_SETCHECK, WPARAM(settings.remember_playback_position as usize), LPARAM(0));
-                    SendMessageW(set_tray, BM_SETCHECK, WPARAM(settings.minimize_to_tray as usize), LPARAM(0));
-                    SendMessageW(set_top, BM_SETCHECK, WPARAM(settings.always_on_top as usize), LPARAM(0));
-                    SendMessageW(set_clipboard, BM_SETCHECK, WPARAM(settings.monitor_clipboard_for_urls as usize), LPARAM(0));
-                }
-
-                create_control("BUTTON", &t("Save Settings"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 416, 150, 32, p, IDC_SET_SAVE, font);
+                create_control("BUTTON", &t("Open YouTube Downloader..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 186, 210, 30, pg6, IDC_SET_OPEN_DOWNLOADER, font);
+                create_control("BUTTON", &t("Update yt-dlp Component"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 228, 186, 200, 30, pg6, IDC_SET_UPDATE_YTDLP, font);
+                set_pages.push(pg6);
+                set_page_first_ctrl.push(set_dl_dir);
             }
             "help" => {
-                create_control("STATIC", &format!("{} v{} ({})", APP_NAME, APP_VERSION, APP_AUTHOR), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 14, 520, 24, p, 0, font);
-                create_control("BUTTON", &t("Keyboard Shortcuts"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 52, 220, 32, p, IDC_HELP_SHORTCUTS, font);
-                create_control("BUTTON", &t("View User Guide (Readme)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 94, 220, 32, p, IDC_HELP_README, font);
-                create_control("BUTTON", &t("Check for Updates"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 136, 220, 32, p, IDC_HELP_UPDATES, font);
-                create_control("BUTTON", &t("Update yt-dlp Component"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 178, 220, 32, p, IDC_HELP_YTDLP, font);
-                create_control("BUTTON", &t("Open Downloader (Ctrl+D)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 220, 220, 32, p, IDC_HELP_DOWNLOADER, font);
-                create_control("BUTTON", &t("About Tunevia"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 262, 220, 32, p, IDC_HELP_ABOUT, font);
+                create_control("STATIC", &format!("{} v{} ({})", APP_NAME, APP_VERSION, APP_AUTHOR), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 520, 22, p, 0, font);
+                create_control("BUTTON", &t("User Guide (Readme)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 36, 155, 30, p, IDC_HELP_README, font);
+                create_control("BUTTON", &t("Changelog"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 171, 36, 105, 30, p, IDC_HELP_CHANGELOG, font);
+                create_control("BUTTON", &t("Keyboard Shortcuts"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 284, 36, 150, 30, p, IDC_HELP_SHORTCUTS, font);
+                create_control("BUTTON", &t("Check for Updates"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 442, 36, 145, 30, p, IDC_HELP_UPDATES, font);
+                create_control("BUTTON", &t("About Tunevia"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 595, 36, 125, 30, p, IDC_HELP_ABOUT, font);
+
+                let readme_text = load_localized_doc("readme");
+                help_text = create_control(
+                    "EDIT",
+                    &readme_text.replace("\r\n", "\n").replace('\n', "\r\n"),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
+                    WINDOW_EX_STYLE(0),
+                    8,
+                    74,
+                    822,
+                    410,
+                    p,
+                    IDC_HELP_TEXT,
+                    font,
+                );
+                create_control("BUTTON", &t("Copy Guide to Clipboard"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 492, 190, 30, p, IDC_HELP_COPY, font);
             }
             _ => {}
         }
@@ -915,6 +1447,7 @@ fn build_ui(
         pl_title,
         pl_time,
         pl_seek,
+        pl_play_pause,
         pl_vol,
         pl_rate,
         pl_device,
@@ -925,18 +1458,49 @@ fn build_ui(
         lyr_artist,
         lyr_text,
         stats_text,
+        set_sidebar,
+        set_pages,
+        set_page_first_ctrl,
+        set_active_page: Cell::new(0),
         set_lang,
         set_theme,
-        set_verbosity,
-        set_dl_fmt,
-        set_ducking,
-        set_sponsorblock,
-        set_sfx,
+        set_search_mode,
+        set_pref_audio_lang,
+        set_comment_limit,
+        set_top,
+        set_tray,
+        set_clipboard,
+        set_auto_updates,
+        set_search_suggestions,
+        set_seek_interval,
+        set_volume,
+        set_volume_lbl,
+        set_playback_rate,
+        set_autoplay,
         set_auto_lyrics,
         set_remember_pos,
-        set_tray,
-        set_top,
-        set_clipboard,
+        set_sponsorblock,
+        set_high_bitrate,
+        set_spatial,
+        set_eq,
+        set_lossless,
+        set_mono,
+        set_normalize,
+        set_vocal,
+        set_night,
+        set_bass,
+        set_bass_lbl,
+        set_verbosity,
+        set_ducking,
+        set_player_shortcuts,
+        set_sfx,
+        set_sfx_vol,
+        set_sfx_vol_lbl,
+        set_feat_checks,
+        set_dl_dir,
+        set_dl_fmt,
+        set_cookies_path,
+        help_text,
     };
 
     ui.refresh_history_list();
@@ -946,35 +1510,189 @@ fn build_ui(
     ui
 }
 
+fn load_localized_doc(base: &str) -> String {
+    let lang = i18n::current_language();
+    let localized = paths::get_resource_path(&format!("docs/{}_{}.txt", base, lang));
+    if let Ok(body) = fs::read_to_string(&localized) {
+        return body;
+    }
+    let fallback = paths::get_resource_path(&format!("docs/{}_en.txt", base));
+    fs::read_to_string(&fallback).unwrap_or_else(|_| format!("Documentation file docs/{}_en.txt not found.", base))
+}
+
 impl MainUi {
     fn set_status(&self, msg: &str) {
         set_text(self.status_bar, msg);
     }
 
-    fn switch_tab(&self, idx: usize) {
+    fn primary_control_for_tab(&self, key: &str) -> HWND {
+        match key {
+            "youtube" => self.yt_query,
+            "discovery" => self.disc_list,
+            "radar" => self.radar_list,
+            "audio_player" => self.pl_play_pause,
+            "history" => self.hist_list,
+            "favorites" => self.fav_list,
+            "lyrics" => self.lyr_title,
+            "stats" => self.stats_text,
+            "settings" => self.set_sidebar,
+            "help" => self.help_text,
+            _ => HWND::default(),
+        }
+    }
+
+    fn switch_tab(&self, idx: usize, move_focus: bool) {
         if idx >= self.tab_panels.len() {
             return;
         }
         unsafe {
             SendMessageW(self.tab_ctrl, TCM_SETCURSEL, WPARAM(idx), LPARAM(0));
             for (i, &panel) in self.tab_panels.iter().enumerate() {
-                let _ = ShowWindow(panel, if i == idx { SW_SHOW } else { SW_HIDE });
+                if i != idx {
+                    let _ = ShowWindow(panel, SW_HIDE);
+                }
             }
+            let active = self.tab_panels[idx];
+            let _ = ShowWindow(active, SW_SHOW);
+            let _ = SetWindowPos(active, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            let _ = InvalidateRect(active, None, true);
+            let _ = UpdateWindow(active);
+            let _ = InvalidateRect(self.tab_ctrl, None, true);
         }
         if let Some(key) = self.tab_keys.get(idx) {
-            let name = t(tab_display_name(key));
-            nvda::speak_with(&name, NVDA_VERBOSITY_QUIET, true);
-            if let Ok(st) = self.state.lock() {
-                sound_fx::play(&st.settings, "tab_navigation");
-            }
             if key == "stats" {
                 self.refresh_stats_text();
             } else if key == "history" {
                 self.refresh_history_list();
             } else if key == "favorites" {
                 self.refresh_favorites_list();
+            } else if key == "settings" {
+                self.sync_settings_to_ui();
+            }
+            if move_focus {
+                let target = self.primary_control_for_tab(key);
+                if !target.0.is_null() {
+                    unsafe {
+                        let _ = SetFocus(target);
+                    }
+                }
+            }
+            let name = t(tab_display_name(key));
+            nvda::speak_with(&name, NVDA_VERBOSITY_QUIET, true);
+            if let Ok(st) = self.state.lock() {
+                sound_fx::play(&st.settings, "tab_navigation");
             }
         }
+    }
+
+    fn switch_settings_page(&self, idx: usize) {
+        if idx >= self.set_pages.len() {
+            return;
+        }
+        self.set_active_page.set(idx);
+        unsafe {
+            for (i, &pg) in self.set_pages.iter().enumerate() {
+                if i != idx {
+                    let _ = ShowWindow(pg, SW_HIDE);
+                }
+            }
+            let active = self.set_pages[idx];
+            let _ = ShowWindow(active, SW_SHOW);
+            let _ = SetWindowPos(active, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            let _ = InvalidateRect(active, None, true);
+            let _ = UpdateWindow(active);
+        }
+        // Retain keyboard focus in set_sidebar so Up/Down arrow navigation never steals focus.
+        let cat_names = [
+            "General",
+            "Playback",
+            "Audio & DSP",
+            "Accessibility (NVDA)",
+            "Sound Effects",
+            "Features & Tabs",
+            "Downloader & Cookies",
+        ];
+        if let Some(&name) = cat_names.get(idx) {
+            nvda::speak_with(&t(name), NVDA_VERBOSITY_QUIET, true);
+        }
+        if let Ok(st) = self.state.lock() {
+            sound_fx::play(&st.settings, "list_navigate");
+        }
+    }
+
+    fn focus_active_settings_page(&self) {
+        let idx = self.set_active_page.get();
+        if let Some(&ctrl) = self.set_page_first_ctrl.get(idx) {
+            if !ctrl.0.is_null() {
+                unsafe {
+                    let _ = SetFocus(ctrl);
+                }
+            }
+        }
+    }
+
+    fn sync_settings_to_ui(&self) {
+        let s = self.state.lock().unwrap().settings.clone();
+        if let Some(i) = AVAILABLE_LANGUAGES.iter().position(|(c, _)| *c == s.language) {
+            combobox_set_sel(self.set_lang, i);
+        }
+        combobox_set_sel(self.set_theme, if s.theme == THEME_DARK { 1 } else { 0 });
+        combobox_set_sel(self.set_search_mode, if s.search_mode == "ytmusic" { 1 } else { 0 });
+        set_text(self.set_pref_audio_lang, &s.preferred_audio_language);
+        if let Some(i) = COMMENT_LIMIT_OPTIONS.iter().position(|&v| v == s.comment_fetch_limit) {
+            combobox_set_sel(self.set_comment_limit, i);
+        }
+        checkbox_set(self.set_top, s.always_on_top);
+        checkbox_set(self.set_tray, s.minimize_to_tray);
+        checkbox_set(self.set_clipboard, s.monitor_clipboard_for_urls);
+        checkbox_set(self.set_auto_updates, s.auto_check_updates);
+        checkbox_set(self.set_search_suggestions, s.enable_search_suggestions);
+
+        if let Some(i) = SEEK_INTERVAL_OPTIONS.iter().position(|(_, sec)| *sec == s.seek_interval) {
+            combobox_set_sel(self.set_seek_interval, i);
+        }
+        trackbar_set_pos(self.set_volume, s.volume);
+        set_text(self.set_volume_lbl, &format!("{} ({}%):", t("Volume"), s.volume));
+        if let Some(i) = PLAYBACK_RATE_OPTIONS.iter().position(|(_, r)| (*r - s.playback_rate).abs() < 0.05) {
+            combobox_set_sel(self.set_playback_rate, i);
+        }
+        checkbox_set(self.set_autoplay, s.autoplay_enabled);
+        checkbox_set(self.set_auto_lyrics, s.auto_fetch_lyrics);
+        checkbox_set(self.set_remember_pos, s.remember_playback_position);
+        checkbox_set(self.set_sponsorblock, s.enable_sponsorblock);
+        checkbox_set(self.set_high_bitrate, s.prefer_high_bitrate_audio);
+
+        checkbox_set(self.set_spatial, s.spatial_audio_enabled);
+        checkbox_set(self.set_eq, s.equalizer_enabled);
+        checkbox_set(self.set_lossless, s.lossless_mode);
+        checkbox_set(self.set_mono, s.mono_audio);
+        checkbox_set(self.set_normalize, s.audio_normalization);
+        checkbox_set(self.set_vocal, s.vocal_clarity_enabled);
+        checkbox_set(self.set_night, s.night_mode_enabled);
+        trackbar_set_pos(self.set_bass, s.bass_boost);
+        set_text(self.set_bass_lbl, &format!("{} ({}%):", t("Bass Boost"), s.bass_boost));
+
+        let verbs = [NVDA_VERBOSITY_OFF, NVDA_VERBOSITY_QUIET, NVDA_VERBOSITY_DEFAULT, NVDA_VERBOSITY_VERBOSE];
+        if let Some(i) = verbs.iter().position(|&v| v == s.nvda_verbosity) {
+            combobox_set_sel(self.set_verbosity, i);
+        }
+        checkbox_set(self.set_ducking, s.nvda_ducking_enabled);
+        checkbox_set(self.set_player_shortcuts, s.enable_player_shortcuts);
+
+        checkbox_set(self.set_sfx, s.sound_effects_enabled);
+        trackbar_set_pos(self.set_sfx_vol, s.sound_effects_volume);
+        set_text(self.set_sfx_vol_lbl, &format!("{} ({}%):", t("Sound Effects Volume"), s.sound_effects_volume));
+
+        for &(feat_id, cb) in &self.set_feat_checks {
+            checkbox_set(cb, features::is_feature_enabled(&s, feat_id));
+        }
+
+        set_text(self.set_dl_dir, &s.download_dir);
+        let fmts = ["mp3", "m4a", "opus", "flac", "wav"];
+        if let Some(i) = fmts.iter().position(|&f| f == s.download_audio_format) {
+            combobox_set_sel(self.set_dl_fmt, i);
+        }
+        set_text(self.set_cookies_path, &s.cookies_file_path);
     }
 
     fn post_event_from_bg(hwnd_raw: isize, tx: &mpsc::Sender<UiEvent>, ev: UiEvent) {
@@ -1104,7 +1822,7 @@ impl MainUi {
                         sound_fx::play(&st.settings, "load_complete");
                     }
                     if let Some(idx) = self.tab_keys.iter().position(|k| k == "audio_player") {
-                        self.switch_tab(idx);
+                        self.switch_tab(idx, true);
                     }
                 }
                 Err(e) => {
@@ -1731,7 +2449,7 @@ impl MainUi {
 
     fn handle_command(&self, cmd: usize) {
         if cmd >= CMD_TAB_BASE && cmd < CMD_TAB_BASE + 10 {
-            self.switch_tab(cmd - CMD_TAB_BASE);
+            self.switch_tab(cmd - CMD_TAB_BASE, true);
             return;
         }
 
@@ -2159,7 +2877,7 @@ impl MainUi {
                     return;
                 };
                 let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-                let cls = wide("STATIC");
+                let cls = wide(TAB_PANEL_CLASS);
                 let ttl = wide(&format!("Tunevia Video - {}", track.title));
                 let vhwnd = unsafe {
                     CreateWindowExW(
@@ -2203,6 +2921,14 @@ impl MainUi {
                         .map(|p| format!("yt-dlp updated at {}", p.display()));
                     Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::YtDlpUpdateDone(res));
                 });
+            }
+            CMD_SHOW_README => {
+                let body = load_localized_doc("readme");
+                show_text_viewer(self.hwnd, self.font, &t("Tunevia User Guide"), &body);
+            }
+            CMD_SHOW_CHANGELOG => {
+                let body = load_localized_doc("changelog");
+                show_text_viewer(self.hwnd, self.font, &t("What's New / Changelog"), &body);
             }
             CMD_SHOW_SHORTCUTS => {
                 let shortcuts = "\
@@ -2355,6 +3081,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                     }
                 }
             }
+            IDC_YT_DOWNLOADER_BTN => self.handle_command(CMD_OPEN_DOWNLOADER),
             IDC_DISC_CHARTS_BTN | IDC_DISC_NEW_BTN => {
                 let url = if id == IDC_DISC_CHARTS_BTN {
                     DISCOVERY_CHARTS_URL
@@ -2604,20 +3331,324 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 }
             }
             IDC_STATS_REFRESH => self.refresh_stats_text(),
-            IDC_SET_SAVE => self.save_settings_from_ui(),
+            IDC_SET_SIDEBAR if code == LBN_SELCHANGE => {
+                if let Some(sel) = listbox_get_sel(self.set_sidebar) {
+                    self.switch_settings_page(sel);
+                }
+            }
+            IDC_SET_SAVE => self.save_settings_from_ui(true),
+            IDC_SET_LANG
+            | IDC_SET_THEME
+            | IDC_SET_SEARCH_MODE
+            | IDC_SET_COMMENT_LIMIT
+            | IDC_SET_SEEK_INTERVAL
+            | IDC_SET_PLAYBACK_RATE
+            | IDC_SET_VERBOSITY
+            | IDC_SET_DL_FMT
+                if code == 1 =>
+            {
+                self.save_settings_from_ui(false);
+            }
+            IDC_SET_TOP
+            | IDC_SET_TRAY
+            | IDC_SET_CLIPBOARD
+            | IDC_SET_AUTO_UPDATES
+            | IDC_SET_SEARCH_SUGGEST
+            | IDC_SET_AUTOPLAY
+            | IDC_SET_AUTO_LYRICS
+            | IDC_SET_REMEMBER_POS
+            | IDC_SET_SPONSORBLOCK
+            | IDC_SET_HIGH_BITRATE
+            | IDC_SET_SPATIAL
+            | IDC_SET_EQ
+            | IDC_SET_LOSSLESS
+            | IDC_SET_MONO
+            | IDC_SET_NORMALIZE
+            | IDC_SET_VOCAL
+            | IDC_SET_NIGHT
+            | IDC_SET_DUCKING
+            | IDC_SET_PLAYER_SHORTCUTS
+            | IDC_SET_SFX => {
+                self.save_settings_from_ui(false);
+            }
+            id if (IDC_SET_FEAT_BASE..IDC_SET_FEAT_BASE + SETTINGS_FEATURE_ITEMS.len() as isize).contains(&id) => {
+                self.save_settings_from_ui(false);
+                nvda::speak(&t("Feature updated. Restart Tunevia to apply tab changes."));
+            }
+            IDC_SET_OPEN_EQ => {
+                self.handle_command(CMD_OPEN_EQ);
+                self.sync_settings_to_ui();
+            }
+            IDC_SET_OPEN_SPATIAL => {
+                self.handle_command(CMD_OPEN_SPATIAL);
+                self.sync_settings_to_ui();
+            }
+            IDC_SET_SFX_TEST => {
+                let st = self.state.lock().unwrap();
+                sound_fx::play(&st.settings, "load_complete");
+            }
+            IDC_SET_DL_DIR_BROWSE => {
+                if let Some(dir) = browse_folder_dialog(self.hwnd, &t("Select Download Folder")) {
+                    set_text(self.set_dl_dir, &dir.to_string_lossy());
+                    self.save_settings_from_ui(true);
+                }
+            }
+            IDC_SET_COOKIES_BROWSE => {
+                let filter = "Cookies Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+                if let Some(path) = open_file_dialog(self.hwnd, &t("Select cookies.txt File"), filter) {
+                    set_text(self.set_cookies_path, &path.to_string_lossy());
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.settings.cookies_disabled = false;
+                    }
+                    self.save_settings_from_ui(true);
+                }
+            }
+            IDC_SET_COOKIES_CLEAR => {
+                set_text(self.set_cookies_path, "");
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.settings.cookies_file_path.clear();
+                    st.settings.cookies_disabled = true;
+                    save_settings(&st.settings);
+                }
+                nvda::speak(&t("Cookies file path cleared"));
+            }
+            IDC_SET_OPEN_DOWNLOADER => self.handle_command(CMD_OPEN_DOWNLOADER),
+            IDC_SET_UPDATE_YTDLP => self.handle_command(CMD_UPDATE_YTDLP),
             IDC_HELP_SHORTCUTS => self.handle_command(CMD_SHOW_SHORTCUTS),
             IDC_HELP_README => {
-                let lang = i18n::current_language();
-                let doc = if lang == "id" { "docs/readme_id.txt" } else { "docs/readme_en.txt" };
-                let path = paths::get_resource_path(doc);
-                let body = fs::read_to_string(&path).unwrap_or_else(|_| "Readme file not found.".to_string());
-                show_text_viewer(self.hwnd, self.font, &t("Tunevia User Guide"), &body);
+                let body = load_localized_doc("readme");
+                set_text(self.help_text, &body.replace("\r\n", "\n").replace('\n', "\r\n"));
+                unsafe {
+                    let _ = SetFocus(self.help_text);
+                }
+                nvda::speak(&t("User Guide loaded"));
             }
+            IDC_HELP_CHANGELOG => self.handle_command(CMD_SHOW_CHANGELOG),
             IDC_HELP_UPDATES => self.handle_command(CMD_CHECK_UPDATES),
-            IDC_HELP_YTDLP => self.handle_command(CMD_UPDATE_YTDLP),
-            IDC_HELP_DOWNLOADER => self.handle_command(CMD_OPEN_DOWNLOADER),
             IDC_HELP_ABOUT => self.handle_command(CMD_SHOW_ABOUT),
+            IDC_HELP_COPY => {
+                let txt = get_text(self.help_text);
+                if !txt.trim().is_empty() && copy_text_to_clipboard(&txt) {
+                    nvda::speak(&t("User guide copied to clipboard"));
+                }
+            }
             _ => {}
+        }
+    }
+
+    fn resolve_track_for_listbox(&self, src: HWND, idx: usize) -> Option<TrackItem> {
+        let st = self.state.lock().unwrap();
+        if src == self.yt_results {
+            st.search_results.get(idx).cloned()
+        } else if src == self.yt_related {
+            st.related_videos.get(idx).cloned()
+        } else if src == self.disc_list {
+            st.discovery_items.get(idx).cloned()
+        } else if src == self.radar_list {
+            st.radar_items.get(idx).cloned()
+        } else if src == self.hist_list {
+            let len = st.settings.play_history.len();
+            if idx < len {
+                Some(st.settings.play_history[len - 1 - idx].clone())
+            } else {
+                None
+            }
+        } else if src == self.fav_list {
+            st.settings.favorites.get(idx).cloned()
+        } else {
+            None
+        }
+    }
+
+    fn is_track_listbox(&self, hwnd: HWND) -> bool {
+        !hwnd.0.is_null()
+            && (hwnd == self.yt_results
+                || hwnd == self.yt_related
+                || hwnd == self.disc_list
+                || hwnd == self.radar_list
+                || hwnd == self.hist_list
+                || hwnd == self.fav_list)
+    }
+
+    fn handle_context_menu(&self, src: HWND, x: i32, y: i32) -> bool {
+        if !self.is_track_listbox(src) {
+            return false;
+        }
+        unsafe {
+            let is_keyboard = x == -1 && y == -1;
+            if !is_keyboard {
+                let mut pt = POINT { x, y };
+                if ScreenToClient(src, &mut pt).as_bool() {
+                    let hit = SendMessageW(
+                        src,
+                        LB_ITEMFROMPOINT,
+                        WPARAM(0),
+                        LPARAM(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)),
+                    )
+                    .0 as u32;
+                    if (hit >> 16) == 0 {
+                        listbox_set_sel(src, (hit & 0xFFFF) as usize);
+                    }
+                }
+            }
+            let Some(idx) = listbox_get_sel(src) else {
+                return true;
+            };
+            let Some(track) = self.resolve_track_for_listbox(src, idx) else {
+                return true;
+            };
+
+            let (mx, my) = if is_keyboard {
+                let mut item_rc = RECT::default();
+                let res = SendMessageW(
+                    src,
+                    LB_GETITEMRECT,
+                    WPARAM(idx),
+                    LPARAM(&mut item_rc as *mut _ as isize),
+                )
+                .0;
+                let mut pt = if res >= 0 {
+                    POINT { x: item_rc.left + 20, y: item_rc.bottom }
+                } else {
+                    POINT { x: 20, y: 20 }
+                };
+                let _ = ClientToScreen(src, &mut pt);
+                (pt.x, pt.y)
+            } else {
+                (x, y)
+            };
+
+            if let Ok(st) = self.state.lock() {
+                sound_fx::play(&st.settings, "popup_open");
+            }
+
+            let Ok(menu) = CreatePopupMenu() else {
+                return true;
+            };
+            let is_fav_list = src == self.fav_list;
+            let fav_label = if is_fav_list {
+                t("Remove from Favorites")
+            } else {
+                t("Add to Favorites")
+            };
+            let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(wide(&t("Play")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 2, PCWSTR(wide(&t("Add to Queue")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(wide(&fav_label).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 4, PCWSTR(wide(&t("Download")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 5, PCWSTR(wide(&t("View Channel Videos")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 6, PCWSTR(wide(&t("Start Radio")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 7, PCWSTR(wide(&t("Video Comments")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, 8, PCWSTR(wide(&t("Copy Link")).as_ptr()));
+
+            let chosen = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
+                mx,
+                my,
+                0,
+                self.hwnd,
+                None,
+            )
+            .0 as usize;
+            let _ = DestroyMenu(menu);
+
+            match chosen {
+                1 => self.play_track(track, false),
+                2 => {
+                    let mut st = self.state.lock().unwrap();
+                    st.queue.push_back(track.clone());
+                    nvda::speak(&format!("Added {} to queue", track.title));
+                }
+                3 => {
+                    if is_fav_list {
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            if idx < st.settings.favorites.len() {
+                                st.settings.favorites.remove(idx);
+                                save_settings(&st.settings);
+                            }
+                        }
+                        self.refresh_favorites_list();
+                        nvda::speak(&t("Removed from favorites"));
+                    } else {
+                        let added = {
+                            let mut st = self.state.lock().unwrap();
+                            if !st.settings.favorites.iter().any(|f| f.url == track.url) {
+                                st.settings.favorites.push(track.clone());
+                                save_settings(&st.settings);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if added {
+                            self.refresh_favorites_list();
+                            nvda::speak(&format!("Added {} to favorites", track.title));
+                        } else {
+                            nvda::speak(&t("Already in favorites"));
+                        }
+                    }
+                }
+                4 => self.start_download(track.url),
+                5 => {
+                    let cid = if !track.channel_id.is_empty() {
+                        track.channel_id.clone()
+                    } else {
+                        track.channel_url.clone()
+                    };
+                    if !cid.is_empty() {
+                        if let Some(yt_idx) = self.tab_keys.iter().position(|k| k == "youtube") {
+                            self.switch_tab(yt_idx, false);
+                        }
+                        set_text(self.yt_status, &t("Loading channel videos..."));
+                        let tx = self.tx.clone();
+                        let hwnd_raw = self.hwnd.0 as isize;
+                        std::thread::spawn(move || match innertube::fetch_channel_videos(&cid) {
+                            Ok(items) => Self::post_event_from_bg(
+                                hwnd_raw,
+                                &tx,
+                                UiEvent::SearchDone { items, continuation: None, append: false },
+                            ),
+                            Err(e) => Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::SearchError(e)),
+                        });
+                    } else {
+                        nvda::speak(&t("No channel ID available for this item"));
+                    }
+                }
+                6 => {
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.radio_mode = true;
+                        sound_fx::play(&st.settings, "radio_start");
+                    }
+                    nvda::speak(&t("Radio mode started"));
+                    self.play_track(track, false);
+                }
+                7 => {
+                    let (limit, cookies) = {
+                        let st = self.state.lock().unwrap();
+                        (st.settings.comment_fetch_limit, st.settings.effective_cookies_path())
+                    };
+                    self.set_status(&t("Loading video comments..."));
+                    let url = track.url;
+                    let tx = self.tx.clone();
+                    let hwnd_raw = self.hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let res = ytdlp::fetch_comments(&url, limit, cookies.as_deref());
+                        Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::CommentsDone(res));
+                    });
+                }
+                8 => {
+                    if copy_text_to_clipboard(&track.url) {
+                        nvda::speak(&t("Link copied to clipboard"));
+                    }
+                }
+                _ => {}
+            }
+            true
         }
     }
 
@@ -2630,18 +3661,26 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
         }
     }
 
-    fn save_settings_from_ui(&self) {
-        unsafe {
-            let lang_idx = SendMessageW(self.set_lang, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as usize;
-            let theme_idx = SendMessageW(self.set_theme, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-            let verb_idx = SendMessageW(self.set_verbosity, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as usize;
-            let fmt_idx = SendMessageW(self.set_dl_fmt, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as usize;
+    fn save_settings_from_ui(&self, announce: bool) {
+        let verbs = [NVDA_VERBOSITY_OFF, NVDA_VERBOSITY_QUIET, NVDA_VERBOSITY_DEFAULT, NVDA_VERBOSITY_VERBOSE];
+        let fmts = ["mp3", "m4a", "opus", "flac", "wav"];
 
-            let is_checked = |h: HWND| SendMessageW(h, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1;
+        let lang_idx = combobox_get_sel(self.set_lang).unwrap_or(0);
+        let theme_idx = combobox_get_sel(self.set_theme).unwrap_or(0);
+        let search_mode_idx = combobox_get_sel(self.set_search_mode).unwrap_or(0);
+        let comment_idx = combobox_get_sel(self.set_comment_limit).unwrap_or(0);
+        let seek_idx = combobox_get_sel(self.set_seek_interval).unwrap_or(2);
+        let rate_idx = combobox_get_sel(self.set_playback_rate).unwrap_or(2);
+        let verb_idx = combobox_get_sel(self.set_verbosity).unwrap_or(2);
+        let fmt_idx = combobox_get_sel(self.set_dl_fmt).unwrap_or(0);
 
-            let verbs = [NVDA_VERBOSITY_OFF, NVDA_VERBOSITY_QUIET, NVDA_VERBOSITY_DEFAULT, NVDA_VERBOSITY_VERBOSE];
-            let fmts = ["mp3", "m4a", "opus", "flac", "wav"];
+        let vol = trackbar_get_pos(self.set_volume).clamp(0, 100);
+        let bass = trackbar_get_pos(self.set_bass).clamp(0, 100);
+        let sfx_vol = trackbar_get_pos(self.set_sfx_vol).clamp(0, 100);
 
+        let top;
+        let global_hk_enabled;
+        {
             let mut st = self.state.lock().unwrap();
             if let Some((code, _)) = AVAILABLE_LANGUAGES.get(lang_idx) {
                 st.settings.language = (*code).to_string();
@@ -2649,24 +3688,71 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             }
             st.settings.theme = if theme_idx == 1 { THEME_DARK.into() } else { THEME_LIGHT.into() };
             self.is_dark.set(theme_idx == 1);
+            st.settings.search_mode = if search_mode_idx == 1 { "ytmusic".into() } else { "youtube".into() };
+            st.settings.preferred_audio_language = get_text(self.set_pref_audio_lang).trim().to_string();
+            if let Some(&lim) = COMMENT_LIMIT_OPTIONS.get(comment_idx) {
+                st.settings.comment_fetch_limit = lim;
+            }
+            st.settings.always_on_top = checkbox_get(self.set_top);
+            st.settings.minimize_to_tray = checkbox_get(self.set_tray);
+            st.settings.monitor_clipboard_for_urls = checkbox_get(self.set_clipboard);
+            st.settings.auto_check_updates = checkbox_get(self.set_auto_updates);
+            st.settings.enable_search_suggestions = checkbox_get(self.set_search_suggestions);
+
+            if let Some(&(_, secs)) = SEEK_INTERVAL_OPTIONS.get(seek_idx) {
+                st.settings.seek_interval = secs;
+            }
+            st.settings.volume = vol;
+            if let Some(&(_, rate)) = PLAYBACK_RATE_OPTIONS.get(rate_idx) {
+                st.settings.playback_rate = rate;
+            }
+            st.settings.autoplay_enabled = checkbox_get(self.set_autoplay);
+            st.settings.auto_fetch_lyrics = checkbox_get(self.set_auto_lyrics);
+            st.settings.remember_playback_position = checkbox_get(self.set_remember_pos);
+            st.settings.enable_sponsorblock = checkbox_get(self.set_sponsorblock);
+            st.settings.prefer_high_bitrate_audio = checkbox_get(self.set_high_bitrate);
+
+            st.settings.spatial_audio_enabled = checkbox_get(self.set_spatial);
+            st.settings.equalizer_enabled = checkbox_get(self.set_eq);
+            st.settings.lossless_mode = checkbox_get(self.set_lossless);
+            st.settings.mono_audio = checkbox_get(self.set_mono);
+            st.settings.audio_normalization = checkbox_get(self.set_normalize);
+            st.settings.vocal_clarity_enabled = checkbox_get(self.set_vocal);
+            st.settings.night_mode_enabled = checkbox_get(self.set_night);
+            st.settings.bass_boost = bass;
+
             if let Some(&v) = verbs.get(verb_idx) {
                 st.settings.nvda_verbosity = v.to_string();
                 nvda::set_verbosity(v);
             }
+            st.settings.nvda_ducking_enabled = checkbox_get(self.set_ducking);
+            st.settings.enable_player_shortcuts = checkbox_get(self.set_player_shortcuts);
+
+            st.settings.sound_effects_enabled = checkbox_get(self.set_sfx);
+            st.settings.sound_effects_volume = sfx_vol;
+
+            for &(feat_id, cb) in &self.set_feat_checks {
+                features::set_feature_enabled(&mut st.settings, feat_id, checkbox_get(cb));
+            }
+
+            let dl_dir = get_text(self.set_dl_dir).trim().to_string();
+            if !dl_dir.is_empty() {
+                st.settings.download_dir = dl_dir;
+            }
             if let Some(&f) = fmts.get(fmt_idx) {
                 st.settings.download_audio_format = f.to_string();
             }
-            st.settings.nvda_ducking_enabled = is_checked(self.set_ducking);
-            st.settings.enable_sponsorblock = is_checked(self.set_sponsorblock);
-            st.settings.sound_effects_enabled = is_checked(self.set_sfx);
-            st.settings.auto_fetch_lyrics = is_checked(self.set_auto_lyrics);
-            st.settings.remember_playback_position = is_checked(self.set_remember_pos);
-            st.settings.minimize_to_tray = is_checked(self.set_tray);
-            st.settings.always_on_top = is_checked(self.set_top);
-            st.settings.monitor_clipboard_for_urls = is_checked(self.set_clipboard);
+            let cookies_str = get_text(self.set_cookies_path).trim().to_string();
+            st.settings.cookies_file_path = cookies_str.clone();
+            if !cookies_str.is_empty() {
+                st.settings.cookies_disabled = false;
+            }
 
-            let top = st.settings.always_on_top;
-            let tray = st.settings.minimize_to_tray;
+            st.sync_dsp_from_settings();
+
+            top = st.settings.always_on_top;
+            global_hk_enabled = features::is_feature_enabled(&st.settings, features::FEATURE_GLOBAL_HOTKEYS);
+            let tray = st.settings.minimize_to_tray && features::is_feature_enabled(&st.settings, features::FEATURE_SYSTEM_TRAY);
             if tray && !st.tray_active {
                 add_or_update_tray(self.hwnd, "Tunevia", true);
                 st.tray_active = true;
@@ -2675,8 +3761,19 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 st.tray_active = false;
             }
             save_settings(&st.settings);
-            drop(st);
+        }
 
+        trackbar_set_pos(self.pl_vol, vol);
+        combobox_set_sel(self.pl_rate, rate_idx);
+        combobox_set_sel(self.yt_mode, search_mode_idx);
+
+        if global_hk_enabled {
+            register_global_hotkeys(self.hwnd);
+        } else {
+            unregister_global_hotkeys(self.hwnd);
+        }
+
+        unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 if top { HWND_TOPMOST } else { HWND_NOTOPMOST },
@@ -2686,8 +3783,16 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 0,
                 SWP_NOMOVE | SWP_NOSIZE,
             );
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, true);
-            self.refresh_player_flags();
+            let _ = InvalidateRect(self.hwnd, None, true);
+            for &p in &self.tab_panels {
+                let _ = InvalidateRect(p, None, true);
+            }
+            for &pg in &self.set_pages {
+                let _ = InvalidateRect(pg, None, true);
+            }
+        }
+        self.refresh_player_flags();
+        if announce {
             self.set_status(&t("Settings saved."));
             nvda::speak(&t("Settings saved"));
         }
@@ -2703,8 +3808,17 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             let h = (rc.bottom - rc.top).max(300);
             let _ = MoveWindow(self.tab_ctrl, 8, 8, w - 16, h - 42, true);
             let _ = MoveWindow(self.status_bar, 8, h - 30, w - 16, 24, true);
+            let pw = (w - 28).max(360);
+            let ph = (h - 78).max(240);
             for &p in &self.tab_panels {
-                let _ = MoveWindow(p, 14, 40, w - 28, h - 78, true);
+                let _ = MoveWindow(p, 14, 40, pw, ph, true);
+            }
+            if !self.set_pages.is_empty() {
+                let page_w = (pw - 226).max(260);
+                let page_h = (ph - 16).max(220);
+                for &pg in &self.set_pages {
+                    let _ = MoveWindow(pg, 218, 8, page_w, page_h, true);
+                }
             }
         }
     }
@@ -2740,10 +3854,20 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 if let Some(ui) = current_ui() {
                     let sel = SendMessageW(ui.tab_ctrl, TCM_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                     if sel >= 0 {
-                        ui.switch_tab(sel as usize);
+                        ui.switch_tab(sel as usize, false);
                     }
                 }
                 return LRESULT(0);
+            }
+        }
+        WM_CONTEXTMENU => {
+            if let Some(ui) = current_ui() {
+                let src = HWND(wparam.0 as *mut _);
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if ui.handle_context_menu(src, x, y) {
+                    return LRESULT(0);
+                }
             }
         }
         WM_HSCROLL => {
@@ -2751,10 +3875,14 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             if let Some(ui) = current_ui() {
                 if src == ui.pl_vol {
                     let vol = SendMessageW(ui.pl_vol, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32;
+                    let clamped = vol.clamp(0, 100);
                     let mut st = ui.state.lock().unwrap();
-                    st.settings.volume = vol.clamp(0, 100);
+                    st.settings.volume = clamped;
                     st.sync_dsp_from_settings();
                     save_settings(&st.settings);
+                    drop(st);
+                    trackbar_set_pos(ui.set_volume, clamped);
+                    set_text(ui.set_volume_lbl, &format!("{} ({}%):", t("Volume"), clamped));
                 } else if src == ui.pl_seek {
                     let pos_scaled = SendMessageW(ui.pl_seek, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as f64;
                     let st = ui.state.lock().unwrap();
@@ -2764,6 +3892,18 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             vlc.set_time_ms(((pos_scaled / 1000.0) * len as f64) as i64);
                         }
                     }
+                } else if src == ui.set_volume {
+                    let vol = trackbar_get_pos(ui.set_volume).clamp(0, 100);
+                    set_text(ui.set_volume_lbl, &format!("{} ({}%):", t("Volume"), vol));
+                    ui.save_settings_from_ui(false);
+                } else if src == ui.set_bass {
+                    let bass = trackbar_get_pos(ui.set_bass).clamp(0, 100);
+                    set_text(ui.set_bass_lbl, &format!("{} ({}%):", t("Bass Boost"), bass));
+                    ui.save_settings_from_ui(false);
+                } else if src == ui.set_sfx_vol {
+                    let sv = trackbar_get_pos(ui.set_sfx_vol).clamp(0, 100);
+                    set_text(ui.set_sfx_vol_lbl, &format!("{} ({}%):", t("Sound Effects Volume"), sv));
+                    ui.save_settings_from_ui(false);
                 }
             }
             return LRESULT(0);
@@ -2813,7 +3953,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             return LRESULT(0);
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
             let hdc = HDC(wparam.0 as *mut _);
             if let Some(ui) = current_ui() {
                 if ui.is_dark.get() {

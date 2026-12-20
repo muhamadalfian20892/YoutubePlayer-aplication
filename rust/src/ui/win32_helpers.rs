@@ -6,20 +6,23 @@ use windows::Win32::Graphics::Gdi::{
     CreateFontW, HFONT, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE,
     FW_NORMAL, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    SHBrowseForFolderW, SHGetPathFromIDListW, Shell_NotifyIconW, BIF_NEWDIALOGSTYLE,
+    BIF_RETURNONLYFSDIRS, BROWSEINFOW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, LoadIconW, MessageBoxW, SendMessageW,
-    SetWindowTextW, IDI_APPLICATION, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
-    WM_USER,
+    SetWindowTextW, BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
+    IDI_APPLICATION, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WM_USER,
 };
 
 pub const WM_APP_EVENT: u32 = WM_USER + 100;
@@ -142,6 +145,104 @@ pub fn listbox_get_sel(hwnd: HWND) -> Option<usize> {
 pub fn listbox_set_sel(hwnd: HWND, idx: usize) {
     unsafe {
         SendMessageW(hwnd, LB_SETCURSEL, WPARAM(idx), LPARAM(0));
+    }
+}
+
+pub fn checkbox_get(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe { SendMessageW(hwnd, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1 }
+}
+
+pub fn checkbox_set(hwnd: HWND, checked: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        SendMessageW(hwnd, BM_SETCHECK, WPARAM(if checked { 1 } else { 0 }), LPARAM(0));
+    }
+}
+
+pub fn combobox_add(hwnd: HWND, text: &str) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let w = wide(text);
+    unsafe {
+        SendMessageW(hwnd, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+    }
+}
+
+pub fn combobox_get_sel(hwnd: HWND) -> Option<usize> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let idx = unsafe { SendMessageW(hwnd, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+    if idx >= 0 {
+        Some(idx as usize)
+    } else {
+        None
+    }
+}
+
+pub fn combobox_set_sel(hwnd: HWND, idx: usize) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        SendMessageW(hwnd, CB_SETCURSEL, WPARAM(idx), LPARAM(0));
+    }
+}
+
+pub fn trackbar_setup(hwnd: HWND, min: i32, max: i32, pos: i32) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        SendMessageW(hwnd, TBM_SETRANGEMIN, WPARAM(0), LPARAM(min as isize));
+        SendMessageW(hwnd, TBM_SETRANGEMAX, WPARAM(0), LPARAM(max as isize));
+        SendMessageW(hwnd, TBM_SETPOS, WPARAM(1), LPARAM(pos as isize));
+    }
+}
+
+pub fn trackbar_get_pos(hwnd: HWND) -> i32 {
+    if hwnd.0.is_null() {
+        return 0;
+    }
+    unsafe { SendMessageW(hwnd, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32 }
+}
+
+pub fn trackbar_set_pos(hwnd: HWND, pos: i32) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        SendMessageW(hwnd, TBM_SETPOS, WPARAM(1), LPARAM(pos as isize));
+    }
+}
+
+pub fn browse_folder_dialog(parent: HWND, title: &str) -> Option<PathBuf> {
+    let title_w = wide(title);
+    let bi = BROWSEINFOW {
+        hwndOwner: parent,
+        lpszTitle: PCWSTR(title_w.as_ptr()),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        ..Default::default()
+    };
+    unsafe {
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let ok = SHGetPathFromIDListW(pidl, windows::core::PWSTR(buf.as_mut_ptr())).as_bool();
+        CoTaskMemFree(Some(pidl as *const _));
+        if !ok {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
     }
 }
 
