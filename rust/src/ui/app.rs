@@ -2179,7 +2179,7 @@ impl MainUi {
         };
         set_text(
             self.pl_favorite,
-            if is_fav { &t("Favorited") } else { &t("Favorite") },
+            &t(if is_fav { "Favorited" } else { "Favorite" }),
         );
     }
 
@@ -2481,11 +2481,11 @@ impl MainUi {
         }
         set_text(
             self.yt_status,
-            if append {
-                &t("Loading more channel videos...")
+            &t(if append {
+                "Loading more channel videos..."
             } else {
-                &t("Loading channel videos...")
-            },
+                "Loading channel videos..."
+            }),
         );
         self.set_status(&t("Loading channel videos..."));
         nvda::speak(&t("Loading channel videos"));
@@ -3064,11 +3064,11 @@ impl MainUi {
         if rows.is_empty() {
             listbox_add(
                 self.hist_list,
-                if filter.is_empty() {
-                    &t("No playback history yet.")
+                &t(if filter.is_empty() {
+                    "No playback history yet."
                 } else {
-                    &t("No matching history entries.")
-                },
+                    "No matching history entries."
+                }),
             );
             return;
         }
@@ -3119,11 +3119,11 @@ impl MainUi {
         if items.is_empty() {
             listbox_add(
                 self.fav_list,
-                if is_playlist {
-                    &t("This playlist is empty. Right-click any track to add it.")
+                &t(if is_playlist {
+                    "This playlist is empty. Right-click any track to add it."
                 } else {
-                    &t("No favorites saved yet.")
-                },
+                    "No favorites saved yet."
+                }),
             );
             return;
         }
@@ -5281,11 +5281,11 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 if let Some(new_idx) = moved_to {
                     self.refresh_favorites_list();
                     listbox_set_sel(self.fav_list, new_idx);
-                    nvda::speak(if id == IDC_FAV_MOVE_UP {
-                        &t("Moved up")
+                    nvda::speak(&t(if id == IDC_FAV_MOVE_UP {
+                        "Moved up"
                     } else {
-                        &t("Moved down")
-                    });
+                        "Moved down"
+                    }));
                 }
             }
             IDC_FAV_REMOVE => {

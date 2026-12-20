@@ -103,7 +103,6 @@ mod inner {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Media::Audio::{
         waveOutClose, waveOutGetDevCapsW, waveOutGetNumDevs, waveOutOpen, waveOutPrepareHeader,
@@ -111,9 +110,19 @@ mod inner {
         WAVEHDR, WAVEOUTCAPSW, WAVE_MAPPER,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, WaitForSingleObject,
+        GetCurrentThread, SetEvent, SetThreadPriority, WaitForSingleObject,
         THREAD_PRIORITY_ABOVE_NORMAL,
     };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            lp_event_attributes: *const std::ffi::c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut std::ffi::c_void;
+    }
 
     use super::{encode_pcm_into, match_device_index, WinMmDevice};
 
@@ -139,14 +148,9 @@ mod inner {
                 )
             };
             if res == 0 {
-                let end = caps
-                    .szPname
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(caps.szPname.len());
-                let name = String::from_utf16_lossy(&caps.szPname[..end])
-                    .trim()
-                    .to_string();
+                let pname = caps.szPname;
+                let end = pname.iter().position(|&c| c == 0).unwrap_or(pname.len());
+                let name = String::from_utf16_lossy(&pname[..end]).trim().to_string();
                 devices.push(WinMmDevice {
                     id,
                     name,
@@ -264,7 +268,7 @@ mod inner {
             let bytes_per_frame = 2 * if use_float { 4 } else { 2 };
             let slot_bytes = slot_frames * bytes_per_frame;
             let sz = std::mem::size_of::<WAVEHDR>() as u32;
-            let mut slots = Vec::with_capacity(NUM_SLOTS);
+            let mut slots: Vec<PreparedSlot> = Vec::with_capacity(NUM_SLOTS);
 
             for _ in 0..NUM_SLOTS {
                 let mut buf = vec![0u8; slot_bytes].into_boxed_slice();
@@ -360,7 +364,11 @@ mod inner {
             let max_fifo_samples = (((sr as usize * MAX_FIFO_MS as usize) / 1000) * 2)
                 .max(slot_samples * NUM_SLOTS);
 
-            let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.ok()?;
+            let raw_evt = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+            if raw_evt.is_null() {
+                return None;
+            }
+            let event = HANDLE(raw_evt);
             let target_id = match_device_index(&list_winmm_devices(), device_hint);
             let Some(hw_out) = HwOutput::open(target_id, sr, slot_frames, event) else {
                 unsafe {
@@ -685,6 +693,7 @@ mod inner {
     const _KEEP: u32 = WINMM_WAVE_MAPPER;
 }
 
+#[allow(unused_imports)]
 pub use inner::{list_winmm_devices, WinMmOutput};
 
 #[cfg(test)]
