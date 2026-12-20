@@ -1,4 +1,9 @@
 use std::cell::RefCell;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -16,10 +21,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_DLGMODALFRAME, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-use super::state::SharedState;
+use super::state::{DownloadState, DownloadTask, SharedState, UiEvent};
 use super::win32_helpers::{
-    create_control, get_text, listbox_add, listbox_clear, listbox_get_sel, listbox_set_sel,
-    set_text, subclass_readonly_multiline_edit, wide, TBM_GETPOS,
+    browse_folder_dialog, combobox_add, combobox_get_sel, combobox_set_sel, create_control,
+    get_text, listbox_add, listbox_clear, listbox_get_sel, listbox_set_sel, open_file_dialog,
+    set_text, show_error, subclass_readonly_multiline_edit, wide, TBM_GETPOS, WM_APP_EVENT,
+    WM_DL_REFRESH,
 };
 use crate::core::constants::{
     EQUALIZER_BANDS, EQUALIZER_FREQUENCIES, EQUALIZER_PRESETS, SPATIAL_AUDIO_PRESETS,
@@ -27,7 +34,8 @@ use crate::core::constants::{
 use crate::core::i18n::t;
 use crate::core::nvda;
 use crate::core::settings::save_settings;
-use crate::core::utils::format_time_ms;
+use crate::core::utils::{format_time_ms, read_clipboard_text};
+use crate::network::ytdlp;
 
 const BST_CHECKED: usize = 1;
 const ID_OK: isize = 1;
@@ -411,10 +419,22 @@ struct SpatialCtx {
     chk_vocal: HWND,
     chk_night: HWND,
     chk_norm: HWND,
+    lbl_status: HWND,
 }
 
 thread_local! {
     static SPATIAL_CTX: RefCell<Option<SpatialCtx>> = const { RefCell::new(None) };
+}
+
+fn format_spatial_status(enabled: bool, preset: &str, width: i32, room: i32, depth: i32, lossless: bool) -> String {
+    if !enabled {
+        return "Spatial: Off".to_string();
+    }
+    let suffix = if lossless { " (Lossless bypass active)" } else { "" };
+    format!(
+        "Spatial: {} | Width {}% | Room {}% | Depth {}%{}",
+        preset, width, room, depth, suffix
+    )
 }
 
 fn apply_spatial_from_ui(ctx: &SpatialCtx) {
@@ -427,7 +447,7 @@ fn apply_spatial_from_ui(ctx: &SpatialCtx) {
         let vocal = SendMessageW(ctx.chk_vocal, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED;
         let night = SendMessageW(ctx.chk_night, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED;
         let norm = SendMessageW(ctx.chk_norm, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED;
-        if let Ok(mut st) = ctx.state.lock() {
+        let (preset, lossless) = if let Ok(mut st) = ctx.state.lock() {
             st.settings.spatial_audio_enabled = sp;
             st.settings.spatial_audio_width = width;
             st.settings.spatial_audio_room_size = room;
@@ -438,7 +458,14 @@ fn apply_spatial_from_ui(ctx: &SpatialCtx) {
             st.settings.audio_normalization = norm;
             st.sync_dsp_from_settings();
             save_settings(&st.settings);
-        }
+            (st.settings.spatial_audio_preset.clone(), st.settings.lossless_mode)
+        } else {
+            (String::from("Concert Hall"), false)
+        };
+        set_text(
+            ctx.lbl_status,
+            &format_spatial_status(sp, &preset, width, room, depth, lossless),
+        );
     }
 }
 
@@ -461,6 +488,7 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         let sel = SendMessageW(ctx.cmb_preset, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                         if sel >= 0 && (sel as usize) < SPATIAL_AUDIO_PRESETS.len() {
                             let (name, w, r, d) = SPATIAL_AUDIO_PRESETS[sel as usize];
+                            SendMessageW(ctx.chk_spatial, BM_SETCHECK, WPARAM(1), LPARAM(0));
                             SendMessageW(ctx.sld_width, TBM_SETPOS, WPARAM(1), LPARAM(w as isize));
                             SendMessageW(ctx.sld_room, TBM_SETPOS, WPARAM(1), LPARAM(r as isize));
                             SendMessageW(ctx.sld_depth, TBM_SETPOS, WPARAM(1), LPARAM(d as isize));
@@ -468,7 +496,7 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 st.settings.spatial_audio_preset = name.to_string();
                             }
                             apply_spatial_from_ui(ctx);
-                            nvda::speak(&format!("Spatial preset {}", name));
+                            nvda::speak(&format!("Spatial: {}", name));
                         }
                     }
                 });
@@ -478,6 +506,19 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 SPATIAL_CTX.with(|c| {
                     if let Some(ctx) = c.borrow().as_ref() {
                         apply_spatial_from_ui(ctx);
+                        if id == 301 {
+                            let on = SendMessageW(ctx.chk_spatial, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED;
+                            let preset = ctx
+                                .state
+                                .lock()
+                                .map(|st| st.settings.spatial_audio_preset.clone())
+                                .unwrap_or_else(|_| "Concert Hall".to_string());
+                            if on {
+                                nvda::speak(&format!("Spatial: {}", preset));
+                            } else {
+                                nvda::speak("Spatial: Off");
+                            }
+                        }
                     }
                 });
                 return LRESULT(0);
@@ -507,7 +548,7 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
 pub fn show_spatial_dialog(parent: HWND, font: HFONT, state: SharedState) {
     ensure_dialog_class("TuneviaSpatialDlg", spatial_proc);
-    let dlg = create_modal_window(parent, "TuneviaSpatialDlg", &t("Spatial Audio and DSP Settings"), 480, 390);
+    let dlg = create_modal_window(parent, "TuneviaSpatialDlg", &t("Spatial Audio and DSP Settings"), 480, 420);
     if dlg.0.is_null() {
         return;
     }
@@ -542,7 +583,16 @@ pub fn show_spatial_dialog(parent: HWND, font: HFONT, state: SharedState) {
     let chk_night = create_control("BUTTON", &t("Night Listening Mode"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 16, 238, 200, 24, dlg, 308, font);
     let chk_norm = create_control("BUTTON", &t("Loudness Normalization"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 16, 268, 220, 24, dlg, 309, font);
 
-    create_control("BUTTON", &t("Close"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), 350, 310, 100, 30, dlg, ID_OK, font);
+    let init_status = format_spatial_status(
+        s.spatial_audio_enabled,
+        &s.spatial_audio_preset,
+        s.spatial_audio_width,
+        s.spatial_audio_room_size,
+        s.spatial_audio_depth,
+        s.lossless_mode,
+    );
+    let lbl_status = create_control("STATIC", &init_status, WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 16, 302, 434, 22, dlg, 0, font);
+    create_control("BUTTON", &t("Close"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), 350, 336, 100, 30, dlg, ID_OK, font);
 
     unsafe {
         SendMessageW(chk_spatial, BM_SETCHECK, WPARAM(s.spatial_audio_enabled as usize), LPARAM(0));
@@ -579,6 +629,7 @@ pub fn show_spatial_dialog(parent: HWND, font: HFONT, state: SharedState) {
             chk_vocal,
             chk_night,
             chk_norm,
+            lbl_status,
         });
     });
 
@@ -783,4 +834,829 @@ pub fn show_input_dialog(parent: HWND, font: HFONT, title: &str, prompt: &str, i
 #[allow(dead_code)]
 pub fn format_bookmark_row(time_ms: i64, desc: &str) -> String {
     format!("{} - {}", format_time_ms(time_ms), desc)
+}
+
+// --- Search History Dialog (YouTube Tab & Tools Menu) ---
+
+pub enum SearchHistoryAction {
+    Run(String),
+    Clear,
+    Cancel,
+}
+
+struct SearchHistoryCtx {
+    items: Vec<String>,
+    list: HWND,
+    action: SearchHistoryAction,
+}
+
+thread_local! {
+    static SEARCH_HIST_CTX: RefCell<Option<SearchHistoryCtx>> = const { RefCell::new(None) };
+}
+
+const ID_SH_LIST: isize = 451;
+const ID_SH_CLEAR: isize = 452;
+
+unsafe extern "system" fn search_history_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as isize;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if id == ID_OK || (id == ID_SH_LIST && code == 2) {
+                let mut should_close = false;
+                SEARCH_HIST_CTX.with(|c| {
+                    if let Some(ctx) = c.borrow_mut().as_mut() {
+                        if let Some(sel) = listbox_get_sel(ctx.list) {
+                            if let Some(q) = ctx.items.get(sel).cloned() {
+                                ctx.action = SearchHistoryAction::Run(q);
+                                should_close = true;
+                            }
+                        }
+                    }
+                });
+                if should_close {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return LRESULT(0);
+            }
+            if id == ID_SH_CLEAR {
+                SEARCH_HIST_CTX.with(|c| {
+                    if let Some(ctx) = c.borrow_mut().as_mut() {
+                        if !ctx.items.is_empty() {
+                            ctx.action = SearchHistoryAction::Clear;
+                        }
+                    }
+                });
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            if id == ID_CANCEL {
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            let _ = PostMessageW(None, windows::Win32::UI::WindowsAndMessaging::WM_NULL, WPARAM(0), LPARAM(0));
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn show_search_history_dialog(
+    parent: HWND,
+    font: HFONT,
+    history_newest_first: &[String],
+) -> SearchHistoryAction {
+    ensure_dialog_class("TuneviaSearchHistDlg", search_history_proc);
+    let dlg = create_modal_window(parent, "TuneviaSearchHistDlg", &t("Search History"), 500, 395);
+    if dlg.0.is_null() {
+        return SearchHistoryAction::Cancel;
+    }
+
+    create_control(
+        "STATIC",
+        &t("Select a previous search query and press Enter to search:"),
+        WS_CHILD | WS_VISIBLE,
+        WINDOW_EX_STYLE(0),
+        14,
+        12,
+        456,
+        22,
+        dlg,
+        0,
+        font,
+    );
+    let list = create_control(
+        "LISTBOX",
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32),
+        WINDOW_EX_STYLE(0),
+        14,
+        40,
+        456,
+        248,
+        dlg,
+        ID_SH_LIST,
+        font,
+    );
+    let btn_search = create_control(
+        "BUTTON",
+        &t("Search"),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+        WINDOW_EX_STYLE(0),
+        14,
+        302,
+        100,
+        30,
+        dlg,
+        ID_OK,
+        font,
+    );
+    let btn_clear = create_control(
+        "BUTTON",
+        &t("Clear History"),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        WINDOW_EX_STYLE(0),
+        124,
+        302,
+        130,
+        30,
+        dlg,
+        ID_SH_CLEAR,
+        font,
+    );
+    create_control(
+        "BUTTON",
+        &t("Close"),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        WINDOW_EX_STYLE(0),
+        380,
+        302,
+        90,
+        30,
+        dlg,
+        ID_CANCEL,
+        font,
+    );
+
+    if history_newest_first.is_empty() {
+        listbox_add(list, &t("No search history yet."));
+        unsafe {
+            let _ = EnableWindow(btn_search, false);
+            let _ = EnableWindow(btn_clear, false);
+        }
+    } else {
+        for q in history_newest_first {
+            listbox_add(list, q);
+        }
+        listbox_set_sel(list, 0);
+    }
+
+    SEARCH_HIST_CTX.with(|c| {
+        *c.borrow_mut() = Some(SearchHistoryCtx {
+            items: history_newest_first.to_vec(),
+            list,
+            action: SearchHistoryAction::Cancel,
+        });
+    });
+
+    if history_newest_first.is_empty() {
+        nvda::speak(&t("Search History opened. No search history yet."));
+    } else {
+        nvda::speak(&format!("Search History, {} items", history_newest_first.len()));
+    }
+    unsafe {
+        let _ = SetFocus(list);
+    }
+    run_modal_loop(parent, dlg);
+
+    SEARCH_HIST_CTX.with(|c| {
+        c.borrow_mut()
+            .take()
+            .map(|ctx| ctx.action)
+            .unwrap_or(SearchHistoryAction::Cancel)
+    })
+}
+
+// --- Full YouTube Downloader Dialog (downloader_panel.py parity) ---
+
+const DL_AUDIO_FORMATS: &[&str] = &["mp3", "m4a", "opus", "flac", "wav"];
+
+const ID_DL_URL: isize = 701;
+const ID_DL_ADD: isize = 702;
+const ID_DL_PASTE: isize = 703;
+const ID_DL_IMPORT: isize = 704;
+const ID_DL_TYPE: isize = 705;
+const ID_DL_FMT: isize = 706;
+const ID_DL_DIR: isize = 707;
+const ID_DL_BROWSE: isize = 708;
+const ID_DL_QUEUE: isize = 709;
+const ID_DL_START: isize = 710;
+const ID_DL_REMOVE: isize = 711;
+const ID_DL_CLEAR_DONE: isize = 712;
+const ID_DL_UPDATE: isize = 713;
+
+static DOWNLOADER_HWND: AtomicIsize = AtomicIsize::new(0);
+static DOWNLOAD_WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
+static YTDLP_UPDATING: AtomicBool = AtomicBool::new(false);
+
+pub fn notify_downloader_dialog() {
+    let raw = DOWNLOADER_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(raw as *mut _), WM_DL_REFRESH, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+struct DownloaderCtx {
+    parent: HWND,
+    state: SharedState,
+    tx: mpsc::Sender<UiEvent>,
+    url_edit: HWND,
+    cmb_type: HWND,
+    cmb_fmt: HWND,
+    dir_edit: HWND,
+    queue_list: HWND,
+    lbl_status: HWND,
+    btn_start: HWND,
+    btn_remove: HWND,
+    btn_clear_done: HWND,
+    btn_update: HWND,
+}
+
+thread_local! {
+    static DL_CTX: RefCell<Option<DownloaderCtx>> = const { RefCell::new(None) };
+}
+
+fn post_ui_event(parent_raw: isize, tx: &mpsc::Sender<UiEvent>, ev: UiEvent) {
+    let _ = tx.send(ev);
+    unsafe {
+        let _ = PostMessageW(HWND(parent_raw as *mut _), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn enqueue_download_urls(ctx: &DownloaderCtx, entries: Vec<(String, String)>) -> usize {
+    if entries.is_empty() {
+        return 0;
+    }
+    let video_mode = combobox_get_sel(ctx.cmb_type).unwrap_or(0) == 1;
+    let fmt_idx = combobox_get_sel(ctx.cmb_fmt).unwrap_or(0);
+    let fmt = if video_mode {
+        "mp4".to_string()
+    } else {
+        DL_AUDIO_FORMATS.get(fmt_idx).copied().unwrap_or("mp3").to_string()
+    };
+    let mut added = 0usize;
+    if let Ok(mut st) = ctx.state.lock() {
+        for (url, title) in entries {
+            let trimmed = url.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let id = st.next_download_id;
+            st.next_download_id += 1;
+            st.downloads.push(DownloadTask {
+                id,
+                url: trimmed,
+                title,
+                video_mode,
+                format: fmt.clone(),
+                status: "Queued".to_string(),
+                state: DownloadState::Queued,
+                last_milestone: 0,
+            });
+            added += 1;
+        }
+    }
+    added
+}
+
+fn refresh_downloader_ui(ctx: &DownloaderCtx) {
+    let prev_sel = listbox_get_sel(ctx.queue_list);
+    let (rows, queued_cnt, running_cnt, done_cnt, last_status) = {
+        let st = ctx.state.lock().unwrap();
+        let rows: Vec<String> = st.downloads.iter().map(|d| d.display_row()).collect();
+        let queued = st.downloads.iter().filter(|d| d.state == DownloadState::Queued).count();
+        let running = st.downloads.iter().filter(|d| d.state == DownloadState::Running).count();
+        let done = st
+            .downloads
+            .iter()
+            .filter(|d| matches!(d.state, DownloadState::Finished | DownloadState::Error))
+            .count();
+        let active_msg = st
+            .downloads
+            .iter()
+            .find(|d| d.state == DownloadState::Running)
+            .map(|d| d.status.clone())
+            .or_else(|| st.downloads.last().map(|d| d.status.clone()));
+        (rows, queued, running, done, active_msg)
+    };
+
+    listbox_clear(ctx.queue_list);
+    if rows.is_empty() {
+        listbox_add(
+            ctx.queue_list,
+            &t("Download queue is empty. Enter a URL above and select Add URL."),
+        );
+    } else {
+        for row in &rows {
+            listbox_add(ctx.queue_list, row);
+        }
+        let sel = prev_sel.map(|i| i.min(rows.len() - 1)).unwrap_or(0);
+        listbox_set_sel(ctx.queue_list, sel);
+    }
+
+    let updating = YTDLP_UPDATING.load(Ordering::Relaxed);
+    let worker_busy = DOWNLOAD_WORKER_RUNNING.load(Ordering::Relaxed) || running_cnt > 0;
+    let status_text = if updating {
+        t("Updating yt-dlp component...")
+    } else if let Some(msg) = last_status {
+        format!("Queue: {} queued, {} active, {} done | {}", queued_cnt, running_cnt, done_cnt, msg)
+    } else {
+        t("Ready. Add one or more YouTube URLs to begin.")
+    };
+    set_text(ctx.lbl_status, &status_text);
+
+    unsafe {
+        let _ = EnableWindow(ctx.btn_start, !worker_busy && !updating);
+        let _ = EnableWindow(ctx.btn_remove, !rows.is_empty());
+        let _ = EnableWindow(ctx.btn_clear_done, done_cnt > 0);
+        let _ = EnableWindow(ctx.btn_update, !worker_busy && !updating);
+    }
+}
+
+fn spawn_download_worker(parent_raw: isize, state: SharedState, tx: mpsc::Sender<UiEvent>) {
+    if DOWNLOAD_WORKER_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    notify_downloader_dialog();
+    std::thread::spawn(move || {
+        struct RunningReset;
+        impl Drop for RunningReset {
+            fn drop(&mut self) {
+                DOWNLOAD_WORKER_RUNNING.store(false, Ordering::SeqCst);
+                notify_downloader_dialog();
+            }
+        }
+        let _reset = RunningReset;
+        let mut processed_count = 0usize;
+
+        loop {
+            let next_job = {
+                let mut st = state.lock().unwrap();
+                let dir = PathBuf::from(&st.settings.download_dir);
+                let cookies = st.settings.effective_cookies_path();
+                if let Some(task) = st.downloads.iter_mut().find(|d| d.state == DownloadState::Queued) {
+                    task.state = DownloadState::Running;
+                    task.status = "Starting download...".to_string();
+                    task.last_milestone = 0;
+                    Some((
+                        task.id,
+                        task.url.clone(),
+                        task.video_mode,
+                        task.format.clone(),
+                        dir,
+                        cookies,
+                    ))
+                } else {
+                    None
+                }
+            };
+
+            let Some((id, url, video_mode, format, dir, cookies)) = next_job else {
+                break;
+            };
+            processed_count += 1;
+            post_ui_event(
+                parent_raw,
+                &tx,
+                UiEvent::DownloadProgress {
+                    id,
+                    status: "Starting download...".to_string(),
+                },
+            );
+
+            let mut last_post = Instant::now() - Duration::from_secs(1);
+            let res = ytdlp::download_media(&url, &dir, video_mode, &format, cookies.as_deref(), |status| {
+                let is_important = status.starts_with("Converting") || status.contains("100%");
+                if is_important || last_post.elapsed() >= Duration::from_millis(200) {
+                    last_post = Instant::now();
+                    post_ui_event(
+                        parent_raw,
+                        &tx,
+                        UiEvent::DownloadProgress {
+                            id,
+                            status: status.to_string(),
+                        },
+                    );
+                }
+            });
+
+            match res {
+                Ok(msg) => post_ui_event(
+                    parent_raw,
+                    &tx,
+                    UiEvent::DownloadFinished {
+                        id,
+                        ok: true,
+                        message: msg,
+                    },
+                ),
+                Err(msg) => post_ui_event(
+                    parent_raw,
+                    &tx,
+                    UiEvent::DownloadFinished {
+                        id,
+                        ok: false,
+                        message: msg,
+                    },
+                ),
+            }
+        }
+
+        if processed_count > 1 {
+            nvda::speak(&t("All downloads complete."));
+        }
+    });
+}
+
+unsafe extern "system" fn downloader_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_DL_REFRESH => {
+            DL_CTX.with(|c| {
+                if let Some(ctx) = c.borrow().as_ref() {
+                    refresh_downloader_ui(ctx);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as isize;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            match id {
+                ID_OK | ID_DL_ADD => {
+                    DL_CTX.with(|c| {
+                        if let Some(ctx) = c.borrow().as_ref() {
+                            let raw = get_text(ctx.url_edit);
+                            let entries: Vec<(String, String)> = raw
+                                .lines()
+                                .map(|l| l.trim())
+                                .filter(|l| !l.is_empty())
+                                .map(|l| (l.to_string(), String::new()))
+                                .collect();
+                            if entries.is_empty() {
+                                nvda::speak(&t("Please enter a YouTube URL first."));
+                                let _ = SetFocus(ctx.url_edit);
+                                return;
+                            }
+                            let added = enqueue_download_urls(ctx, entries);
+                            set_text(ctx.url_edit, "");
+                            refresh_downloader_ui(ctx);
+                            nvda::speak(&format!("Added {} URL to download queue", added));
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                ID_DL_PASTE => {
+                    DL_CTX.with(|c| {
+                        if let Some(ctx) = c.borrow().as_ref() {
+                            let Some(clip) = read_clipboard_text() else {
+                                nvda::speak(&t("Clipboard is empty."));
+                                return;
+                            };
+                            let entries: Vec<(String, String)> = clip
+                                .lines()
+                                .map(|l| l.trim())
+                                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                                .map(|l| (l.to_string(), String::new()))
+                                .collect();
+                            if entries.is_empty() {
+                                nvda::speak(&t("Clipboard is empty."));
+                                return;
+                            }
+                            let added = enqueue_download_urls(ctx, entries);
+                            refresh_downloader_ui(ctx);
+                            nvda::speak(&format!("Pasted {} URL(s) to download queue", added));
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                ID_DL_IMPORT => {
+                    let filter = "Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+                    if let Some(path) = open_file_dialog(hwnd, &t("Import URLs from Text File"), filter) {
+                        match fs::read_to_string(&path) {
+                            Ok(body) => {
+                                let entries: Vec<(String, String)> = body
+                                    .lines()
+                                    .map(|l| l.trim())
+                                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                                    .map(|l| (l.to_string(), String::new()))
+                                    .collect();
+                                DL_CTX.with(|c| {
+                                    if let Some(ctx) = c.borrow().as_ref() {
+                                        let added = enqueue_download_urls(ctx, entries);
+                                        refresh_downloader_ui(ctx);
+                                        nvda::speak(&format!("Imported {} URL(s) to download queue", added));
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                show_error(hwnd, &t("Import Error"), &format!("Could not read file: {}", e));
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                ID_DL_TYPE if code == 1 => {
+                    DL_CTX.with(|c| {
+                        if let Some(ctx) = c.borrow().as_ref() {
+                            let video_mode = combobox_get_sel(ctx.cmb_type).unwrap_or(0) == 1;
+                            let _ = EnableWindow(ctx.cmb_fmt, !video_mode);
+                            nvda::speak(if video_mode {
+                                "Download type: Video and Audio"
+                            } else {
+                                "Download type: Audio Only"
+                            });
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                ID_DL_FMT if code == 1 => {
+                    DL_CTX.with(|c| {
+                        if let Some(ctx) = c.borrow().as_ref() {
+                            let idx = combobox_get_sel(ctx.cmb_fmt).unwrap_or(0);
+                            if let Some(&fmt) = DL_AUDIO_FORMATS.get(idx) {
+                                if let Ok(mut st) = ctx.state.lock() {
+                                    st.settings.download_audio_format = fmt.to_string();
+                                    save_settings(&st.settings);
+                                }
+                                nvda::speak(&format!("Audio format: {}", fmt));
+                            }
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                ID_DL_BROWSE => {
+                    if let Some(dir) = browse_folder_dialog(hwnd, &t("Select Download Folder")) {
+                        let dir_str = dir.to_string_lossy().into_owned();
+                        DL_CTX.with(|c| {
+                            if let Some(ctx) = c.borrow().as_ref() {
+                                set_text(ctx.dir_edit, &dir_str);
+                                if let Ok(mut st) = ctx.state.lock() {
+                                    st.settings.download_dir = dir_str;
+                                    save_settings(&st.settings);
+                                }
+                                nvda::speak(&t("Download folder updated"));
+                            }
+                        });
+                    }
+                    return LRESULT(0);
+                }
+                ID_DL_START => {
+                    let mut missing_dir = false;
+                    DL_CTX.with(|c| {
+                        if let Some(ctx) = c.borrow().as_ref() {
+                            let dir_text = get_text(ctx.dir_edit).trim().to_string();
+                            if dir_text.is_empty() {
+                                missing_dir = true;
+                                return;
+                            }
+                            if let Ok(mut st) = ctx.state.lock() {
+                                st.settings.download_dir = dir_text;
+                                let fmt_idx = combobox_get_sel(ctx.cmb_fmt).unwrap_or(0);
+                                if let Some(&fmt) = DL_AUDIO_FORMATS.get(fmt_idx) {
+                                    st.settings.download_audio_format = fmt.to_string();
+                                }
+                                save_settings(&st.settings);
+                            }
+
+                            // If user typed a URL directly and clicked Start Download, enqueue it automatically.
+                            let pending_url = get_text(ctx.url_edit).trim().to_string();
+                            if !pending_url.is_empty() {
+                                enqueue_download_urls(ctx, vec![(pending_url, String::new())]);
+                                set_text(ctx.url_edit, "");
+                            }
+
+                            let has_queued = ctx
+                                .state
+                                .lock()
+                                .map(|st| st.downloads.iter().any(|d| d.state == DownloadState::Queued))
+                                .unwrap_or(false);
+                            if !has_queued {
+                                refresh_downloader_ui(ctx);
+                                nvda::speak(&t("No queued items to download."));
+                                return;
+                            }
+
+                            refresh_downloader_ui(ctx);
+                            nvda::speak(&t("Starting downloads"));
+                            spawn_download_worker(ctx.parent.0 as isize, ctx.state.clone(), ctx.tx.clone());
+                        }
+                    });
+                    if missing_dir {
+                        show_error(hwnd, &t("YouTube Downloader"), &t("Please select a download folder."));
+                    }
+                    return LRESULT(0);
+                }
+                ID_DL_REMOVE => {
+                    DL_CTX.with(|c| {
+                        if let Some(ctx) = c.borrow().as_ref() {
+                            if let Some(sel) = listbox_get_sel(ctx.queue_list) {
+                                let removed = {
+                                    let mut st = ctx.state.lock().unwrap();
+                                    if sel < st.downloads.len() {
+                                        if st.downloads[sel].state == DownloadState::Running {
+                                            Err("Cannot remove an active download.")
+                                        } else {
+                                            st.downloads.remove(sel);
+                                            Ok(())
+                                        }
+                                    } else {
+                                        Err("No item selected.")
+                                    }
+                                };
+                                refresh_downloader_ui(ctx);
+                                match removed {
+                                    Ok(()) => nvda::speak(&t("Removed selected download item.")),
+                                    Err(msg) => nvda::speak(msg),
+                                }
+                            }
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                ID_DL_CLEAR_DONE => {
+                    DL_CTX.with(|c| {
+                        if let Some(ctx) = c.borrow().as_ref() {
+                            {
+                                let mut st = ctx.state.lock().unwrap();
+                                st.downloads
+                                    .retain(|d| !matches!(d.state, DownloadState::Finished | DownloadState::Error));
+                            }
+                            refresh_downloader_ui(ctx);
+                            nvda::speak(&t("Cleared completed downloads."));
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                ID_DL_UPDATE => {
+                    DL_CTX.with(|c| {
+                        if let Some(ctx) = c.borrow().as_ref() {
+                            if YTDLP_UPDATING.swap(true, Ordering::SeqCst) {
+                                return;
+                            }
+                            refresh_downloader_ui(ctx);
+                            nvda::speak(&t("Updating yt-dlp"));
+                            let parent_raw = ctx.parent.0 as isize;
+                            let tx = ctx.tx.clone();
+                            std::thread::spawn(move || {
+                                let res = ytdlp::ensure_or_update_yt_dlp(true)
+                                    .map(|p| format!("yt-dlp updated at {}", p.display()));
+                                YTDLP_UPDATING.store(false, Ordering::SeqCst);
+                                post_ui_event(parent_raw, &tx, UiEvent::YtDlpUpdateDone(res));
+                                notify_downloader_dialog();
+                            });
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                ID_CANCEL => {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            DOWNLOADER_HWND.store(0, Ordering::Relaxed);
+            let _ = PostMessageW(None, windows::Win32::UI::WindowsAndMessaging::WM_NULL, WPARAM(0), LPARAM(0));
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn show_downloader_dialog(
+    parent: HWND,
+    font: HFONT,
+    state: SharedState,
+    tx: mpsc::Sender<UiEvent>,
+    initial_url: Option<&str>,
+    enqueue_item: Option<(String, String)>,
+) {
+    ensure_dialog_class("TuneviaDownloaderDlg", downloader_proc);
+    let dlg = create_modal_window(parent, "TuneviaDownloaderDlg", &t("YouTube Downloader"), 700, 515);
+    if dlg.0.is_null() {
+        return;
+    }
+
+    let (dl_dir, dl_fmt) = {
+        let mut st = state.lock().unwrap();
+        let dir = st.settings.download_dir.clone();
+        let fmt = st.settings.download_audio_format.clone();
+        if let Some((url, title)) = enqueue_item {
+            let trimmed = url.trim().to_string();
+            if !trimmed.is_empty() {
+                let id = st.next_download_id;
+                st.next_download_id += 1;
+                st.downloads.push(DownloadTask {
+                    id,
+                    url: trimmed,
+                    title,
+                    video_mode: false,
+                    format: fmt.clone(),
+                    status: "Queued".to_string(),
+                    state: DownloadState::Queued,
+                    last_milestone: 0,
+                });
+            }
+        }
+        (dir, fmt)
+    };
+
+    create_control("STATIC", &t("YouTube URL:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 14, 14, 92, 22, dlg, 0, font);
+    let url_edit = create_control(
+        "EDIT",
+        initial_url.unwrap_or(""),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WINDOW_EX_STYLE(0),
+        108,
+        10,
+        310,
+        26,
+        dlg,
+        ID_DL_URL,
+        font,
+    );
+    create_control("BUTTON", &t("Add URL"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), 424, 9, 76, 28, dlg, ID_DL_ADD, font);
+    create_control("BUTTON", &t("Paste"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 506, 9, 64, 28, dlg, ID_DL_PASTE, font);
+    create_control("BUTTON", &t("Import (.txt)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 576, 9, 96, 28, dlg, ID_DL_IMPORT, font);
+
+    create_control("STATIC", &t("Download Type:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 14, 52, 104, 22, dlg, 0, font);
+    let cmb_type = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 122, 48, 155, 120, dlg, ID_DL_TYPE, font);
+    combobox_add(cmb_type, &t("Audio Only"));
+    combobox_add(cmb_type, &t("Video + Audio"));
+    combobox_set_sel(cmb_type, 0);
+
+    create_control("STATIC", &t("Audio Format:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 295, 52, 92, 22, dlg, 0, font);
+    let cmb_fmt = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 392, 48, 120, 160, dlg, ID_DL_FMT, font);
+    for (i, &f) in DL_AUDIO_FORMATS.iter().enumerate() {
+        combobox_add(cmb_fmt, f);
+        if f == dl_fmt {
+            combobox_set_sel(cmb_fmt, i);
+        }
+    }
+    if combobox_get_sel(cmb_fmt).is_none() {
+        combobox_set_sel(cmb_fmt, 0);
+    }
+
+    create_control("STATIC", &t("Download Folder:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 14, 88, 112, 22, dlg, 0, font);
+    let dir_edit = create_control("EDIT", &dl_dir, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 130, 84, 424, 26, dlg, ID_DL_DIR, font);
+    create_control("BUTTON", &t("Browse Folder..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 562, 83, 110, 28, dlg, ID_DL_BROWSE, font);
+
+    create_control("STATIC", &t("Download Queue:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 14, 120, 160, 22, dlg, 0, font);
+    let queue_list = create_control(
+        "LISTBOX",
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32),
+        WINDOW_EX_STYLE(0),
+        14,
+        144,
+        658,
+        250,
+        dlg,
+        ID_DL_QUEUE,
+        font,
+    );
+
+    let lbl_status = create_control("STATIC", "", WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 14, 402, 658, 22, dlg, 0, font);
+
+    let btn_start = create_control("BUTTON", &t("Start Download"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 14, 434, 122, 32, dlg, ID_DL_START, font);
+    let btn_remove = create_control("BUTTON", &t("Remove Selected"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 144, 434, 125, 32, dlg, ID_DL_REMOVE, font);
+    let btn_clear_done = create_control("BUTTON", &t("Clear Completed"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 277, 434, 125, 32, dlg, ID_DL_CLEAR_DONE, font);
+    let btn_update = create_control("BUTTON", &t("Update yt-dlp"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 410, 434, 115, 32, dlg, ID_DL_UPDATE, font);
+    create_control("BUTTON", &t("Close"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 582, 434, 90, 32, dlg, ID_CANCEL, font);
+
+    DOWNLOADER_HWND.store(dlg.0 as isize, Ordering::Relaxed);
+    DL_CTX.with(|c| {
+        let ctx = DownloaderCtx {
+            parent,
+            state,
+            tx,
+            url_edit,
+            cmb_type,
+            cmb_fmt,
+            dir_edit,
+            queue_list,
+            lbl_status,
+            btn_start,
+            btn_remove,
+            btn_clear_done,
+            btn_update,
+        };
+        refresh_downloader_ui(&ctx);
+        *c.borrow_mut() = Some(ctx);
+    });
+
+    nvda::speak(&t("YouTube Downloader opened"));
+    unsafe {
+        let _ = SetFocus(url_edit);
+    }
+    run_modal_loop(parent, dlg);
+    DOWNLOADER_HWND.store(0, Ordering::Relaxed);
+    DL_CTX.with(|c| {
+        *c.borrow_mut() = None;
+    });
 }

@@ -81,6 +81,13 @@ struct DspState {
     d2: usize,
     d3: usize,
     d4: usize,
+    tank_l: Vec<f32>,
+    tank_r: Vec<f32>,
+    tank_pos_l: usize,
+    tank_pos_r: usize,
+    tank_lp_l: f32,
+    tank_lp_r: f32,
+    tank_damp_alpha: f32,
     bass_alpha: f32,
     bass_lp_l: f32,
     bass_lp_r: f32,
@@ -95,6 +102,21 @@ struct DspState {
     was_spatial: bool,
 }
 
+impl DspState {
+    fn clear_spatial(&mut self) {
+        self.ring_l.fill(0.0);
+        self.ring_r.fill(0.0);
+        self.write_pos = 0;
+        self.tank_l.fill(0.0);
+        self.tank_r.fill(0.0);
+        self.tank_pos_l = 0;
+        self.tank_pos_r = 0;
+        self.tank_lp_l = 0.0;
+        self.tank_lp_r = 0.0;
+        self.was_spatial = false;
+    }
+}
+
 pub struct SpatialAudioProcessor {
     params: Mutex<DspParams>,
     duck: Mutex<(f32, Option<Instant>)>,
@@ -105,6 +127,8 @@ impl SpatialAudioProcessor {
     pub fn new(sample_rate: u32) -> Arc<Self> {
         let sr = sample_rate.max(8_000);
         let hist_frames = ((sr as f32 * 0.12) as usize).max(64);
+        let tank_l_len = ((sr as f32 * 0.061) as usize).max(64);
+        let tank_r_len = ((sr as f32 * 0.073) as usize).max(64);
         let state = DspState {
             sample_rate: sr,
             hist_frames,
@@ -115,6 +139,13 @@ impl SpatialAudioProcessor {
             d2: ((sr as f32 * 0.019) as usize).clamp(1, hist_frames - 1),
             d3: ((sr as f32 * 0.031) as usize).clamp(1, hist_frames - 1),
             d4: ((sr as f32 * 0.047) as usize).clamp(1, hist_frames - 1),
+            tank_l: vec![0.0; tank_l_len],
+            tank_r: vec![0.0; tank_r_len],
+            tank_pos_l: 0,
+            tank_pos_r: 0,
+            tank_lp_l: 0.0,
+            tank_lp_r: 0.0,
+            tank_damp_alpha: 1.0 - (-2.0 * PI * 3800.0 / sr as f32).exp(),
             bass_alpha: 1.0 - (-2.0 * PI * 135.0 / sr as f32).exp(),
             bass_lp_l: 0.0,
             bass_lp_r: 0.0,
@@ -161,9 +192,7 @@ impl SpatialAudioProcessor {
 
     pub fn reset(&self) {
         if let Ok(mut st) = self.state.lock() {
-            st.ring_l.fill(0.0);
-            st.ring_r.fill(0.0);
-            st.write_pos = 0;
+            st.clear_spatial();
             st.bass_lp_l = 0.0;
             st.bass_lp_r = 0.0;
             st.vc_prev_in = 0.0;
@@ -173,7 +202,6 @@ impl SpatialAudioProcessor {
             st.night_gain = 1.0;
             st.last_night_gain = 1.0;
             st.last_gain = None;
-            st.was_spatial = false;
         }
         if let Ok(mut d) = self.duck.lock() {
             d.1 = None;
@@ -210,6 +238,48 @@ impl SpatialAudioProcessor {
 
         if target_vol <= 0.0005 && prev_vol <= 0.0005 {
             samples.fill(0.0);
+            return;
+        }
+
+        // Ultra-fast pass-through when all DSP effects are off (always-attached pipeline stays ~0.1% CPU).
+        if !p.any_dsp_active() && active_duck >= 0.99 {
+            if st.was_spatial {
+                st.clear_spatial();
+            }
+            st.bass_lp_l = 0.0;
+            st.bass_lp_r = 0.0;
+            st.vc_prev_in = 0.0;
+            st.vc_prev_out = 0.0;
+            st.norm_gain = 1.0;
+            st.last_norm_gain = 1.0;
+            st.night_gain = 1.0;
+            st.last_night_gain = 1.0;
+
+            if (target_vol - 1.0).abs() < 1e-4 && (prev_vol - 1.0).abs() < 1e-4 {
+                for s in samples.iter_mut() {
+                    if !s.is_finite() {
+                        *s = 0.0;
+                    }
+                }
+                return;
+            }
+            let vol_step = (target_vol - prev_vol) / n_frames as f32;
+            let mut cur_vol = prev_vol;
+            for frame in samples.chunks_exact_mut(2) {
+                cur_vol += vol_step;
+                let l = if frame[0].is_finite() {
+                    frame[0] * cur_vol
+                } else {
+                    0.0
+                };
+                let r = if frame[1].is_finite() {
+                    frame[1] * cur_vol
+                } else {
+                    0.0
+                };
+                frame[0] = soft_clip(l);
+                frame[1] = soft_clip(r);
+            }
             return;
         }
 
@@ -262,7 +332,7 @@ impl SpatialAudioProcessor {
         let w = p.width as f32 / 100.0;
         let r = p.room_size as f32 / 100.0;
         let d = p.depth as f32 / 100.0;
-        let headroom_sp = 1.0 / (1.0 + 0.42 * (w - 1.0).max(0.0) + 0.22 * d + 0.20 * r);
+        let headroom_sp = 1.0 / (1.0 + 0.16 * (w - 1.0).max(0.0) + 0.12 * d + 0.10 * r);
         let use_reverb = use_spatial && (r > 0.01 || d > 0.01);
 
         if p.mono_enabled || !p.vocal_clarity {
@@ -270,23 +340,25 @@ impl SpatialAudioProcessor {
             st.vc_prev_out = 0.0;
         }
         if !use_spatial && st.was_spatial {
-            st.ring_l.fill(0.0);
-            st.ring_r.fill(0.0);
-            st.write_pos = 0;
-            st.was_spatial = false;
+            st.clear_spatial();
         } else if use_spatial {
             st.was_spatial = true;
         }
 
-        let c1 = 0.32 * d;
-        let c2 = 0.24 * r;
-        let c3 = 0.20 * r;
-        let c4 = 0.15 * r;
+        let c1 = 0.28 * d;
+        let c2 = 0.20 * r;
+        let c3 = 0.18 * (0.5 * d + 0.5 * r);
+        let c4 = 0.14 * r;
+        let tank_fb = (0.28 + 0.42 * r).clamp(0.0, 0.72);
+        let tank_wet = 0.38 * r + 0.14 * d;
+        let damp_alpha = st.tank_damp_alpha;
         let hist = st.hist_frames;
         let d1 = st.d1;
         let d2 = st.d2;
         let d3 = st.d3;
         let d4 = st.d4;
+        let tank_len_l = st.tank_l.len();
+        let tank_len_r = st.tank_r.len();
 
         let mut cur_norm = prev_norm;
         for frame in samples.chunks_exact_mut(2) {
@@ -327,19 +399,43 @@ impl SpatialAudioProcessor {
                     let s = 0.5 * (l - rv);
                     let m_sc = m * headroom_sp;
                     let s_sc = s * (w * headroom_sp);
-                    l = m_sc + s_sc;
-                    rv = m_sc - s_sc;
+                    let dry_l = m_sc + s_sc;
+                    let dry_r = m_sc - s_sc;
 
                     let wp = st.write_pos;
-                    st.ring_l[wp] = l;
-                    st.ring_r[wp] = rv;
+                    st.ring_l[wp] = dry_l;
+                    st.ring_r[wp] = dry_r;
                     if use_reverb {
                         let i1 = (wp + hist - d1) % hist;
                         let i2 = (wp + hist - d2) % hist;
                         let i3 = (wp + hist - d3) % hist;
                         let i4 = (wp + hist - d4) % hist;
-                        l += st.ring_r[i1] * c1 + st.ring_l[i2] * c2 - st.ring_r[i3] * c3 + st.ring_l[i4] * c4;
-                        rv += -st.ring_l[i1] * c1 + st.ring_r[i2] * c2 + st.ring_l[i3] * c3 - st.ring_r[i4] * c4;
+                        let er_l = st.ring_r[i1] * c1 + st.ring_l[i2] * c2
+                            - st.ring_r[i3] * c3
+                            + st.ring_l[i4] * c4;
+                        let er_r = -st.ring_l[i1] * c1 + st.ring_r[i2] * c2
+                            + st.ring_l[i3] * c3
+                            - st.ring_r[i4] * c4;
+
+                        // Warm orthogonal cross-coupled feedback hall diffusion tank.
+                        let tp_l = st.tank_pos_l;
+                        let tp_r = st.tank_pos_r;
+                        let dl = st.tank_l[tp_l];
+                        let dr = st.tank_r[tp_r];
+                        st.tank_lp_l += damp_alpha * (dl - st.tank_lp_l);
+                        st.tank_lp_r += damp_alpha * (dr - st.tank_lp_r);
+                        let rot_l = 0.70710678 * (st.tank_lp_l - st.tank_lp_r);
+                        let rot_r = 0.70710678 * (st.tank_lp_l + st.tank_lp_r);
+                        st.tank_l[tp_l] = (dry_l * 0.55 + er_l * 0.35) + rot_l * tank_fb;
+                        st.tank_r[tp_r] = (dry_r * 0.55 + er_r * 0.35) + rot_r * tank_fb;
+                        st.tank_pos_l = (tp_l + 1) % tank_len_l;
+                        st.tank_pos_r = (tp_r + 1) % tank_len_r;
+
+                        l = dry_l + er_l + rot_l * tank_wet;
+                        rv = dry_r + er_r + rot_r * tank_wet;
+                    } else {
+                        l = dry_l;
+                        rv = dry_r;
                     }
                     st.write_pos = (wp + 1) % hist;
                 }
@@ -421,5 +517,71 @@ mod tests {
         let mut buf = vec![0.5f32; 256];
         dsp.process_interleaved(&mut buf);
         assert!(buf.last().copied().unwrap().abs() <= 0.16);
+    }
+
+    #[test]
+    fn passthrough_is_transparent_when_dsp_disabled() {
+        let dsp = SpatialAudioProcessor::new(48_000);
+        dsp.configure(DspParams {
+            spatial_enabled: false,
+            volume_percent: 100,
+            ..Default::default()
+        });
+        let orig = vec![0.4f32, -0.25, 0.12, 0.65, -0.5, 0.3];
+        let mut buf = orig.clone();
+        dsp.process_interleaved(&mut buf);
+        assert_eq!(buf, orig);
+    }
+
+    #[test]
+    fn concert_hall_widens_stereo_and_produces_decaying_reverb_tail_without_clipping() {
+        let dsp = SpatialAudioProcessor::new(48_000);
+        dsp.configure(DspParams {
+            spatial_enabled: true,
+            width: 175,
+            room_size: 55,
+            depth: 45,
+            volume_percent: 100,
+            ..Default::default()
+        });
+
+        // Feed a 20ms stereo burst followed by 250ms of silence to measure widening & hall tail.
+        let burst_frames = 960;
+        let tail_frames = 12_000;
+        let mut buf = vec![0.0f32; (burst_frames + tail_frames) * 2];
+        for i in 0..burst_frames {
+            let t = i as f32 / 48_000.0;
+            buf[i * 2] = 0.65 * (2.0 * PI * 440.0 * t).sin();
+            buf[i * 2 + 1] = 0.45 * (2.0 * PI * 440.0 * t).sin();
+        }
+        dsp.process_interleaved(&mut buf);
+
+        // Verify peak stays strictly bounded below 1.0 (zero digital clipping).
+        let peak = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(peak > 0.3 && peak < 1.0, "unexpected peak: {}", peak);
+
+        // Verify distinct early/late Concert Hall reverb tail well after the 20ms burst ends (e.g. 80ms..160ms).
+        let mid_tail = &buf[3840 * 2..7680 * 2];
+        let tail_energy: f32 = mid_tail.iter().map(|&x| x * x).sum::<f32>() / mid_tail.len() as f32;
+        assert!(
+            tail_energy > 1e-4,
+            "Concert Hall reverb tail too weak: {}",
+            tail_energy
+        );
+
+        // Verify stereo decorrelation (L != R) in the Concert Hall tail.
+        let side_energy: f32 = mid_tail
+            .chunks_exact(2)
+            .map(|f| {
+                let s = 0.5 * (f[0] - f[1]);
+                s * s
+            })
+            .sum::<f32>()
+            / (mid_tail.len() / 2) as f32;
+        assert!(
+            side_energy > 1e-5,
+            "Concert Hall tail should be stereo-decorrelated: {}",
+            side_energy
+        );
     }
 }

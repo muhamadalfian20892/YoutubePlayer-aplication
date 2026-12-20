@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,17 @@ fn fast_player_client() -> Result<&'static Client, String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrackOption {
+    pub id: String,
+    pub display_name: String,
+    pub lang_code: String,
+    pub is_default: bool,
+    pub url: String,
+    pub content_length: Option<u64>,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FastAudioStream {
     pub stream_url: String,
     pub title: String,
@@ -52,10 +64,63 @@ pub struct FastAudioStream {
     pub content_length: Option<u64>,
     pub mime_type: String,
     pub user_agent: String,
+    pub audio_tracks: Vec<AudioTrackOption>,
+    pub active_audio_track_id: String,
 }
 
 fn visitor_data_cache() -> &'static Mutex<Option<(String, Instant)>> {
     VISITOR_DATA_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn post_json_with_retry(
+    client: &Client,
+    url: &str,
+    headers: &[(&str, &str)],
+    payload: &Value,
+    context: &str,
+) -> Result<Value, String> {
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let mut req = client.post(url);
+        for &(k, v) in headers {
+            req = req.header(k, v);
+        }
+        match req.json(payload).send() {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok_resp) => match ok_resp.bytes() {
+                    Ok(bytes) if !bytes.is_empty() => match serde_json::from_slice::<Value>(&bytes) {
+                        Ok(val) => return Ok(val),
+                        Err(e) => {
+                            last_err = format!("Invalid {} response: {}", context, e);
+                        }
+                    },
+                    Ok(_) => {
+                        last_err = format!("Invalid {} response: empty body", context);
+                    }
+                    Err(e) => {
+                        last_err = format!("Invalid {} response: {}", context, e);
+                    }
+                },
+                Err(e) => {
+                    let retryable = e
+                        .status()
+                        .map(|s| s.is_server_error() || s.as_u16() == 429)
+                        .unwrap_or(true);
+                    last_err = format!("{} HTTP error: {}", context, e);
+                    if !retryable {
+                        return Err(last_err);
+                    }
+                }
+            },
+            Err(e) => {
+                last_err = format!("{} request failed: {}", context, e);
+            }
+        }
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+    Err(last_err)
 }
 
 fn fetch_visitor_data_fresh(client: &Client) -> Result<String, String> {
@@ -69,18 +134,13 @@ fn fetch_visitor_data_fresh(client: &Client) -> Result<String, String> {
             }
         }
     });
-    let resp = client
-        .post("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
-        .header("User-Agent", UA)
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .json(&payload)
-        .send()
-        .map_err(|e| format!("visitor_id request failed: {}", e))?;
-    let val: Value = resp
-        .error_for_status()
-        .map_err(|e| format!("visitor_id HTTP error: {}", e))?
-        .json()
-        .map_err(|e| format!("visitor_id JSON error: {}", e))?;
+    let val = post_json_with_retry(
+        client,
+        "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+        &[("User-Agent", UA), ("Accept-Language", "en-US,en;q=0.9")],
+        &payload,
+        "visitor_id",
+    )?;
     let vd = val
         .pointer("/responseContext/visitorData")
         .and_then(|v| v.as_str())
@@ -122,10 +182,64 @@ fn extract_query_u64(url: &str, key: &str) -> Option<u64> {
     None
 }
 
-/// Parses an InnerTube `/youtubei/v1/player` JSON payload and extracts the best
-/// direct (non-ciphered) audio stream URL, byte length, MIME type, and basic metadata.
-/// Prefers `audio/mp4` (`itag=140`/`139`) over `audio/webm` so LibVLC starts without EOF seeks.
-pub fn parse_player_audio_stream(val: &Value, prefer_high_bitrate: bool) -> Option<FastAudioStream> {
+fn extract_lang_code_from_track_id(track_id: &str) -> String {
+    let trimmed = track_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return String::new();
+    }
+    let code = trimmed.split('.').next().unwrap_or("").trim();
+    code.to_ascii_lowercase()
+}
+
+fn select_audio_track<'a>(
+    tracks: &'a [AudioTrackOption],
+    preferred_lang: &str,
+) -> Option<&'a AudioTrackOption> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let pref = preferred_lang.trim().to_ascii_lowercase();
+    if !pref.is_empty() && pref != "default" && pref != "original" {
+        let pref_primary = pref.split(['-', '_']).next().unwrap_or(&pref);
+        let best_match = tracks
+            .iter()
+            .filter_map(|t| {
+                let lang_low = t.lang_code.to_ascii_lowercase();
+                let name_low = t.display_name.to_ascii_lowercase();
+                let lang_primary = lang_low.split(['-', '_']).next().unwrap_or(&lang_low);
+                let tier: u8 = if !lang_low.is_empty() && lang_low == pref {
+                    3
+                } else if !lang_primary.is_empty() && lang_primary == pref_primary {
+                    2
+                } else if name_low.contains(&pref) {
+                    1
+                } else {
+                    0
+                };
+                if tier == 0 {
+                    None
+                } else {
+                    let non_descriptive = !name_low.contains("descriptive");
+                    Some(((tier, non_descriptive, t.is_default), t))
+                }
+            })
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, t)| t);
+        if let Some(matched) = best_match {
+            return Some(matched);
+        }
+    }
+    tracks.iter().find(|t| t.is_default).or_else(|| tracks.first())
+}
+
+/// Parses an InnerTube `/youtubei/v1/player` JSON payload and extracts all distinct
+/// direct (non-ciphered) audio tracks plus the best active stream for `preferred_lang`.
+/// Prefers `audio/mp4` (`itag=140`/`139`) over `audio/webm` per track so LibVLC starts without EOF seeks.
+pub fn parse_player_audio_stream_with_lang(
+    val: &Value,
+    prefer_high_bitrate: bool,
+    preferred_lang: &str,
+) -> Option<FastAudioStream> {
     if let Some(status) = val
         .pointer("/playabilityStatus/status")
         .and_then(|v| v.as_str())
@@ -144,12 +258,15 @@ pub fn parse_player_audio_stream(val: &Value, prefer_high_bitrate: bool) -> Opti
         url: &'a str,
         bitrate: u64,
         container_rank: u8,
+        track_id: String,
+        display_name: String,
+        lang_code: String,
         is_default_audio: bool,
         content_length: Option<u64>,
         mime_type: String,
     }
 
-    let mut candidates: Vec<Candidate<'_>> = Vec::new();
+    let mut grouped: HashMap<String, Vec<Candidate<'_>>> = HashMap::new();
     for fmt in formats {
         // Skip ciphered entries that require JS signature decryption.
         if fmt.get("signatureCipher").is_some() || fmt.get("cipher").is_some() {
@@ -180,10 +297,44 @@ pub fn parse_player_audio_stream(val: &Value, prefer_high_bitrate: bool) -> Opti
         } else {
             0
         };
-        let is_default_audio = fmt
-            .pointer("/audioTrack/audioIsDefault")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+
+        let audio_track = fmt.get("audioTrack");
+        let (track_id, display_name, lang_code, is_default_audio) = if let Some(at) = audio_track {
+            let id = at
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_string();
+            let lang = extract_lang_code_from_track_id(&id);
+            let name = at
+                .get("displayName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    if !lang.is_empty() {
+                        lang.clone()
+                    } else {
+                        "Original".to_string()
+                    }
+                });
+            let is_def = at
+                .get("audioIsDefault")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (id, name, lang, is_def)
+        } else {
+            (
+                "default".to_string(),
+                "Original".to_string(),
+                String::new(),
+                true,
+            )
+        };
+
         let bitrate = fmt
             .get("averageBitrate")
             .or_else(|| fmt.get("bitrate"))
@@ -197,40 +348,79 @@ pub fn parse_player_audio_stream(val: &Value, prefer_high_bitrate: bool) -> Opti
             })
             .or_else(|| extract_query_u64(url, "clen"));
 
-        candidates.push(Candidate {
+        grouped.entry(track_id.clone()).or_default().push(Candidate {
             url,
             bitrate,
             container_rank,
+            track_id,
+            display_name,
+            lang_code,
             is_default_audio,
             content_length,
             mime_type: base_mime,
         });
     }
 
-    if candidates.is_empty() {
+    if grouped.is_empty() {
         return None;
     }
 
-    let chosen = if prefer_high_bitrate {
-        candidates
-            .into_iter()
-            .max_by_key(|c| (c.is_default_audio, c.container_rank, c.bitrate))?
-    } else {
-        let low_tier: Vec<Candidate<'_>> = candidates
-            .iter()
-            .filter(|c| c.bitrate > 0 && c.bitrate <= 96_000)
-            .cloned()
-            .collect();
-        if !low_tier.is_empty() {
-            low_tier
+    let mut audio_tracks: Vec<AudioTrackOption> = Vec::with_capacity(grouped.len());
+    for (_, group) in grouped {
+        let best = if prefer_high_bitrate {
+            group
                 .into_iter()
-                .max_by_key(|c| (c.is_default_audio, c.container_rank, c.bitrate))?
+                .max_by_key(|c| (c.container_rank, c.bitrate))?
         } else {
-            candidates
-                .into_iter()
-                .min_by_key(|c| (!c.is_default_audio, 2u8.saturating_sub(c.container_rank), c.bitrate))?
+            let low_tier: Vec<Candidate<'_>> = group
+                .iter()
+                .filter(|c| c.bitrate > 0 && c.bitrate <= 96_000)
+                .cloned()
+                .collect();
+            if !low_tier.is_empty() {
+                low_tier
+                    .into_iter()
+                    .max_by_key(|c| (c.container_rank, c.bitrate))?
+            } else {
+                group
+                    .into_iter()
+                    .min_by_key(|c| (2u8.saturating_sub(c.container_rank), c.bitrate))?
+            }
+        };
+        audio_tracks.push(AudioTrackOption {
+            id: best.track_id,
+            display_name: best.display_name,
+            lang_code: best.lang_code,
+            is_default: best.is_default_audio,
+            url: best.url.to_string(),
+            content_length: best.content_length,
+            mime_type: best.mime_type,
+        });
+    }
+
+    if !audio_tracks.iter().any(|t| t.is_default) {
+        if let Some(orig) = audio_tracks
+            .iter_mut()
+            .find(|t| t.display_name.to_ascii_lowercase().contains("original"))
+        {
+            orig.is_default = true;
+        } else if let Some(first) = audio_tracks.first_mut() {
+            first.is_default = true;
         }
-    };
+    }
+
+    audio_tracks.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let chosen = select_audio_track(&audio_tracks, preferred_lang)?.clone();
 
     let details = val.get("videoDetails");
     let title = details
@@ -254,14 +444,21 @@ pub fn parse_player_audio_stream(val: &Value, prefer_high_bitrate: bool) -> Opti
         .unwrap_or(0);
 
     Some(FastAudioStream {
-        stream_url: chosen.url.to_string(),
+        stream_url: chosen.url,
         title,
         uploader,
         duration_secs,
         content_length: chosen.content_length,
         mime_type: chosen.mime_type,
         user_agent: String::new(),
+        active_audio_track_id: chosen.id,
+        audio_tracks,
     })
+}
+
+/// Parses an InnerTube `/youtubei/v1/player` JSON payload using the default audio track.
+pub fn parse_player_audio_stream(val: &Value, prefer_high_bitrate: bool) -> Option<FastAudioStream> {
+    parse_player_audio_stream_with_lang(val, prefer_high_bitrate, "")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,12 +580,13 @@ fn probe_candidate_bounded(client: &Client, url: &str, user_agent: &str) -> bool
     }
 }
 
-/// Fast pure-Rust InnerTube `/youtubei/v1/player` audio stream resolver.
+/// Fast pure-Rust InnerTube `/youtubei/v1/player` audio stream resolver with language preference.
 /// Prioritizes `VISIONOS` with session-cached `visitorData`, falling back to `IOS` and `ANDROID`,
 /// and validates candidates with a bounded `&range=0-16383` probe.
-pub fn resolve_audio_stream_fast(
+pub fn resolve_audio_stream_fast_with_lang(
     video_id: &str,
     prefer_high_bitrate: bool,
+    preferred_lang: &str,
 ) -> Result<FastAudioStream, String> {
     let client = fast_player_client()?;
     let mut visitor_data = get_visitor_data(client)?;
@@ -402,6 +600,7 @@ pub fn resolve_audio_stream_fast(
 
     let mut last_err = String::from("No direct InnerTube audio stream available");
     for kind in kinds {
+        let mut decode_retries = 0u8;
         loop {
             let req = build_player_client_request(kind, video_id, &visitor_data);
             let resp = match client
@@ -417,6 +616,10 @@ pub fn resolve_audio_stream_fast(
                 Ok(r) => r,
                 Err(e) => {
                     last_err = format!("InnerTube player request failed: {}", e);
+                    if decode_retries == 0 {
+                        decode_retries += 1;
+                        continue;
+                    }
                     break;
                 }
             };
@@ -436,10 +639,33 @@ pub fn resolve_audio_stream_fast(
                     break;
                 }
             };
-            let val: Value = match ok_resp.json() {
+            let bytes = match ok_resp.bytes() {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => {
+                    last_err = "InnerTube player returned empty response body".to_string();
+                    if decode_retries == 0 {
+                        decode_retries += 1;
+                        continue;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("InnerTube player body read error: {}", e);
+                    if decode_retries == 0 {
+                        decode_retries += 1;
+                        continue;
+                    }
+                    break;
+                }
+            };
+            let val: Value = match serde_json::from_slice(&bytes) {
                 Ok(v) => v,
                 Err(e) => {
                     last_err = format!("InnerTube player JSON error: {}", e);
+                    if decode_retries == 0 {
+                        decode_retries += 1;
+                        continue;
+                    }
                     break;
                 }
             };
@@ -452,7 +678,9 @@ pub fn resolve_audio_stream_fast(
                 }
             }
 
-            if let Some(mut stream) = parse_player_audio_stream(&val, prefer_high_bitrate) {
+            if let Some(mut stream) =
+                parse_player_audio_stream_with_lang(&val, prefer_high_bitrate, preferred_lang)
+            {
                 stream.user_agent = req.ua.to_string();
                 if probe_candidate_bounded(client, &stream.stream_url, &stream.user_agent) {
                     return Ok(stream);
@@ -464,6 +692,13 @@ pub fn resolve_audio_stream_fast(
     }
 
     Err(last_err)
+}
+
+pub fn resolve_audio_stream_fast(
+    video_id: &str,
+    prefer_high_bitrate: bool,
+) -> Result<FastAudioStream, String> {
+    resolve_audio_stream_fast_with_lang(video_id, prefer_high_bitrate, "")
 }
 
 pub fn search_suggestions(query: &str) -> Vec<String> {
@@ -513,18 +748,13 @@ pub fn search_youtube(query: &str, continuation: Option<&str>) -> Result<(Vec<Tr
         payload["query"] = json!(query);
     }
 
-    let resp = client
-        .post("https://www.youtube.com/youtubei/v1/search")
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .json(&payload)
-        .send()
-        .map_err(|e| format!("Search request failed: {}", e))?;
-
-    let val: Value = resp
-        .error_for_status()
-        .map_err(|e| format!("Search HTTP error: {}", e))?
-        .json()
-        .map_err(|e| format!("Invalid search response: {}", e))?;
+    let val = post_json_with_retry(
+        client,
+        "https://www.youtube.com/youtubei/v1/search",
+        &[("Accept-Language", "en-US,en;q=0.9")],
+        &payload,
+        "search",
+    )?;
 
     Ok(parse_search_response(&val))
 }
@@ -545,19 +775,16 @@ pub fn search_ytmusic(query: &str) -> Result<(Vec<TrackItem>, Option<String>), S
         "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"
     });
 
-    if let Ok(resp) = client
-        .post("https://music.youtube.com/youtubei/v1/search")
-        .header("Origin", "https://music.youtube.com")
-        .json(&payload)
-        .send()
-    {
-        if let Ok(ok_resp) = resp.error_for_status() {
-            if let Ok(val) = ok_resp.json::<Value>() {
-                let items = parse_ytmusic_response(&val);
-                if !items.is_empty() {
-                    return Ok((items, None));
-                }
-            }
+    if let Ok(val) = post_json_with_retry(
+        client,
+        "https://music.youtube.com/youtubei/v1/search",
+        &[("Origin", "https://music.youtube.com")],
+        &payload,
+        "ytmusic search",
+    ) {
+        let items = parse_ytmusic_response(&val);
+        if !items.is_empty() {
+            return Ok((items, None));
         }
     }
     search_youtube(&format!("{} audio", query), None)
@@ -576,16 +803,13 @@ pub fn fetch_related(video_id: &str) -> Result<Vec<TrackItem>, String> {
         },
         "videoId": video_id
     });
-    let resp = client
-        .post("https://www.youtube.com/youtubei/v1/next")
-        .json(&payload)
-        .send()
-        .map_err(|e| format!("Related request failed: {}", e))?;
-    let val: Value = resp
-        .error_for_status()
-        .map_err(|e| format!("Related HTTP error: {}", e))?
-        .json()
-        .map_err(|e| format!("Invalid related response: {}", e))?;
+    let val = post_json_with_retry(
+        client,
+        "https://www.youtube.com/youtubei/v1/next",
+        &[],
+        &payload,
+        "related",
+    )?;
 
     Ok(parse_related_response(&val, video_id))
 }
@@ -619,16 +843,13 @@ pub fn fetch_channel_videos(channel_id: &str) -> Result<Vec<TrackItem>, String> 
         "browseId": browse_id,
         "params": "EgZ2aWRlb3PyBgQKAjoA"
     });
-    let resp = client
-        .post("https://www.youtube.com/youtubei/v1/browse")
-        .json(&payload)
-        .send()
-        .map_err(|e| format!("Channel browse failed: {}", e))?;
-    let val: Value = resp
-        .error_for_status()
-        .map_err(|e| format!("Channel HTTP error: {}", e))?
-        .json()
-        .map_err(|e| format!("Invalid channel JSON: {}", e))?;
+    let val = post_json_with_retry(
+        client,
+        "https://www.youtube.com/youtubei/v1/browse",
+        &[],
+        &payload,
+        "channel",
+    )?;
 
     let mut out = Vec::new();
     collect_video_renderers(&val, &mut out);
@@ -667,16 +888,13 @@ pub fn fetch_playlist_items(playlist_url_or_id: &str) -> Result<Vec<TrackItem>, 
         },
         "browseId": browse_id
     });
-    let resp = client
-        .post("https://www.youtube.com/youtubei/v1/browse")
-        .json(&payload)
-        .send()
-        .map_err(|e| format!("Playlist browse failed: {}", e))?;
-    let val: Value = resp
-        .error_for_status()
-        .map_err(|e| format!("Playlist HTTP error: {}", e))?
-        .json()
-        .map_err(|e| format!("Invalid playlist JSON: {}", e))?;
+    let val = post_json_with_retry(
+        client,
+        "https://www.youtube.com/youtubei/v1/browse",
+        &[],
+        &payload,
+        "playlist",
+    )?;
 
     let mut out = Vec::new();
     collect_video_renderers(&val, &mut out);
@@ -1065,5 +1283,95 @@ mod tests {
             }
         });
         assert!(parse_player_audio_stream(&cipher_only, true).is_none());
+    }
+
+    #[test]
+    fn parses_multi_audio_tracks_prefers_mp4_per_track_and_selects_preferred_lang() {
+        let sample = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "title": "Multi-Audio Video",
+                "author": "MrBeast",
+                "lengthSeconds": "600"
+            },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 145000,
+                        "contentLength": "9000000",
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=251&lang=en",
+                        "audioTrack": {
+                            "displayName": "English original",
+                            "id": "en.4",
+                            "audioIsDefault": true
+                        }
+                    },
+                    {
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 129000,
+                        "contentLength": "8000000",
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140&lang=en",
+                        "audioTrack": {
+                            "displayName": "English original",
+                            "id": "en.4",
+                            "audioIsDefault": true
+                        }
+                    },
+                    {
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 140000,
+                        "contentLength": "8800000",
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=251&lang=id",
+                        "audioTrack": {
+                            "displayName": "Indonesian",
+                            "id": "id.3",
+                            "audioIsDefault": false
+                        }
+                    },
+                    {
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 128000,
+                        "contentLength": "7900000",
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140&lang=id",
+                        "audioTrack": {
+                            "displayName": "Indonesian",
+                            "id": "id.3",
+                            "audioIsDefault": false
+                        }
+                    },
+                    {
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 128000,
+                        "contentLength": "7800000",
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140&lang=es",
+                        "audioTrack": {
+                            "displayName": "Spanish (Latin America)",
+                            "id": "es-419.3",
+                            "audioIsDefault": false
+                        }
+                    }
+                ]
+            }
+        });
+
+        let def = parse_player_audio_stream_with_lang(&sample, true, "").expect("default track");
+        assert_eq!(def.audio_tracks.len(), 3);
+        assert_eq!(def.active_audio_track_id, "en.4");
+        assert_eq!(def.stream_url, "https://rr1.googlevideo.com/videoplayback?itag=140&lang=en");
+        assert_eq!(def.audio_tracks[0].id, "en.4");
+        assert!(def.audio_tracks[0].is_default);
+        assert!(def.audio_tracks.iter().all(|t| t.mime_type == "audio/mp4"));
+
+        let id_pick = parse_player_audio_stream_with_lang(&sample, true, "id").expect("id track");
+        assert_eq!(id_pick.active_audio_track_id, "id.3");
+        assert_eq!(id_pick.stream_url, "https://rr1.googlevideo.com/videoplayback?itag=140&lang=id");
+
+        let es_pick = parse_player_audio_stream_with_lang(&sample, true, "es").expect("es subtag");
+        assert_eq!(es_pick.active_audio_track_id, "es-419.3");
+        assert_eq!(es_pick.stream_url, "https://rr1.googlevideo.com/videoplayback?itag=140&lang=es");
+
+        let fallback = parse_player_audio_stream_with_lang(&sample, true, "ja").expect("fallback");
+        assert_eq!(fallback.active_audio_track_id, "en.4");
     }
 }

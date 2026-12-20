@@ -2,8 +2,10 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use libloading::Library;
 
@@ -141,6 +143,7 @@ unsafe impl Sync for VlcApi {}
 struct PcmBridge {
     dsp: Arc<SpatialAudioProcessor>,
     winmm: WinMmOutput,
+    paused: Arc<AtomicBool>,
     scratch: Mutex<Vec<f32>>,
 }
 
@@ -149,13 +152,18 @@ unsafe extern "C" fn on_pcm_play(data: *mut c_void, samples: *const c_void, coun
         return;
     }
     let bridge = &*(data as *const PcmBridge);
+    if bridge.paused.load(Ordering::Acquire) {
+        return;
+    }
     let total_floats = (count as usize) * 2;
     let src = std::slice::from_raw_parts(samples as *const f32, total_floats);
     if let Ok(mut buf) = bridge.scratch.lock() {
         buf.clear();
         buf.extend_from_slice(src);
         bridge.dsp.process_interleaved(&mut buf);
-        bridge.winmm.write_f32(&buf);
+        if !bridge.paused.load(Ordering::Acquire) {
+            bridge.winmm.write_f32(&buf);
+        }
     }
 }
 
@@ -180,6 +188,7 @@ enum VlcControlCmd {
     Play,
     Pause,
     Stop,
+    Seek(i64),
     LoadAndPlay {
         source: CString,
         is_local: bool,
@@ -196,6 +205,8 @@ pub struct VlcEngine {
     player: *mut c_void,
     dsp: Arc<SpatialAudioProcessor>,
     pcm_bridge: Option<Box<PcmBridge>>,
+    paused: Arc<AtomicBool>,
+    pending_seek: Mutex<Option<(i64, Instant)>>,
     cmd_tx: mpsc::Sender<VlcControlCmd>,
     worker: Option<JoinHandle<()>>,
 }
@@ -274,6 +285,10 @@ fn build_media_options(
         opts.push(CString::new(":audio-resampler=none").unwrap());
     }
     opts
+}
+
+fn should_attach_dsp(lossless_bypass: bool, is_video_mode: bool, has_pcm_bridge: bool) -> bool {
+    !lossless_bypass && !is_video_mode && has_pcm_bridge
 }
 
 impl VlcEngine {
@@ -372,10 +387,12 @@ impl VlcEngine {
             return Err("libvlc_media_player_new returned null".to_string());
         }
 
+        let paused = Arc::new(AtomicBool::new(false));
         let pcm_bridge = WinMmOutput::open(DSP_SAMPLE_RATE).map(|winmm| {
             Box::new(PcmBridge {
                 dsp: dsp.clone(),
                 winmm,
+                paused: paused.clone(),
                 scratch: Mutex::new(Vec::with_capacity(4096)),
             })
         });
@@ -397,18 +414,56 @@ impl VlcEngine {
                 let instance_ptr = worker_instance_addr as *mut c_void;
                 let player_ptr = worker_player_addr as *mut c_void;
                 let bridge_ptr = worker_bridge_addr as *mut c_void;
-                while let Ok(cmd) = cmd_rx.recv() {
+                let mut next_cmd: Option<VlcControlCmd> = None;
+                loop {
+                    let cmd = match next_cmd.take() {
+                        Some(c) => c,
+                        None => match cmd_rx.recv() {
+                            Ok(c) => c,
+                            Err(_) => break,
+                        },
+                    };
                     match cmd {
-                        VlcControlCmd::Play => unsafe {
-                            let _ = (worker_api.libvlc_media_player_play)(player_ptr);
-                        },
-                        VlcControlCmd::Pause => unsafe {
-                            if let Some(set_pause) = worker_api.libvlc_media_player_set_pause {
-                                (set_pause)(player_ptr, 1);
-                            } else {
-                                (worker_api.libvlc_media_player_pause)(player_ptr);
+                        VlcControlCmd::Play | VlcControlCmd::Pause => {
+                            let mut want_pause = matches!(cmd, VlcControlCmd::Pause);
+                            while let Ok(peeked) = cmd_rx.try_recv() {
+                                match peeked {
+                                    VlcControlCmd::Play => want_pause = false,
+                                    VlcControlCmd::Pause => want_pause = true,
+                                    other => {
+                                        next_cmd = Some(other);
+                                        break;
+                                    }
+                                }
                             }
-                        },
+                            if want_pause {
+                                unsafe {
+                                    if let Some(set_pause) = worker_api.libvlc_media_player_set_pause {
+                                        (set_pause)(player_ptr, 1);
+                                    } else {
+                                        (worker_api.libvlc_media_player_pause)(player_ptr);
+                                    }
+                                }
+                            } else {
+                                unsafe {
+                                    let _ = (worker_api.libvlc_media_player_play)(player_ptr);
+                                }
+                            }
+                        }
+                        VlcControlCmd::Seek(mut target_ms) => {
+                            while let Ok(peeked) = cmd_rx.try_recv() {
+                                match peeked {
+                                    VlcControlCmd::Seek(newer_ms) => target_ms = newer_ms,
+                                    other => {
+                                        next_cmd = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            unsafe {
+                                (worker_api.libvlc_media_player_set_time)(player_ptr, target_ms);
+                            }
+                        }
                         VlcControlCmd::Stop => unsafe {
                             (worker_api.libvlc_media_player_stop)(player_ptr);
                         },
@@ -435,6 +490,29 @@ impl VlcEngine {
                             unsafe {
                                 for opt in &media_opts {
                                     (worker_api.libvlc_media_add_option)(media, opt.as_ptr());
+                                }
+                            }
+                            // If a Seek was queued immediately after LoadAndPlay (e.g. audio track switch
+                            // or resume position), fold it into :start-time so LibVLC seeks cleanly on open.
+                            let mut start_seek_ms: Option<i64> = None;
+                            while let Ok(peeked) = cmd_rx.try_recv() {
+                                match peeked {
+                                    VlcControlCmd::Seek(ms) => start_seek_ms = Some(ms),
+                                    other => {
+                                        next_cmd = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(ms) = start_seek_ms {
+                                if ms > 0 {
+                                    if let Ok(opt) =
+                                        CString::new(format!(":start-time={:.3}", ms as f64 / 1000.0))
+                                    {
+                                        unsafe {
+                                            (worker_api.libvlc_media_add_option)(media, opt.as_ptr());
+                                        }
+                                    }
                                 }
                             }
                             let want_dsp = attach_dsp && !bridge_ptr.is_null();
@@ -498,6 +576,8 @@ impl VlcEngine {
             player,
             dsp,
             pcm_bridge,
+            paused,
+            pending_seek: Mutex::new(None),
             cmd_tx,
             worker: Some(worker),
         })
@@ -507,14 +587,22 @@ impl VlcEngine {
         &mut self,
         source: &str,
         is_local: bool,
-        use_dsp_pipeline: bool,
+        _use_dsp_pipeline: bool,
         lossless_bypass: bool,
         is_video_mode: bool,
     ) -> Result<(), String> {
         let c_src = CString::new(source).map_err(|e| e.to_string())?;
         let media_opts = build_media_options(source, is_local, lossless_bypass, is_video_mode);
-        let attach_dsp = use_dsp_pipeline && !lossless_bypass && self.pcm_bridge.is_some();
+        let attach_dsp = should_attach_dsp(lossless_bypass, is_video_mode, self.pcm_bridge.is_some());
         let volume = self.dsp.params().volume_percent.clamp(0, 100);
+        self.paused.store(false, Ordering::Release);
+        if let Ok(mut pending) = self.pending_seek.lock() {
+            *pending = None;
+        }
+        self.dsp.reset();
+        if let Some(b) = &self.pcm_bridge {
+            b.winmm.reset();
+        }
         self.cmd_tx
             .send(VlcControlCmd::LoadAndPlay {
                 source: c_src,
@@ -535,16 +623,25 @@ impl VlcEngine {
     }
 
     pub fn play(&self) {
+        self.paused.store(false, Ordering::Release);
         let _ = self.cmd_tx.send(VlcControlCmd::Play);
     }
 
     pub fn pause(&self) {
+        self.paused.store(true, Ordering::Release);
+        if let Some(b) = &self.pcm_bridge {
+            b.winmm.reset();
+        }
         let _ = self.cmd_tx.send(VlcControlCmd::Pause);
     }
 
     pub fn stop(&self) {
         // Silence WinMM/DSP first so any blocked audio callback unblocks immediately,
         // then run blocking libvlc_media_player_stop off the UI thread.
+        self.paused.store(false, Ordering::Release);
+        if let Ok(mut pending) = self.pending_seek.lock() {
+            *pending = None;
+        }
         self.dsp.reset();
         if let Some(b) = &self.pcm_bridge {
             b.winmm.reset();
@@ -553,6 +650,16 @@ impl VlcEngine {
     }
 
     pub fn is_playing(&self) -> bool {
+        if self.paused.load(Ordering::Acquire) {
+            return false;
+        }
+        let state = self.state();
+        if matches!(
+            state,
+            PlayerState::Playing | PlayerState::Buffering | PlayerState::Opening
+        ) {
+            return true;
+        }
         unsafe { (self.api.libvlc_media_player_is_playing)(self.player) != 0 }
     }
 
@@ -562,13 +669,30 @@ impl VlcEngine {
     }
 
     pub fn get_time_ms(&self) -> i64 {
-        unsafe { (self.api.libvlc_media_player_get_time)(self.player) }
+        let live = unsafe { (self.api.libvlc_media_player_get_time)(self.player) };
+        if let Ok(mut pending) = self.pending_seek.lock() {
+            if let Some((target, ts)) = *pending {
+                if ts.elapsed() < Duration::from_millis(600)
+                    && (live < 0 || (live - target).abs() > 1500)
+                {
+                    return target;
+                }
+                *pending = None;
+            }
+        }
+        live
     }
 
     pub fn set_time_ms(&self, ms: i64) {
-        unsafe {
-            (self.api.libvlc_media_player_set_time)(self.player, ms.max(0));
+        let target = ms.max(0);
+        if let Ok(mut pending) = self.pending_seek.lock() {
+            *pending = Some((target, Instant::now()));
         }
+        self.dsp.reset();
+        if let Some(b) = &self.pcm_bridge {
+            b.winmm.reset();
+        }
+        let _ = self.cmd_tx.send(VlcControlCmd::Seek(target));
     }
 
     pub fn get_length_ms(&self) -> i64 {
@@ -746,5 +870,13 @@ mod tests {
         assert_eq!(PlayerState::from_raw(3), PlayerState::Playing);
         assert_eq!(PlayerState::from_raw(6), PlayerState::Ended);
         assert_eq!(PlayerState::from_raw(99), PlayerState::Error);
+    }
+
+    #[test]
+    fn always_attaches_dsp_for_non_lossless_audio_when_bridge_available() {
+        assert!(should_attach_dsp(false, false, true));
+        assert!(!should_attach_dsp(true, false, true));
+        assert!(!should_attach_dsp(false, true, true));
+        assert!(!should_attach_dsp(false, false, false));
     }
 }

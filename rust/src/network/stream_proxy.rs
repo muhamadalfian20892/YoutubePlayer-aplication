@@ -3,7 +3,8 @@
 //! LibVLC issues open-ended `Range: bytes=0-` requests, which YouTube GVS throttles down to
 //! ~25 KB/s on many tracks. This proxy translates LibVLC's byte-range requests into YouTube-native
 //! bounded `&range=start-end` chunks (256 KiB first chunk, then 1 MiB chunks) over a persistent
-//! keep-alive `reqwest::blocking::Client`, with a tiny 2-entry (512 KiB max) RAM head cache.
+//! keep-alive `reqwest::blocking::Client`, with a 2-entry (512 KiB max) RAM head cache plus a
+//! bounded 2 MiB (8 x 256 KiB) per-stream sliding chunk cache so +/-10s..60s seeks hit RAM in <1ms.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -16,8 +17,12 @@ use reqwest::blocking::Client;
 
 pub const FIRST_CHUNK_BYTES: u64 = 256 * 1024;
 pub const NEXT_CHUNK_BYTES: u64 = 1024 * 1024;
+pub const RECENT_CHUNK_BYTES: usize = 256 * 1024;
+pub const MAX_RECENT_CHUNKS: usize = 8;
+pub const MAX_RECENT_CACHE_BYTES: usize = MAX_RECENT_CHUNKS * RECENT_CHUNK_BYTES;
 pub const MAX_REGISTRATIONS: usize = 16;
 pub const MAX_HEAD_CACHE_ENTRIES: usize = 2;
+const MIN_PARTIAL_CACHE_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone)]
 struct RegisteredStream {
@@ -118,11 +123,112 @@ impl HeadCache {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedChunk {
+    start: u64,
+    data: Arc<Vec<u8>>,
+}
+
+/// Bounded 2 MiB (up to 8 x 256 KiB chunks) LRU cache scoped to the active stream so seeks hit RAM.
+#[derive(Debug, Default)]
+struct RecentChunkCache {
+    active_token: String,
+    chunks: VecDeque<CachedChunk>,
+    total_bytes: usize,
+}
+
+impl RecentChunkCache {
+    fn get_covering(&mut self, token: &str, pos: u64) -> Option<(Arc<Vec<u8>>, usize)> {
+        if self.active_token != token {
+            return None;
+        }
+        let best_idx = self
+            .chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| {
+                let end = c.start.saturating_add(c.data.len() as u64);
+                if c.start <= pos && pos < end {
+                    Some((idx, end - pos))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|&(_, rem)| rem)
+            .map(|(idx, _)| idx)?;
+
+        let item = self.chunks.remove(best_idx)?;
+        let offset = (pos - item.start) as usize;
+        let data = Arc::clone(&item.data);
+        self.chunks.push_back(item);
+        Some((data, offset))
+    }
+
+    fn next_cached_start_after(&self, token: &str, pos: u64) -> Option<u64> {
+        if self.active_token != token {
+            return None;
+        }
+        self.chunks
+            .iter()
+            .filter(|c| c.start > pos)
+            .map(|c| c.start)
+            .min()
+    }
+
+    fn insert(&mut self, token: &str, start: u64, data: Vec<u8>) {
+        let len = data.len();
+        if len == 0 || len > RECENT_CHUNK_BYTES {
+            return;
+        }
+        if self.active_token != token {
+            self.chunks.clear();
+            self.total_bytes = 0;
+            self.active_token = token.to_string();
+        }
+        let new_end = start.saturating_add(len as u64);
+        let mut idx = 0;
+        while idx < self.chunks.len() {
+            let c_start = self.chunks[idx].start;
+            let c_end = c_start.saturating_add(self.chunks[idx].data.len() as u64);
+            if c_start == start || (c_start >= start && c_end <= new_end) {
+                if let Some(removed) = self.chunks.remove(idx) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        while self.chunks.len() >= MAX_RECENT_CHUNKS
+            || self.total_bytes.saturating_add(len) > MAX_RECENT_CACHE_BYTES
+        {
+            if let Some(evicted) = self.chunks.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.data.len());
+            } else {
+                break;
+            }
+        }
+        self.total_bytes += len;
+        self.chunks.push_back(CachedChunk {
+            start,
+            data: Arc::new(data),
+        });
+    }
+
+    fn remove(&mut self, token: &str) {
+        if self.active_token == token {
+            self.chunks.clear();
+            self.total_bytes = 0;
+            self.active_token.clear();
+        }
+    }
+}
+
 struct ProxyState {
     port: u16,
     next_id: AtomicU64,
     registry: Mutex<StreamRegistry>,
     head_cache: Mutex<HeadCache>,
+    recent_cache: Mutex<RecentChunkCache>,
     client: Client,
 }
 
@@ -144,6 +250,26 @@ impl ProxyState {
     fn head_cache_insert(&self, token: String, bytes: Arc<Vec<u8>>) {
         if let Ok(mut cache) = self.head_cache.lock() {
             cache.insert(token, bytes);
+        }
+    }
+
+    fn recent_cache_get(&self, token: &str, pos: u64) -> Option<(Arc<Vec<u8>>, usize)> {
+        self.recent_cache
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get_covering(token, pos))
+    }
+
+    fn recent_cache_next_start(&self, token: &str, pos: u64) -> Option<u64> {
+        self.recent_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.next_cached_start_after(token, pos))
+    }
+
+    fn recent_cache_insert(&self, token: &str, start: u64, data: Vec<u8>) {
+        if let Ok(mut cache) = self.recent_cache.lock() {
+            cache.insert(token, start, data);
         }
     }
 }
@@ -173,6 +299,7 @@ fn ensure_proxy() -> Result<&'static Arc<ProxyState>, String> {
         next_id: AtomicU64::new(1),
         registry: Mutex::new(StreamRegistry::default()),
         head_cache: Mutex::new(HeadCache::default()),
+        recent_cache: Mutex::new(RecentChunkCache::default()),
         client,
     });
 
@@ -341,6 +468,9 @@ pub fn register_stream(
         if let Ok(mut cache) = state.head_cache.lock() {
             cache.remove(&old_tok);
         }
+        if let Ok(mut recent) = state.recent_cache.lock() {
+            recent.remove(&old_tok);
+        }
     }
     Ok(format!(
         "http://127.0.0.1:{}/stream/{}.{}",
@@ -488,31 +618,48 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
     }
 
     let mut pos = start;
-
-    // Fast path: serve initial bytes immediately from the bounded 2-entry RAM head cache.
-    if let Some(head) = state.head_cache_get(&reg.token) {
-        let cached_len = head.len() as u64;
-        if pos < cached_len {
-            let slice_end = (end + 1).min(cached_len) as usize;
-            let slice_start = pos as usize;
-            if stream.write_all(&head[slice_start..slice_end]).is_err() {
-                return;
-            }
-            let _ = stream.flush();
-            pos = slice_end as u64;
-        }
-    }
-
     let mut buf = [0u8; 32 * 1024];
     let mut first_upstream = true;
     while pos <= end {
+        // Fast path 1: serve initial bytes immediately from the bounded 2-entry RAM head cache.
+        if let Some(head) = state.head_cache_get(&reg.token) {
+            let cached_len = head.len() as u64;
+            if pos < cached_len {
+                let slice_end = (end + 1).min(cached_len) as usize;
+                let slice_start = pos as usize;
+                if stream.write_all(&head[slice_start..slice_end]).is_err() {
+                    return;
+                }
+                let _ = stream.flush();
+                pos = slice_end as u64;
+                continue;
+            }
+        }
+
+        // Fast path 2: serve recent seek/playback bytes from the bounded 2 MiB active-stream RAM cache.
+        if let Some((chunk, offset)) = state.recent_cache_get(&reg.token, pos) {
+            let avail = (chunk.len() - offset) as u64;
+            let take = avail.min(end - pos + 1) as usize;
+            if stream.write_all(&chunk[offset..offset + take]).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            pos += take as u64;
+            continue;
+        }
+
         let chunk_size = if first_upstream && pos == 0 {
             FIRST_CHUNK_BYTES
         } else {
             NEXT_CHUNK_BYTES
         };
         first_upstream = false;
-        let chunk_end = pos.saturating_add(chunk_size - 1).min(end);
+        let mut chunk_end = pos.saturating_add(chunk_size - 1).min(end);
+        if let Some(next_cached) = state.recent_cache_next_start(&reg.token, pos) {
+            if next_cached > pos && next_cached <= chunk_end {
+                chunk_end = next_cached - 1;
+            }
+        }
         let expected = chunk_end - pos + 1;
 
         let mut fetched_ok = false;
@@ -542,6 +689,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
                 None
             };
 
+            let mut cache_chunk_start = pos;
+            let mut cache_acc: Vec<u8> = Vec::with_capacity(
+                (expected as usize).min(RECENT_CHUNK_BYTES),
+            );
+
             let mut copied: u64 = 0;
             let mut upstream_err = false;
             while copied < expected {
@@ -552,8 +704,26 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
                         if let Some(ref mut cap) = head_capture {
                             cap.extend_from_slice(&buf[..n]);
                         }
+                        let mut slice = &buf[..n];
+                        while !slice.is_empty() {
+                            let space = RECENT_CHUNK_BYTES - cache_acc.len();
+                            let take = space.min(slice.len());
+                            cache_acc.extend_from_slice(&slice[..take]);
+                            slice = &slice[take..];
+                            if cache_acc.len() == RECENT_CHUNK_BYTES {
+                                let completed = std::mem::replace(
+                                    &mut cache_acc,
+                                    Vec::with_capacity(RECENT_CHUNK_BYTES),
+                                );
+                                state.recent_cache_insert(&reg.token, cache_chunk_start, completed);
+                                cache_chunk_start += RECENT_CHUNK_BYTES as u64;
+                            }
+                        }
                         if stream.write_all(&buf[..n]).is_err() {
-                            // Client closed socket (seek/stop/skip); stop upstream work immediately.
+                            // Save any substantial partial chunk already fetched before client closed socket.
+                            if cache_acc.len() >= MIN_PARTIAL_CACHE_BYTES {
+                                state.recent_cache_insert(&reg.token, cache_chunk_start, cache_acc);
+                            }
                             return;
                         }
                         copied += n as u64;
@@ -564,6 +734,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
                         break;
                     }
                 }
+            }
+
+            if !cache_acc.is_empty() && (!upstream_err || cache_acc.len() >= MIN_PARTIAL_CACHE_BYTES)
+            {
+                state.recent_cache_insert(&reg.token, cache_chunk_start, cache_acc);
             }
 
             if let Some(cap) = head_capture {
@@ -703,5 +878,38 @@ mod tests {
         assert!(reg.contains("s1"));
         assert!(!reg.contains("s2"));
         assert!(reg.contains("s17"));
+    }
+
+    #[test]
+    fn recent_chunk_cache_serves_sliding_ranges_and_enforces_2mib_cap() {
+        let mut cache = RecentChunkCache::default();
+        for i in 0..10u64 {
+            let start = i * RECENT_CHUNK_BYTES as u64;
+            cache.insert("s1", start, vec![i as u8; RECENT_CHUNK_BYTES]);
+        }
+        assert_eq!(cache.chunks.len(), MAX_RECENT_CHUNKS);
+        assert_eq!(cache.total_bytes, MAX_RECENT_CACHE_BYTES);
+        assert!(cache.get_covering("s1", 0).is_none());
+        assert!(cache.get_covering("s1", RECENT_CHUNK_BYTES as u64).is_none());
+
+        // Chunk 2 starts at 2 * 256 KiB and should be present with exact byte offset.
+        let seek_pos = 2 * RECENT_CHUNK_BYTES as u64 + 1234;
+        let (chunk, off) = cache.get_covering("s1", seek_pos).expect("chunk 2 hit");
+        assert_eq!(off, 1234);
+        assert_eq!(chunk[off], 2u8);
+
+        // Next cached gap boundary lookup.
+        assert_eq!(
+            cache.next_cached_start_after("s1", 100),
+            Some(2 * RECENT_CHUNK_BYTES as u64)
+        );
+
+        // Switching to a new active stream clears previous stream chunks to keep RAM <= 2 MiB.
+        cache.insert("s2", 0, vec![9u8; 4096]);
+        assert!(cache.get_covering("s1", seek_pos).is_none());
+        let (s2_chunk, s2_off) = cache.get_covering("s2", 100).expect("s2 hit");
+        assert_eq!(s2_off, 100);
+        assert_eq!(s2_chunk[100], 9u8);
+        assert_eq!(cache.total_bytes, 4096);
     }
 }

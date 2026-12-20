@@ -15,6 +15,10 @@ use crate::core::paths;
 use crate::core::utils::{get_youtube_video_id, is_youtube_url};
 use crate::network::{innertube, stream_proxy};
 
+pub use crate::network::innertube::AudioTrackOption;
+
+const DEFAULT_TRACK_PROXY_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -36,6 +40,9 @@ pub struct ResolvedStream {
     pub duration_secs: u64,
     pub chapters: Vec<ChapterInfo>,
     pub fetched_at: Instant,
+    pub audio_tracks: Vec<AudioTrackOption>,
+    pub active_audio_track_id: String,
+    pub user_agent: String,
 }
 
 #[derive(Debug, Clone)]
@@ -135,7 +142,7 @@ impl<T: Clone> SingleFlight<T> {
 
 /// Latest-wins 1-slot queue so rapid browsing drops stale prebuffer requests instead of piling up.
 struct PrebufferQueue {
-    pending: Mutex<Option<(String, bool)>>,
+    pending: Mutex<Option<(String, bool, String)>>,
     notify: Condvar,
 }
 
@@ -147,14 +154,14 @@ impl PrebufferQueue {
         }
     }
 
-    fn enqueue(&self, url: String, prefer_high_bitrate: bool) {
+    fn enqueue(&self, url: String, prefer_high_bitrate: bool, preferred_lang: String) {
         if let Ok(mut guard) = self.pending.lock() {
-            *guard = Some((url, prefer_high_bitrate));
+            *guard = Some((url, prefer_high_bitrate, preferred_lang));
             self.notify.notify_one();
         }
     }
 
-    fn take_blocking(&self) -> (String, bool) {
+    fn take_blocking(&self) -> (String, bool, String) {
         let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(item) = guard.take() {
@@ -445,6 +452,9 @@ fn parse_resolved_stream(val: &Value, video_mode: bool) -> Result<ResolvedStream
         duration_secs,
         chapters,
         fetched_at: Instant::now(),
+        audio_tracks: Vec::new(),
+        active_audio_track_id: String::new(),
+        user_agent: String::new(),
     })
 }
 
@@ -565,17 +575,49 @@ pub fn invalidate_cached_stream(url: &str) {
     }
 }
 
+fn normalize_lang_key(preferred_lang: &str) -> String {
+    let trimmed = preferred_lang.trim().to_ascii_lowercase();
+    if trimmed == "default" || trimmed == "original" {
+        String::new()
+    } else {
+        trimmed
+    }
+}
+
+/// Registers an individual `AudioTrackOption` through the local loopback Range proxy when eligible,
+/// allowing sub-200ms in-place audio language switching without re-querying InnerTube.
+pub fn proxy_audio_track(track: &AudioTrackOption, user_agent: &str) -> String {
+    if stream_proxy::is_proxyable_youtube_stream(&track.url, track.content_length) {
+        let ua = if user_agent.trim().is_empty() {
+            DEFAULT_TRACK_PROXY_UA
+        } else {
+            user_agent
+        };
+        if let Ok(local_url) = stream_proxy::register_stream(
+            track.url.clone(),
+            track.content_length.unwrap_or(0),
+            track.mime_type.clone(),
+            ua.to_string(),
+        ) {
+            return local_url;
+        }
+    }
+    track.url.clone()
+}
+
 /// Pure-Rust InnerTube + local chunked proxy resolution (never spawns yt-dlp.exe).
 fn resolve_youtube_audio_fast_cached(
     url: &str,
     prefer_high_bitrate: bool,
+    preferred_lang: &str,
 ) -> Result<ResolvedStream, String> {
     if !is_youtube_url(url) && url.trim().len() != 11 {
         return Err("Not a YouTube URL".to_string());
     }
     let video_id = get_youtube_video_id(url)
         .ok_or_else(|| "Could not extract YouTube video ID".to_string())?;
-    let cache_key = format!("{}|{}|false", url, prefer_high_bitrate);
+    let lang_key = normalize_lang_key(preferred_lang);
+    let cache_key = format!("{}|{}|false|{}", url, prefer_high_bitrate, lang_key);
     if let Some(hit) = get_cached_stream(&cache_key) {
         return Ok(hit);
     }
@@ -584,7 +626,8 @@ fn resolve_youtube_audio_fast_cached(
         if let Some(hit) = get_cached_stream(&cache_key) {
             return Ok(hit);
         }
-        let fast = innertube::resolve_audio_stream_fast(&video_id, prefer_high_bitrate)?;
+        let fast =
+            innertube::resolve_audio_stream_fast_with_lang(&video_id, prefer_high_bitrate, &lang_key)?;
         let stream_url = if stream_proxy::is_proxyable_youtube_stream(
             &fast.stream_url,
             fast.content_length,
@@ -609,19 +652,24 @@ fn resolve_youtube_audio_fast_cached(
             duration_secs: fast.duration_secs,
             chapters: Vec::new(),
             fetched_at: Instant::now(),
+            audio_tracks: fast.audio_tracks,
+            active_audio_track_id: fast.active_audio_track_id,
+            user_agent: fast.user_agent,
         };
         cache_resolved(cache_key.clone(), &resolved);
         Ok(resolved)
     })
 }
 
-pub fn resolve_stream(
+pub fn resolve_stream_with_lang(
     url: &str,
     cookies: Option<&Path>,
     prefer_high_bitrate: bool,
     video_mode: bool,
+    preferred_lang: &str,
 ) -> Result<ResolvedStream, String> {
-    let cache_key = format!("{}|{}|{}", url, prefer_high_bitrate, video_mode);
+    let lang_key = normalize_lang_key(preferred_lang);
+    let cache_key = format!("{}|{}|{}|{}", url, prefer_high_bitrate, video_mode, lang_key);
     if let Some(hit) = get_cached_stream(&cache_key) {
         return Ok(hit);
     }
@@ -633,7 +681,9 @@ pub fn resolve_stream(
 
         // Fast pure-Rust InnerTube + local chunked proxy path for YouTube audio playback.
         if !video_mode && (is_youtube_url(url) || url.trim().len() == 11) {
-            if let Ok(resolved) = resolve_youtube_audio_fast_cached(url, prefer_high_bitrate) {
+            if let Ok(resolved) =
+                resolve_youtube_audio_fast_cached(url, prefer_high_bitrate, &lang_key)
+            {
                 return Ok(resolved);
             }
         }
@@ -696,6 +746,15 @@ pub fn resolve_stream(
     })
 }
 
+pub fn resolve_stream(
+    url: &str,
+    cookies: Option<&Path>,
+    prefer_high_bitrate: bool,
+    video_mode: bool,
+) -> Result<ResolvedStream, String> {
+    resolve_stream_with_lang(url, cookies, prefer_high_bitrate, video_mode, "")
+}
+
 fn ensure_prebuffer_worker() -> &'static Arc<PrebufferQueue> {
     PREBUFFER_WORKER.get_or_init(|| {
         let queue = Arc::new(PrebufferQueue::new());
@@ -703,8 +762,10 @@ fn ensure_prebuffer_worker() -> &'static Arc<PrebufferQueue> {
         let _ = std::thread::Builder::new()
             .name("tunevia-prebuffer".to_string())
             .spawn(move || loop {
-                let (url, prefer_hi) = worker_q.take_blocking();
-                if let Ok(resolved) = resolve_youtube_audio_fast_cached(&url, prefer_hi) {
+                let (url, prefer_hi, pref_lang) = worker_q.take_blocking();
+                if let Ok(resolved) =
+                    resolve_youtube_audio_fast_cached(&url, prefer_hi, &pref_lang)
+                {
                     if let Some(token) =
                         stream_proxy::extract_token_from_proxy_url(&resolved.stream_url)
                     {
@@ -716,19 +777,31 @@ fn ensure_prebuffer_worker() -> &'static Arc<PrebufferQueue> {
     })
 }
 
-/// Pure-Rust InnerTube + 256 KiB head-cache prewarmer on a single serial worker thread.
+/// Pure-Rust InnerTube + 256 KiB head-cache prewarmer with preferred audio language on a single serial worker thread.
 /// Never spawns `yt-dlp.exe` and overwrites any unstarted older queued URL.
-pub fn prebuffer_async(url: String, _cookies: Option<PathBuf>, prefer_high_bitrate: bool) {
+pub fn prebuffer_async_with_lang(
+    url: String,
+    _cookies: Option<PathBuf>,
+    prefer_high_bitrate: bool,
+    preferred_lang: String,
+) {
     if !is_youtube_url(&url) && url.trim().len() != 11 {
         return;
     }
-    ensure_prebuffer_worker().enqueue(url, prefer_high_bitrate);
+    ensure_prebuffer_worker().enqueue(url, prefer_high_bitrate, preferred_lang);
 }
 
-pub fn download_audio(
+/// Pure-Rust InnerTube + 256 KiB head-cache prewarmer on a single serial worker thread.
+/// Never spawns `yt-dlp.exe` and overwrites any unstarted older queued URL.
+pub fn prebuffer_async(url: String, cookies: Option<PathBuf>, prefer_high_bitrate: bool) {
+    prebuffer_async_with_lang(url, cookies, prefer_high_bitrate, String::new());
+}
+
+pub fn download_media(
     url: &str,
     output_dir: &Path,
-    format: &str,
+    video_mode: bool,
+    audio_format: &str,
     cookies: Option<&Path>,
     mut on_progress: impl FnMut(&str),
 ) -> Result<String, String> {
@@ -737,17 +810,24 @@ pub fn download_audio(
     let template = output_dir.join("%(title)s.%(ext)s");
 
     let mut cmd = Command::new(&exe);
-    cmd.args([
-        "--newline",
-        "--no-warnings",
-        "-x",
-        "--audio-format",
-        format,
-        "--audio-quality",
-        "0",
-        "-o",
-    ])
-    .arg(template);
+    cmd.args(["--newline", "--no-warnings"]);
+    if video_mode {
+        cmd.args([
+            "-f",
+            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "--merge-output-format",
+            "mp4",
+        ]);
+    } else {
+        cmd.args([
+            "-x",
+            "--audio-format",
+            audio_format,
+            "--audio-quality",
+            "0",
+        ]);
+    }
+    cmd.arg("-o").arg(template);
     append_js_runtime_args(&mut cmd, true);
 
     if let Some(ff) = find_ffmpeg_exe() {
@@ -783,6 +863,16 @@ pub fn download_audio(
     } else {
         Err("Download failed. Check your connection or URL and try again.".to_string())
     }
+}
+
+pub fn download_audio(
+    url: &str,
+    output_dir: &Path,
+    format: &str,
+    cookies: Option<&Path>,
+    on_progress: impl FnMut(&str),
+) -> Result<String, String> {
+    download_media(url, output_dir, false, format, cookies, on_progress)
 }
 
 pub fn humanize_progress_line(line: &str) -> Option<String> {
@@ -936,12 +1026,52 @@ mod tests {
     #[test]
     fn prebuffer_queue_keeps_only_latest_pending_url() {
         let q = PrebufferQueue::new();
-        q.enqueue("https://www.youtube.com/watch?v=first111111".to_string(), true);
-        q.enqueue("https://www.youtube.com/watch?v=second22222".to_string(), false);
+        q.enqueue(
+            "https://www.youtube.com/watch?v=first111111".to_string(),
+            true,
+            "en".to_string(),
+        );
+        q.enqueue(
+            "https://www.youtube.com/watch?v=second22222".to_string(),
+            false,
+            "id".to_string(),
+        );
         assert_eq!(
             q.take_blocking(),
-            ("https://www.youtube.com/watch?v=second22222".to_string(), false)
+            (
+                "https://www.youtube.com/watch?v=second22222".to_string(),
+                false,
+                "id".to_string()
+            )
         );
+    }
+
+    #[test]
+    fn proxy_audio_track_proxies_googlevideo_and_passes_through_others() {
+        let direct = AudioTrackOption {
+            id: "id.3".to_string(),
+            display_name: "Indonesian".to_string(),
+            lang_code: "id".to_string(),
+            is_default: false,
+            url: "https://example.invalid/direct.m4a".to_string(),
+            content_length: Some(1_000_000),
+            mime_type: "audio/mp4".to_string(),
+        };
+        assert_eq!(proxy_audio_track(&direct, ""), direct.url);
+
+        let yt = AudioTrackOption {
+            id: "en.4".to_string(),
+            display_name: "English original".to_string(),
+            lang_code: "en".to_string(),
+            is_default: true,
+            url: "https://rr1---sn-demo.googlevideo.com/videoplayback?itag=140&id=abc".to_string(),
+            content_length: Some(4_500_000),
+            mime_type: "audio/mp4".to_string(),
+        };
+        let proxied = proxy_audio_track(&yt, "");
+        assert!(proxied.starts_with("http://127.0.0.1:"));
+        assert!(proxied.ends_with(".m4a"));
+        assert!(stream_proxy::is_proxy_url_registered(&proxied));
     }
 
     #[test]

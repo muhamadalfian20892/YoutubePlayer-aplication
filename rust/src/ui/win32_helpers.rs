@@ -24,13 +24,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetAncestor, GetNextDlgTabItem, GetWindowTextLengthW, GetWindowTextW,
     LoadIconW, MessageBoxW, SendMessageW, SetWindowTextW, BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, DLGC_WANTARROWS, GA_ROOT, IDI_APPLICATION, LB_ADDSTRING,
-    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETDLGCODE, WM_KEYDOWN, WM_SETFONT, WM_USER,
+    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, DLGC_WANTARROWS, GA_ROOT, IDI_APPLICATION,
+    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MB_ICONERROR, MB_ICONINFORMATION,
+    MB_OK, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETDLGCODE, WM_KEYDOWN, WM_SETFONT, WM_USER,
 };
 
 pub const WM_APP_EVENT: u32 = WM_USER + 100;
 pub const WM_TRAY_ICON: u32 = WM_USER + 101;
+pub const WM_DL_REFRESH: u32 = WM_USER + 102;
 pub const TRAY_ICON_ID: u32 = 1;
 pub const TBM_GETPOS: u32 = WM_USER;
 
@@ -165,6 +166,15 @@ pub fn checkbox_set(hwnd: HWND, checked: bool) {
     }
     unsafe {
         SendMessageW(hwnd, BM_SETCHECK, WPARAM(if checked { 1 } else { 0 }), LPARAM(0));
+    }
+}
+
+pub fn combobox_clear(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        SendMessageW(hwnd, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
     }
 }
 

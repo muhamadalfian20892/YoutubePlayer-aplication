@@ -47,14 +47,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::dialogs::{
-    format_bookmark_row, show_command_palette, show_equalizer_dialog, show_input_dialog,
-    show_list_picker, show_spatial_dialog, show_text_viewer,
+    format_bookmark_row, notify_downloader_dialog, show_command_palette, show_downloader_dialog,
+    show_equalizer_dialog, show_input_dialog, show_list_picker, show_search_history_dialog,
+    show_spatial_dialog, show_text_viewer, SearchHistoryAction,
 };
-use super::state::{AppState, DownloadTask, SharedState, UiEvent};
+use super::state::{extract_download_milestone, AppState, DownloadState, SharedState, UiEvent};
 use super::win32_helpers::{
     add_or_update_tray, browse_folder_dialog, checkbox_get, checkbox_set, combobox_add,
-    combobox_get_sel, combobox_set_sel, create_control, create_ui_font, get_text, listbox_add,
-    listbox_clear, listbox_get_sel, listbox_set_sel, open_file_dialog, remove_tray,
+    combobox_clear, combobox_get_sel, combobox_set_sel, create_control, create_ui_font, get_text,
+    listbox_add, listbox_clear, listbox_get_sel, listbox_set_sel, open_file_dialog, remove_tray,
     save_file_dialog, set_text, show_error, show_info, subclass_readonly_multiline_edit,
     trackbar_get_pos, trackbar_set_pos, trackbar_setup, wide, TBM_GETPOS, WM_APP_EVENT,
     WM_TRAY_ICON,
@@ -122,6 +123,8 @@ const CMD_SHOW_SHORTCUTS: usize = 1042;
 const CMD_SHOW_ABOUT: usize = 1043;
 const CMD_SHOW_README: usize = 1044;
 const CMD_SHOW_CHANGELOG: usize = 1045;
+const CMD_CHANGE_AUDIO_TRACK: usize = 1046;
+const CMD_SEARCH_HISTORY: usize = 1047;
 const CMD_TAB_BASE: usize = 1100; // 1100..1109 for Ctrl+1..Ctrl+0
 
 const SEEK_INTERVAL_OPTIONS: &[(&str, i32)] = &[
@@ -150,6 +153,22 @@ const PLAYBACK_RATE_OPTIONS: &[(&str, f32)] = &[
 
 const COMMENT_LIMIT_OPTIONS: &[usize] = &[20, 50, 100, 200];
 
+const PREFERRED_AUDIO_LANG_OPTIONS: &[(&str, &str)] = &[
+    ("", "Default (Original)"),
+    ("en", "English (en)"),
+    ("id", "Indonesian (id)"),
+    ("ja", "Japanese (ja)"),
+    ("es", "Spanish (es)"),
+    ("ko", "Korean (ko)"),
+    ("fr", "French (fr)"),
+    ("de", "German (de)"),
+    ("pt", "Portuguese (pt)"),
+    ("zh", "Chinese (zh)"),
+    ("ar", "Arabic (ar)"),
+    ("hi", "Hindi (hi)"),
+    ("ru", "Russian (ru)"),
+];
+
 const SETTINGS_FEATURE_ITEMS: &[(&str, &str)] = &[
     (features::FEATURE_DISCOVER, "Discovery Tab"),
     (features::FEATURE_RADAR, "Radar Tab"),
@@ -174,6 +193,7 @@ const IDC_YT_RESULTS: isize = 2013;
 const IDC_YT_MORE_BTN: isize = 2021;
 const IDC_YT_RELATED: isize = 2022;
 const IDC_YT_DOWNLOADER_BTN: isize = 2024;
+const IDC_YT_HISTORY_BTN: isize = 2025;
 
 const IDC_DISC_CHARTS_BTN: isize = 2030;
 const IDC_DISC_NEW_BTN: isize = 2031;
@@ -203,6 +223,8 @@ const IDC_PL_BOOKMARKS: isize = 2063;
 const IDC_PL_CHAPTERS: isize = 2064;
 const IDC_PL_LOCAL: isize = 2065;
 const IDC_PL_VIDEO: isize = 2066;
+const IDC_PL_AUDIO_TRACK: isize = 2067;
+const IDC_PL_CHANGE_TRACK: isize = 2068;
 
 const IDC_HIST_LIST: isize = 2070;
 const IDC_HIST_PLAY: isize = 2071;
@@ -222,6 +244,8 @@ const IDC_LYR_SEARCH: isize = 2092;
 const IDC_LYR_TEXT: isize = 2093;
 const IDC_LYR_COPY: isize = 2094;
 const IDC_LYR_SAVE: isize = 2095;
+const IDC_LYR_NO_ARTIST: isize = 2096;
+const IDC_LYR_AUTO_FETCH: isize = 2097;
 
 const IDC_STATS_REFRESH: isize = 2100;
 const IDC_STATS_TEXT: isize = 2101;
@@ -319,6 +343,7 @@ struct MainUi {
     pl_vol: HWND,
     pl_rate: HWND,
     pl_device: HWND,
+    pl_audio_track: HWND,
     pl_flags: HWND,
 
     // History tab
@@ -330,6 +355,8 @@ struct MainUi {
     // Lyrics tab
     lyr_title: HWND,
     lyr_artist: HWND,
+    lyr_no_artist: HWND,
+    lyr_auto_fetch: HWND,
     lyr_text: HWND,
 
     // Stats tab
@@ -594,6 +621,8 @@ fn create_accelerators() -> HACCEL {
         ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'Z' as u16, cmd: CMD_SLEEP_TIMER as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'Q' as u16, cmd: CMD_OPEN_QUEUE as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'D' as u16, cmd: CMD_TOGGLE_DUCKING as u16 },
+        ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'T' as u16, cmd: CMD_CHANGE_AUDIO_TRACK as u16 },
+        ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'H' as u16, cmd: CMD_SEARCH_HISTORY as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'1' as u16, cmd: (CMD_TAB_BASE) as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'2' as u16, cmd: (CMD_TAB_BASE + 1) as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'3' as u16, cmd: (CMD_TAB_BASE + 2) as u16 },
@@ -662,6 +691,7 @@ fn build_menus(hwnd: HWND) {
         let _ = AppendMenuW(m_play, MF_STRING, CMD_OPEN_CHAPTERS, PCWSTR(wide(&t("Chapters...\tCtrl+H")).as_ptr()));
         let _ = AppendMenuW(m_play, MF_STRING, CMD_ADD_BOOKMARK, PCWSTR(wide(&t("Add Bookmark...\tCtrl+B")).as_ptr()));
         let _ = AppendMenuW(m_play, MF_STRING, CMD_OPEN_BOOKMARKS, PCWSTR(wide(&t("Bookmarks List...")).as_ptr()));
+        let _ = AppendMenuW(m_play, MF_STRING, CMD_CHANGE_AUDIO_TRACK, PCWSTR(wide(&t("Change Audio Track...\tCtrl+Shift+T")).as_ptr()));
         let _ = AppendMenuW(m_play, MF_STRING, CMD_VIDEO_WINDOW, PCWSTR(wide(&t("Video Player Window")).as_ptr()));
         let _ = AppendMenuW(bar, MF_POPUP, m_play.0 as usize, PCWSTR(wide(&t("&Playback")).as_ptr()));
 
@@ -679,6 +709,7 @@ fn build_menus(hwnd: HWND) {
 
         let m_tools = CreatePopupMenu().unwrap();
         let _ = AppendMenuW(m_tools, MF_STRING, CMD_OPEN_DOWNLOADER, PCWSTR(wide(&t("YouTube Downloader...\tCtrl+D")).as_ptr()));
+        let _ = AppendMenuW(m_tools, MF_STRING, CMD_SEARCH_HISTORY, PCWSTR(wide(&t("Search History...\tCtrl+Shift+H")).as_ptr()));
         let _ = AppendMenuW(m_tools, MF_STRING, CMD_UPDATE_YTDLP, PCWSTR(wide(&t("Update yt-dlp Component")).as_ptr()));
         let _ = AppendMenuW(bar, MF_POPUP, m_tools.0 as usize, PCWSTR(wide(&t("&Tools")).as_ptr()));
 
@@ -811,11 +842,7 @@ unsafe extern "system" fn enter_action_subclass_proc(
             if let Some(ui) = current_ui() {
                 match uid {
                     1 => ui.start_search(false),
-                    2 => {
-                        let title = get_text(ui.lyr_title);
-                        let artist = get_text(ui.lyr_artist);
-                        ui.start_lyrics_search(title, artist);
-                    }
+                    2 => ui.search_lyrics_from_ui(),
                     3 => ui.focus_active_settings_page(),
                     _ => {}
                 }
@@ -972,12 +999,15 @@ fn build_ui(
     let mut pl_vol = HWND::default();
     let mut pl_rate = HWND::default();
     let mut pl_device = HWND::default();
+    let mut pl_audio_track = HWND::default();
     let mut pl_flags = HWND::default();
 
     let mut hist_list = HWND::default();
     let mut fav_list = HWND::default();
     let mut lyr_title = HWND::default();
     let mut lyr_artist = HWND::default();
+    let mut lyr_no_artist = HWND::default();
+    let mut lyr_auto_fetch = HWND::default();
     let mut lyr_text = HWND::default();
     let mut stats_text = HWND::default();
 
@@ -1047,6 +1077,7 @@ fn build_ui(
                 yt_related = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 364, 822, 136, p, IDC_YT_RELATED, font);
                 subclass_track_listbox(yt_related);
                 create_control("BUTTON", &t("Open YouTube Downloader"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 508, 195, 28, p, IDC_YT_DOWNLOADER_BTN, font);
+                create_control("BUTTON", &t("Search History"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 211, 508, 145, 28, p, IDC_YT_HISTORY_BTN, font);
             }
             "discovery" => {
                 create_control("BUTTON", &t("Load Top Charts"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 10, 150, 30, p, IDC_DISC_CHARTS_BTN, font);
@@ -1096,16 +1127,22 @@ fn build_ui(
                 combobox_add(pl_device, "System Default");
                 combobox_set_sel(pl_device, 0);
 
-                create_control("BUTTON", &t("Equalizer (Ctrl+E)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 256, 150, 30, p, IDC_PL_EQ, font);
-                create_control("BUTTON", &t("Spatial & DSP (Ctrl+Shift+E)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 170, 256, 200, 30, p, IDC_PL_SPATIAL, font);
-                create_control("BUTTON", &t("Queue (Ctrl+Shift+Q)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 378, 256, 160, 30, p, IDC_PL_QUEUE, font);
-                create_control("BUTTON", &t("Bookmarks"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 546, 256, 110, 30, p, IDC_PL_BOOKMARKS, font);
+                create_control("STATIC", &t("Audio Track:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 254, 150, 22, p, 0, font);
+                pl_audio_track = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 168, 250, 290, 180, p, IDC_PL_AUDIO_TRACK, font);
+                combobox_add(pl_audio_track, "Default");
+                combobox_set_sel(pl_audio_track, 0);
+                create_control("BUTTON", &t("Change Audio Track..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 466, 249, 175, 28, p, IDC_PL_CHANGE_TRACK, font);
 
-                create_control("BUTTON", &t("Chapters (Ctrl+H)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 296, 150, 30, p, IDC_PL_CHAPTERS, font);
-                create_control("BUTTON", &t("Open Local Audio (Ctrl+O)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 170, 296, 200, 30, p, IDC_PL_LOCAL, font);
-                create_control("BUTTON", &t("Video Window"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 378, 296, 140, 30, p, IDC_PL_VIDEO, font);
+                create_control("BUTTON", &t("Equalizer (Ctrl+E)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 292, 150, 30, p, IDC_PL_EQ, font);
+                create_control("BUTTON", &t("Spatial & DSP (Ctrl+Shift+E)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 170, 292, 200, 30, p, IDC_PL_SPATIAL, font);
+                create_control("BUTTON", &t("Queue (Ctrl+Shift+Q)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 378, 292, 160, 30, p, IDC_PL_QUEUE, font);
+                create_control("BUTTON", &t("Bookmarks"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 546, 292, 110, 30, p, IDC_PL_BOOKMARKS, font);
 
-                pl_flags = create_control("STATIC", "", WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 344, 810, 60, p, 0, font);
+                create_control("BUTTON", &t("Chapters (Ctrl+H)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 332, 150, 30, p, IDC_PL_CHAPTERS, font);
+                create_control("BUTTON", &t("Open Local Audio (Ctrl+O)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 170, 332, 200, 30, p, IDC_PL_LOCAL, font);
+                create_control("BUTTON", &t("Video Window"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 378, 332, 140, 30, p, IDC_PL_VIDEO, font);
+
+                pl_flags = create_control("STATIC", "", WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 376, 810, 64, p, 0, font);
             }
             "history" => {
                 create_control("STATIC", &t("Playback History:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 220, 22, p, 0, font);
@@ -1127,12 +1164,16 @@ fn build_ui(
             }
             "lyrics" => {
                 create_control("STATIC", &t("Song Title:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 12, 85, 22, p, 0, font);
-                lyr_title = create_control("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 96, 8, 260, 26, p, IDC_LYR_TITLE, font);
+                lyr_title = create_control("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 96, 8, 290, 26, p, IDC_LYR_TITLE, font);
                 subclass_enter_action(lyr_title, 2);
-                create_control("STATIC", &t("Artist:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 368, 12, 60, 22, p, 0, font);
-                lyr_artist = create_control("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 432, 8, 250, 26, p, IDC_LYR_ARTIST, font);
+                create_control("STATIC", &t("Artist:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 396, 12, 54, 22, p, 0, font);
+                lyr_artist = create_control("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 454, 8, 374, 26, p, IDC_LYR_ARTIST, font);
                 subclass_enter_action(lyr_artist, 2);
-                create_control("BUTTON", &t("Search Lyrics"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 692, 7, 136, 28, p, IDC_LYR_SEARCH, font);
+
+                lyr_no_artist = create_control("BUTTON", &t("I don't know artist name"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 42, 225, 24, p, IDC_LYR_NO_ARTIST, font);
+                create_control("BUTTON", &t("Search Lyrics"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 244, 39, 136, 28, p, IDC_LYR_SEARCH, font);
+                lyr_auto_fetch = create_control("BUTTON", &t("Auto-fetch lyrics on play"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 396, 42, 230, 24, p, IDC_LYR_AUTO_FETCH, font);
+                checkbox_set(lyr_auto_fetch, settings.auto_fetch_lyrics);
 
                 lyr_text = create_control(
                     "EDIT",
@@ -1140,9 +1181,9 @@ fn build_ui(
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
                     WINDOW_EX_STYLE(0),
                     8,
-                    46,
+                    76,
                     822,
-                    435,
+                    406,
                     p,
                     IDC_LYR_TEXT,
                     font,
@@ -1221,11 +1262,8 @@ fn build_ui(
                 combobox_add(set_search_mode, &t("YouTube Music"));
                 combobox_set_sel(set_search_mode, if settings.search_mode == "ytmusic" { 1 } else { 0 });
 
-                create_control("STATIC", &t("Preferred Audio Language:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 120, 190, 22, pg0, 0, font);
-                set_pref_audio_lang = create_control("EDIT", &settings.preferred_audio_language, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 206, 116, 230, 26, pg0, IDC_SET_PREF_AUDIO_LANG, font);
-
-                create_control("STATIC", &t("Comment Fetch Limit:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 156, 190, 22, pg0, 0, font);
-                set_comment_limit = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 206, 152, 230, 140, pg0, IDC_SET_COMMENT_LIMIT, font);
+                create_control("STATIC", &t("Comment Fetch Limit:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 120, 190, 22, pg0, 0, font);
+                set_comment_limit = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 206, 116, 230, 140, pg0, IDC_SET_COMMENT_LIMIT, font);
                 for (i, &lim) in COMMENT_LIMIT_OPTIONS.iter().enumerate() {
                     combobox_add(set_comment_limit, &lim.to_string());
                     if lim == settings.comment_fetch_limit {
@@ -1236,11 +1274,11 @@ fn build_ui(
                     combobox_set_sel(set_comment_limit, 0);
                 }
 
-                set_top = create_control("BUTTON", &t("Keep Tunevia window always on top"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 194, 460, 24, pg0, IDC_SET_TOP, font);
-                set_tray = create_control("BUTTON", &t("Minimize to Windows system tray"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 224, 460, 24, pg0, IDC_SET_TRAY, font);
-                set_clipboard = create_control("BUTTON", &t("Monitor clipboard for YouTube URLs"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 254, 460, 24, pg0, IDC_SET_CLIPBOARD, font);
-                set_auto_updates = create_control("BUTTON", &t("Automatically check for updates on startup"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 284, 460, 24, pg0, IDC_SET_AUTO_UPDATES, font);
-                set_search_suggestions = create_control("BUTTON", &t("Enable live search suggestions"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 314, 460, 24, pg0, IDC_SET_SEARCH_SUGGEST, font);
+                set_top = create_control("BUTTON", &t("Keep Tunevia window always on top"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 158, 460, 24, pg0, IDC_SET_TOP, font);
+                set_tray = create_control("BUTTON", &t("Minimize to Windows system tray"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 188, 460, 24, pg0, IDC_SET_TRAY, font);
+                set_clipboard = create_control("BUTTON", &t("Monitor clipboard for YouTube URLs"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 218, 460, 24, pg0, IDC_SET_CLIPBOARD, font);
+                set_auto_updates = create_control("BUTTON", &t("Automatically check for updates on startup"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 248, 460, 24, pg0, IDC_SET_AUTO_UPDATES, font);
+                set_search_suggestions = create_control("BUTTON", &t("Enable live search suggestions"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 278, 460, 24, pg0, IDC_SET_SEARCH_SUGGEST, font);
                 checkbox_set(set_top, settings.always_on_top);
                 checkbox_set(set_tray, settings.minimize_to_tray);
                 checkbox_set(set_clipboard, settings.monitor_clipboard_for_urls);
@@ -1279,11 +1317,24 @@ fn build_ui(
                     combobox_set_sel(set_playback_rate, 2);
                 }
 
-                set_autoplay = create_control("BUTTON", &t("Autoplay next track when current track ends"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 134, 480, 24, pg1, IDC_SET_AUTOPLAY, font);
-                set_auto_lyrics = create_control("BUTTON", &t("Automatically fetch lyrics when playing tracks"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 166, 480, 24, pg1, IDC_SET_AUTO_LYRICS, font);
-                set_remember_pos = create_control("BUTTON", &t("Remember playback position for tracks"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 198, 480, 24, pg1, IDC_SET_REMEMBER_POS, font);
-                set_sponsorblock = create_control("BUTTON", &t("Skip sponsor segments automatically (SponsorBlock)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 230, 480, 24, pg1, IDC_SET_SPONSORBLOCK, font);
-                set_high_bitrate = create_control("BUTTON", &t("Prefer high bitrate audio streams"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 262, 480, 24, pg1, IDC_SET_HIGH_BITRATE, font);
+                create_control("STATIC", &t("Preferred Audio Language:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 132, 175, 22, pg1, 0, font);
+                set_pref_audio_lang = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 190, 128, 230, 220, pg1, IDC_SET_PREF_AUDIO_LANG, font);
+                let saved_lang = settings.preferred_audio_language.trim().to_ascii_lowercase();
+                for (i, &(code, label)) in PREFERRED_AUDIO_LANG_OPTIONS.iter().enumerate() {
+                    combobox_add(set_pref_audio_lang, label);
+                    if code == saved_lang {
+                        combobox_set_sel(set_pref_audio_lang, i);
+                    }
+                }
+                if combobox_get_sel(set_pref_audio_lang).is_none() {
+                    combobox_set_sel(set_pref_audio_lang, 0);
+                }
+
+                set_autoplay = create_control("BUTTON", &t("Autoplay next track when current track ends"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 172, 480, 24, pg1, IDC_SET_AUTOPLAY, font);
+                set_auto_lyrics = create_control("BUTTON", &t("Automatically fetch lyrics when playing tracks"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 204, 480, 24, pg1, IDC_SET_AUTO_LYRICS, font);
+                set_remember_pos = create_control("BUTTON", &t("Remember playback position for tracks"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 236, 480, 24, pg1, IDC_SET_REMEMBER_POS, font);
+                set_sponsorblock = create_control("BUTTON", &t("Skip sponsor segments automatically (SponsorBlock)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 268, 480, 24, pg1, IDC_SET_SPONSORBLOCK, font);
+                set_high_bitrate = create_control("BUTTON", &t("Prefer high bitrate audio streams"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 300, 480, 24, pg1, IDC_SET_HIGH_BITRATE, font);
                 checkbox_set(set_autoplay, settings.autoplay_enabled);
                 checkbox_set(set_auto_lyrics, settings.auto_fetch_lyrics);
                 checkbox_set(set_remember_pos, settings.remember_playback_position);
@@ -1470,11 +1521,14 @@ fn build_ui(
         pl_vol,
         pl_rate,
         pl_device,
+        pl_audio_track,
         pl_flags,
         hist_list,
         fav_list,
         lyr_title,
         lyr_artist,
+        lyr_no_artist,
+        lyr_auto_fetch,
         lyr_text,
         stats_text,
         set_sidebar,
@@ -1623,7 +1677,7 @@ impl MainUi {
                 return true;
             }
             if vk == VK_UP.0 as usize || vk == VK_DOWN.0 as usize {
-                if focused == self.pl_rate || focused == self.pl_device {
+                if focused == self.pl_rate || focused == self.pl_device || focused == self.pl_audio_track {
                     return false;
                 }
                 self.handle_command(if vk == VK_UP.0 as usize { CMD_VOL_UP } else { CMD_VOL_DOWN });
@@ -1753,7 +1807,12 @@ impl MainUi {
         }
         combobox_set_sel(self.set_theme, if s.theme == THEME_DARK { 1 } else { 0 });
         combobox_set_sel(self.set_search_mode, if s.search_mode == "ytmusic" { 1 } else { 0 });
-        set_text(self.set_pref_audio_lang, &s.preferred_audio_language);
+        let saved_lang = s.preferred_audio_language.trim().to_ascii_lowercase();
+        let lang_idx = PREFERRED_AUDIO_LANG_OPTIONS
+            .iter()
+            .position(|(code, _)| *code == saved_lang)
+            .unwrap_or(0);
+        combobox_set_sel(self.set_pref_audio_lang, lang_idx);
         if let Some(i) = COMMENT_LIMIT_OPTIONS.iter().position(|&v| v == s.comment_fetch_limit) {
             combobox_set_sel(self.set_comment_limit, i);
         }
@@ -1773,6 +1832,7 @@ impl MainUi {
         }
         checkbox_set(self.set_autoplay, s.autoplay_enabled);
         checkbox_set(self.set_auto_lyrics, s.auto_fetch_lyrics);
+        checkbox_set(self.lyr_auto_fetch, s.auto_fetch_lyrics);
         checkbox_set(self.set_remember_pos, s.remember_playback_position);
         checkbox_set(self.set_sponsorblock, s.enable_sponsorblock);
         checkbox_set(self.set_high_bitrate, s.prefer_high_bitrate_audio);
@@ -1858,8 +1918,13 @@ impl MainUi {
         {
             let mut st = self.state.lock().unwrap();
             st.settings.search_mode = if use_ytmusic { "ytmusic".into() } else { "youtube".into() };
-            if !append && !st.settings.youtube_search_history.contains(&query) {
+            if !append {
+                st.settings.youtube_search_history.retain(|h| h != &query);
                 st.settings.youtube_search_history.push(query.clone());
+                if st.settings.youtube_search_history.len() > MAX_YT_SEARCH_HISTORY_ITEMS {
+                    let drop_cnt = st.settings.youtube_search_history.len() - MAX_YT_SEARCH_HISTORY_ITEMS;
+                    st.settings.youtube_search_history.drain(0..drop_cnt);
+                }
                 save_settings(&st.settings);
             }
         }
@@ -1891,11 +1956,14 @@ impl MainUi {
         if track.timestamp.is_empty() {
             track.timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         }
-        let (cookies, prefer_hi, auto_lyrics, enable_sb) = {
+        let (cookies, prefer_hi, auto_lyrics, enable_sb, preferred_lang) = {
             let mut st = self.state.lock().unwrap();
             st.current_track = Some(track.clone());
             st.chapters.clear();
             st.sponsor_segments.clear();
+            st.audio_tracks.clear();
+            st.active_audio_track_id.clear();
+            st.current_stream_user_agent.clear();
             st.loop_a_ms = None;
             st.loop_b_ms = None;
             st.streamguard_retries = 0;
@@ -1909,10 +1977,12 @@ impl MainUi {
                 st.settings.prefer_high_bitrate_audio,
                 st.settings.auto_fetch_lyrics,
                 st.settings.enable_sponsorblock,
+                st.settings.preferred_audio_language.clone(),
             )
         };
 
         self.refresh_history_list();
+        self.refresh_audio_tracks_ui();
 
         // Local file path playback
         if PathBuf::from(&track.url).is_file() {
@@ -1920,8 +1990,8 @@ impl MainUi {
                 let mut st = self.state.lock().unwrap();
                 st.is_local_track = true;
                 st.current_stream_url = Some(track.url.clone());
-                let use_dsp = st.dsp_params().any_dsp_active() || st.settings.nvda_ducking_enabled;
                 let lossless = st.settings.lossless_mode;
+                let use_dsp = !video_mode && !lossless;
                 if let Some(vlc) = st.vlc.as_mut() {
                     vlc.load_and_play(&track.url, true, use_dsp, lossless, video_mode)
                 } else {
@@ -1955,8 +2025,15 @@ impl MainUi {
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
         let track_clone = track.clone();
+        let lang_for_resolve = preferred_lang.clone();
         std::thread::spawn(move || {
-            match ytdlp::resolve_stream(&track_clone.url, cookies.as_deref(), prefer_hi, video_mode) {
+            match ytdlp::resolve_stream_with_lang(
+                &track_clone.url,
+                cookies.as_deref(),
+                prefer_hi,
+                video_mode,
+                &lang_for_resolve,
+            ) {
                 Ok(resolved) => {
                     let mut updated = track_clone;
                     if updated.title.starts_with("http") || updated.title.is_empty() {
@@ -1975,6 +2052,9 @@ impl MainUi {
                             track: updated,
                             stream_url: resolved.stream_url,
                             chapters: resolved.chapters,
+                            audio_tracks: resolved.audio_tracks,
+                            active_audio_track_id: resolved.active_audio_track_id,
+                            user_agent: resolved.user_agent,
                             video_mode,
                         },
                     );
@@ -2014,14 +2094,68 @@ impl MainUi {
             st.queue.front().map(|t| t.url.clone())
         };
         if let Some(u) = next_url {
-            ytdlp::prebuffer_async(u, None, prefer_hi);
+            ytdlp::prebuffer_async_with_lang(u, None, prefer_hi, preferred_lang);
+        }
+    }
+
+    fn search_lyrics_from_ui(&self) {
+        let title = get_text(self.lyr_title).trim().to_string();
+        let no_artist = checkbox_get(self.lyr_no_artist);
+        let artist = if no_artist {
+            String::new()
+        } else {
+            get_text(self.lyr_artist).trim().to_string()
+        };
+
+        if title.is_empty() {
+            show_error(self.hwnd, &t("Lyrics"), &t("Please enter a song title."));
+            unsafe {
+                let _ = SetFocus(self.lyr_title);
+            }
+            return;
+        }
+        if !no_artist && artist.is_empty() {
+            show_error(
+                self.hwnd,
+                &t("Lyrics"),
+                &t("Please enter an artist name or check 'I don't know artist name'."),
+            );
+            unsafe {
+                let _ = SetFocus(self.lyr_artist);
+            }
+            return;
+        }
+
+        if no_artist {
+            {
+                let mut st = self.state.lock().unwrap();
+                st.current_lyrics = None;
+            }
+            set_text(self.lyr_text, &t("Searching matching songs, please wait..."));
+            self.set_status(&t("Searching lyrics candidates..."));
+            nvda::speak(&t("Searching lyrics..."));
+            let tx = self.tx.clone();
+            let hwnd_raw = self.hwnd.0 as isize;
+            std::thread::spawn(move || {
+                let res = lyrics::search_lyrics_candidates(&title);
+                Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::LyricsCandidatesDone(res));
+            });
+        } else {
+            self.start_lyrics_search(title, artist);
         }
     }
 
     fn start_lyrics_search(&self, title: String, artist: String) {
+        checkbox_set(self.lyr_no_artist, false);
+        if !self.lyr_artist.0.is_null() {
+            unsafe {
+                let _ = EnableWindow(self.lyr_artist, true);
+            }
+        }
         set_text(self.lyr_title, &title);
         set_text(self.lyr_artist, &artist);
         set_text(self.lyr_text, &t("Searching lyrics, please wait..."));
+        nvda::speak(&t("Searching lyrics..."));
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
@@ -2030,44 +2164,90 @@ impl MainUi {
         });
     }
 
-    fn start_download(&self, url: String) {
-        let (id, dir, fmt, cookies) = {
+    fn refresh_audio_tracks_ui(&self) {
+        if self.pl_audio_track.0.is_null() {
+            return;
+        }
+        let (labels, active_idx) = {
+            let st = self.state.lock().unwrap();
+            if st.audio_tracks.is_empty() {
+                (vec!["Default".to_string()], 0usize)
+            } else {
+                let labels: Vec<String> = st
+                    .audio_tracks
+                    .iter()
+                    .map(|tr| tr.display_name.clone())
+                    .collect();
+                let active = st
+                    .audio_tracks
+                    .iter()
+                    .position(|tr| tr.id == st.active_audio_track_id)
+                    .unwrap_or(0);
+                (labels, active)
+            }
+        };
+        combobox_clear(self.pl_audio_track);
+        for lbl in &labels {
+            combobox_add(self.pl_audio_track, lbl);
+        }
+        combobox_set_sel(self.pl_audio_track, active_idx);
+    }
+
+    fn switch_audio_track_by_index(&self, idx: usize) {
+        let (track, ua, already_active) = {
+            let st = self.state.lock().unwrap();
+            let Some(tr) = st.audio_tracks.get(idx).cloned() else {
+                return;
+            };
+            let same = tr.id == st.active_audio_track_id;
+            (tr, st.current_stream_user_agent.clone(), same)
+        };
+        if already_active {
+            nvda::speak(&format!("Audio track: {}", track.display_name));
+            return;
+        }
+
+        let new_url = ytdlp::proxy_audio_track(&track, &ua);
+        let res = {
             let mut st = self.state.lock().unwrap();
-            let id = st.next_download_id;
-            st.next_download_id += 1;
-            let fmt = st.settings.download_audio_format.clone();
-            let dir = PathBuf::from(&st.settings.download_dir);
-            let cookies = st.settings.effective_cookies_path();
-            st.downloads.push(DownloadTask {
-                id,
-                url: url.clone(),
-                format: fmt.clone(),
-                status: "Starting download...".to_string(),
-            });
-            (id, dir, fmt, cookies)
+            let pos_ms = st
+                .vlc
+                .as_ref()
+                .map(|v| v.get_time_ms())
+                .filter(|&p| p > 0)
+                .unwrap_or(st.last_known_pos_ms)
+                .max(0);
+            let lossless = st.settings.lossless_mode;
+            let use_dsp = !lossless;
+            let r = if let Some(vlc) = st.vlc.as_mut() {
+                let load_res = vlc.load_and_play(&new_url, false, use_dsp, lossless, false);
+                if load_res.is_ok() && pos_ms > 0 {
+                    vlc.set_time_ms(pos_ms);
+                }
+                load_res
+            } else {
+                Err("Audio engine is not ready.".to_string())
+            };
+            if r.is_ok() {
+                st.active_audio_track_id = track.id.clone();
+                st.current_stream_url = Some(new_url);
+                st.last_known_pos_ms = pos_ms;
+            }
+            r
         };
 
-        self.set_status(&format!("Downloading ({})...", fmt));
-        nvda::speak(&t("Download started"));
-
-        let tx = self.tx.clone();
-        let hwnd_raw = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            let res = ytdlp::download_audio(&url, &dir, &fmt, cookies.as_deref(), |status| {
-                Self::post_event_from_bg(
-                    hwnd_raw,
-                    &tx,
-                    UiEvent::DownloadProgress {
-                        id,
-                        status: status.to_string(),
-                    },
-                );
-            });
-            match res {
-                Ok(msg) => Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::DownloadFinished { id, ok: true, message: msg }),
-                Err(msg) => Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::DownloadFinished { id, ok: false, message: msg }),
+        match res {
+            Ok(()) => {
+                combobox_set_sel(self.pl_audio_track, idx);
+                let msg = format!("Audio track: {}", track.display_name);
+                self.set_status(&msg);
+                nvda::speak(&msg);
             }
-        });
+            Err(e) => {
+                self.set_status(&e);
+                show_error(self.hwnd, &t("Audio Track"), &e);
+            }
+        }
     }
 
     fn play_next_in_queue(&self) {
@@ -2165,9 +2345,14 @@ impl MainUi {
             (Some(a), None) => format!("A set at {}", format_time_ms(a)),
             _ => "A-B Off".to_string(),
         };
+        let spatial_label = if s.spatial_audio_enabled {
+            s.spatial_audio_preset.as_str()
+        } else {
+            "Off"
+        };
         let line = format!(
             "Spatial: {} | EQ: {} | Bass: {}% | Vocal: {} | Night: {} | Mono: {} | Lossless: {} | Ducking: {} | Repeat: {} | Shuffle: {} | {}",
-            if s.spatial_audio_enabled { "On" } else { "Off" },
+            spatial_label,
             if s.equalizer_enabled { "On" } else { "Off" },
             s.bass_boost,
             if s.vocal_clarity_enabled { "On" } else { "Off" },
@@ -2242,7 +2427,7 @@ impl MainUi {
                         st.search_results.extend(items);
                         st.search_continuation = continuation;
                     }
-                    let (count, prebuffer_url, prefer_hi) = {
+                    let (count, prebuffer_url, prefer_hi, preferred_lang) = {
                         let st = self.state.lock().unwrap();
                         let url = if !append {
                             st.search_results.first().map(|t| t.url.clone())
@@ -2253,10 +2438,11 @@ impl MainUi {
                             st.search_results.len(),
                             url,
                             st.settings.prefer_high_bitrate_audio,
+                            st.settings.preferred_audio_language.clone(),
                         )
                     };
                     if let Some(u) = prebuffer_url {
-                        ytdlp::prebuffer_async(u, None, prefer_hi);
+                        ytdlp::prebuffer_async_with_lang(u, None, prefer_hi, preferred_lang);
                     }
                     let msg = if count == 0 {
                         t("No results found.")
@@ -2303,15 +2489,26 @@ impl MainUi {
                     nvda::speak(&msg);
                     self.state.lock().unwrap().radar_items = items;
                 }
-                UiEvent::StreamResolved { track, stream_url, chapters, video_mode } => {
+                UiEvent::StreamResolved {
+                    track,
+                    stream_url,
+                    chapters,
+                    audio_tracks,
+                    active_audio_track_id,
+                    user_agent,
+                    video_mode,
+                } => {
                     let res = {
                         let mut st = self.state.lock().unwrap();
                         st.current_track = Some(track.clone());
                         st.current_stream_url = Some(stream_url.clone());
                         st.is_local_track = false;
                         st.chapters = chapters;
-                        let use_dsp = !video_mode && (st.dsp_params().any_dsp_active() || st.settings.nvda_ducking_enabled);
+                        st.audio_tracks = audio_tracks;
+                        st.active_audio_track_id = active_audio_track_id;
+                        st.current_stream_user_agent = user_agent;
                         let lossless = st.settings.lossless_mode;
+                        let use_dsp = !video_mode && !lossless;
                         let saved_pos = if st.settings.remember_playback_position {
                             st.settings.playback_positions.get(&track.url).copied()
                         } else {
@@ -2336,6 +2533,7 @@ impl MainUi {
                             Err("Audio engine is not ready.".to_string())
                         }
                     };
+                    self.refresh_audio_tracks_ui();
                     match res {
                         Ok(()) => {
                             set_text(self.pl_title, &format!("{} - {}", track.title, track.uploader));
@@ -2370,10 +2568,64 @@ impl MainUi {
                         let crlf = lyr.lyrics.replace("\r\n", "\n").replace('\n', "\r\n");
                         set_text(self.lyr_text, &crlf);
                         self.state.lock().unwrap().current_lyrics = Some(lyr);
+                        self.set_status(&t("Lyrics loaded."));
                         nvda::speak(&t("Lyrics loaded"));
                     }
                     Err(e) => {
+                        self.state.lock().unwrap().current_lyrics = None;
                         set_text(self.lyr_text, &e);
+                        self.set_status(&e);
+                        nvda::speak(&e);
+                    }
+                },
+                UiEvent::LyricsCandidatesDone(res) => match res {
+                    Ok(candidates) if !candidates.is_empty() => {
+                        let labels: Vec<String> = candidates
+                            .iter()
+                            .map(|c| format!("{} - {}", c.title, c.artist))
+                            .collect();
+                        if let Some(sel) = show_list_picker(
+                            self.hwnd,
+                            self.font,
+                            &t("Lyrics Search Results"),
+                            &t("Select the matching song:"),
+                            &labels,
+                        ) {
+                            if let Some(chosen) = candidates.into_iter().nth(sel) {
+                                checkbox_set(self.lyr_no_artist, false);
+                                if !self.lyr_artist.0.is_null() {
+                                    unsafe {
+                                        let _ = EnableWindow(self.lyr_artist, true);
+                                    }
+                                }
+                                set_text(self.lyr_title, &chosen.title);
+                                set_text(self.lyr_artist, &chosen.artist);
+                                let crlf = chosen.lyrics.replace("\r\n", "\n").replace('\n', "\r\n");
+                                set_text(self.lyr_text, &crlf);
+                                self.state.lock().unwrap().current_lyrics = Some(chosen);
+                                self.set_status(&t("Lyrics loaded."));
+                                nvda::speak(&t("Lyrics loaded"));
+                                unsafe {
+                                    let _ = SetFocus(self.lyr_text);
+                                }
+                            }
+                        } else {
+                            set_text(
+                                self.lyr_text,
+                                &t("No lyrics loaded. Enter a song title and artist, then select Search Lyrics."),
+                            );
+                            nvda::speak(&t("Cancelled"));
+                        }
+                    }
+                    Ok(_) => {
+                        let msg = t("Song lyrics not found.");
+                        set_text(self.lyr_text, &msg);
+                        self.set_status(&msg);
+                        nvda::speak(&msg);
+                    }
+                    Err(e) => {
+                        set_text(self.lyr_text, &e);
+                        self.set_status(&e);
                         nvda::speak(&e);
                     }
                 },
@@ -2393,34 +2645,59 @@ impl MainUi {
                     Err(e) => show_error(self.hwnd, &t("Comments"), &e),
                 },
                 UiEvent::DownloadProgress { id, status } => {
-                    if let Ok(mut st) = self.state.lock() {
-                        if let Some(task) = st.downloads.iter_mut().find(|d| d.id == id) {
-                            task.status = status.clone();
+                    let milestone_msg = {
+                        let mut msg = None;
+                        if let Ok(mut st) = self.state.lock() {
+                            if let Some(task) = st.downloads.iter_mut().find(|d| d.id == id) {
+                                task.status = status.clone();
+                                task.state = DownloadState::Running;
+                                if let Some(m) = extract_download_milestone(&status, task.last_milestone) {
+                                    task.last_milestone = m;
+                                    msg = Some(format!("Download {}% complete", m));
+                                }
+                            }
                         }
-                    }
+                        msg
+                    };
                     self.set_status(&status);
+                    notify_downloader_dialog();
+                    if let Some(m) = milestone_msg {
+                        nvda::speak(&m);
+                    }
                 }
                 UiEvent::DownloadFinished { id, ok, message } => {
                     if let Ok(mut st) = self.state.lock() {
                         if let Some(task) = st.downloads.iter_mut().find(|d| d.id == id) {
                             task.status = message.clone();
+                            task.state = if ok {
+                                DownloadState::Finished
+                            } else {
+                                DownloadState::Error
+                            };
+                            if ok {
+                                task.last_milestone = 100;
+                            }
                         }
                         sound_fx::play(&st.settings, if ok { "download_item_complete" } else { "error" });
                     }
                     self.set_status(&message);
+                    notify_downloader_dialog();
                     nvda::speak(&message);
                 }
-                UiEvent::YtDlpUpdateDone(res) => match res {
-                    Ok(msg) => {
-                        self.set_status(&msg);
-                        nvda::speak(&msg);
-                        show_info(self.hwnd, &t("yt-dlp Update"), &msg);
+                UiEvent::YtDlpUpdateDone(res) => {
+                    notify_downloader_dialog();
+                    match res {
+                        Ok(msg) => {
+                            self.set_status(&msg);
+                            nvda::speak(&msg);
+                            show_info(self.hwnd, &t("yt-dlp Update"), &msg);
+                        }
+                        Err(e) => {
+                            self.set_status(&e);
+                            show_error(self.hwnd, &t("yt-dlp Update Error"), &e);
+                        }
                     }
-                    Err(e) => {
-                        self.set_status(&e);
-                        show_error(self.hwnd, &t("yt-dlp Update Error"), &e);
-                    }
-                },
+                }
                 UiEvent::UpdateChecked { result, silent } => match result.status {
                     UpdateStatus::Available => {
                         let body = format!(
@@ -2534,18 +2811,19 @@ impl MainUi {
         }
 
         if streamguard_recover {
-            let (url, track, resume_ms, use_dsp, lossless, prefer_hi, cookies) = {
+            let (url, track, resume_ms, lossless, prefer_hi, cookies, preferred_lang) = {
                 let st = self.state.lock().unwrap();
                 (
                     st.current_stream_url.clone(),
                     st.current_track.clone(),
                     st.last_known_pos_ms,
-                    st.dsp_params().any_dsp_active() || st.settings.nvda_ducking_enabled,
                     st.settings.lossless_mode,
                     st.settings.prefer_high_bitrate_audio,
                     st.settings.effective_cookies_path(),
+                    st.settings.preferred_audio_language.clone(),
                 )
             };
+            let use_dsp = !lossless;
             if let Some(u) = url {
                 if stream_proxy::extract_token_from_proxy_url(&u).is_some()
                     && !stream_proxy::is_proxy_url_registered(&u)
@@ -2555,9 +2833,13 @@ impl MainUi {
                         let tx = self.tx.clone();
                         let hwnd_raw = self.hwnd.0 as isize;
                         std::thread::spawn(move || {
-                            if let Ok(resolved) =
-                                ytdlp::resolve_stream(&tr.url, cookies.as_deref(), prefer_hi, false)
-                            {
+                            if let Ok(resolved) = ytdlp::resolve_stream_with_lang(
+                                &tr.url,
+                                cookies.as_deref(),
+                                prefer_hi,
+                                false,
+                                &preferred_lang,
+                            ) {
                                 Self::post_event_from_bg(
                                     hwnd_raw,
                                     &tx,
@@ -2565,6 +2847,9 @@ impl MainUi {
                                         track: tr,
                                         stream_url: resolved.stream_url,
                                         chapters: resolved.chapters,
+                                        audio_tracks: resolved.audio_tracks,
+                                        active_audio_track_id: resolved.active_audio_track_id,
+                                        user_agent: resolved.user_agent,
                                         video_mode: false,
                                     },
                                 );
@@ -2643,7 +2928,9 @@ impl MainUi {
                     (CMD_PLAY_PAUSE, "Playback: Play / Pause (Ctrl+P)".into()),
                     (CMD_STOP, "Playback: Stop".into()),
                     (CMD_OPEN_LOCAL, "File: Open Local / Lossless Audio (Ctrl+O)".into()),
-                    (CMD_OPEN_DOWNLOADER, "Tools: Open Downloader (Ctrl+D)".into()),
+                    (CMD_OPEN_DOWNLOADER, "Tools: Open YouTube Downloader (Ctrl+D)".into()),
+                    (CMD_SEARCH_HISTORY, "Tools: Search History (Ctrl+Shift+H)".into()),
+                    (CMD_CHANGE_AUDIO_TRACK, "Playback: Change Audio Track (Ctrl+Shift+T)".into()),
                     (CMD_OPEN_EQ, "Audio: Open 10-Band Equalizer (Ctrl+E)".into()),
                     (CMD_TOGGLE_SPATIAL, "Audio: Toggle Spatial Audio (Ctrl+Shift+S)".into()),
                     (CMD_OPEN_SPATIAL, "Audio: Spatial Audio & DSP Settings (Ctrl+Shift+E)".into()),
@@ -2668,23 +2955,23 @@ impl MainUi {
                 }
             }
             CMD_OPEN_DOWNLOADER => {
-                let initial = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .current_track
-                    .as_ref()
-                    .map(|t| t.url.clone())
-                    .unwrap_or_default();
-                if let Some(url) = show_input_dialog(
+                let initial = {
+                    let st = self.state.lock().unwrap();
+                    if st.is_local_track {
+                        None
+                    } else {
+                        st.current_track.as_ref().map(|t| t.url.clone())
+                    }
+                };
+                show_downloader_dialog(
                     self.hwnd,
                     self.font,
-                    &t("YouTube Downloader"),
-                    &t("Enter YouTube video or playlist URL to download:"),
-                    &initial,
-                ) {
-                    self.start_download(url);
-                }
+                    self.state.clone(),
+                    self.tx.clone(),
+                    initial.as_deref(),
+                    None,
+                );
+                self.sync_settings_to_ui();
             }
             CMD_PLAY_PAUSE => {
                 let msg = {
@@ -2822,19 +3109,44 @@ impl MainUi {
                 nvda::speak(if on { "Mono Audio On" } else { "Mono Audio Off" });
             }
             CMD_TOGGLE_SPATIAL => {
-                let on = {
+                let (on, preset, lossless) = {
                     let mut st = self.state.lock().unwrap();
                     st.settings.spatial_audio_enabled = !st.settings.spatial_audio_enabled;
                     st.sync_dsp_from_settings();
                     save_settings(&st.settings);
-                    st.settings.spatial_audio_enabled
+                    (
+                        st.settings.spatial_audio_enabled,
+                        st.settings.spatial_audio_preset.clone(),
+                        st.settings.lossless_mode,
+                    )
                 };
+                checkbox_set(self.set_spatial, on);
                 self.refresh_player_flags();
-                nvda::speak(if on { "Spatial Audio On" } else { "Spatial Audio Off" });
+                let status = if on {
+                    if lossless {
+                        format!("Spatial: {} (disable Lossless mode to hear DSP)", preset)
+                    } else {
+                        format!("Spatial: {}", preset)
+                    }
+                } else {
+                    "Spatial: Off".to_string()
+                };
+                self.set_status(&status);
+                nvda::speak(&status);
             }
             CMD_OPEN_SPATIAL => {
                 show_spatial_dialog(self.hwnd, self.font, self.state.clone());
                 self.refresh_player_flags();
+                self.sync_settings_to_ui();
+                let status = {
+                    let st = self.state.lock().unwrap();
+                    if st.settings.spatial_audio_enabled {
+                        format!("Spatial: {}", st.settings.spatial_audio_preset)
+                    } else {
+                        "Spatial: Off".to_string()
+                    }
+                };
+                self.set_status(&status);
             }
             CMD_OPEN_EQ => {
                 show_equalizer_dialog(self.hwnd, self.font, self.state.clone());
@@ -2845,8 +3157,27 @@ impl MainUi {
                     let mut st = self.state.lock().unwrap();
                     st.settings.lossless_mode = !st.settings.lossless_mode;
                     save_settings(&st.settings);
-                    st.settings.lossless_mode
+                    let lossless = st.settings.lossless_mode;
+                    let is_local = st.is_local_track;
+                    if let Some(stream_url) = st.current_stream_url.clone() {
+                        let pos_ms = st
+                            .vlc
+                            .as_ref()
+                            .map(|v| v.get_time_ms())
+                            .filter(|&p| p > 0)
+                            .unwrap_or(st.last_known_pos_ms)
+                            .max(0);
+                        if let Some(vlc) = st.vlc.as_mut() {
+                            if vlc.load_and_play(&stream_url, is_local, !lossless, lossless, false).is_ok()
+                                && pos_ms > 0
+                            {
+                                vlc.set_time_ms(pos_ms);
+                            }
+                        }
+                    }
+                    lossless
                 };
+                checkbox_set(self.set_lossless, on);
                 self.refresh_player_flags();
                 nvda::speak(if on { "Lossless Bit-Perfect Mode On" } else { "Lossless Mode Off" });
             }
@@ -3185,6 +3516,52 @@ impl MainUi {
                 let body = load_localized_doc("changelog");
                 show_text_viewer(self.hwnd, self.font, &t("What's New / Changelog"), &body);
             }
+            CMD_CHANGE_AUDIO_TRACK => {
+                let tracks = self.state.lock().unwrap().audio_tracks.clone();
+                if tracks.len() <= 1 {
+                    let msg = t("No other audio tracks available for this video.");
+                    nvda::speak(&msg);
+                    show_info(self.hwnd, &t("Audio Track"), &msg);
+                    return;
+                }
+                let labels: Vec<String> = tracks.iter().map(|tr| tr.display_name.clone()).collect();
+                if let Some(sel) = show_list_picker(
+                    self.hwnd,
+                    self.font,
+                    &t("Select Audio Track"),
+                    &t("Choose an audio track language:"),
+                    &labels,
+                ) {
+                    self.switch_audio_track_by_index(sel);
+                }
+            }
+            CMD_SEARCH_HISTORY => {
+                let newest_first: Vec<String> = {
+                    let st = self.state.lock().unwrap();
+                    st.settings.youtube_search_history.iter().rev().cloned().collect()
+                };
+                match show_search_history_dialog(self.hwnd, self.font, &newest_first) {
+                    SearchHistoryAction::Run(query) => {
+                        if let Some(yt_idx) = self.tab_keys.iter().position(|k| k == "youtube") {
+                            if self.active_tab_key() != Some("youtube") {
+                                self.switch_tab(yt_idx, false);
+                            }
+                        }
+                        set_text(self.yt_query, &query);
+                        self.start_search(false);
+                    }
+                    SearchHistoryAction::Clear => {
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            st.settings.youtube_search_history.clear();
+                            save_settings(&st.settings);
+                        }
+                        self.set_status(&t("Search history cleared."));
+                        nvda::speak(&t("Search history cleared"));
+                    }
+                    SearchHistoryAction::Cancel => {}
+                }
+            }
             CMD_SHOW_SHORTCUTS => {
                 let shortcuts = "\
 Global Hotkeys (from anywhere):\n\
@@ -3197,6 +3574,8 @@ Local Shortcuts:\n\
 Ctrl+K: Command Palette\n\
 Ctrl+O: Open Local / Lossless Audio\n\
 Ctrl+D: YouTube Downloader\n\
+Ctrl+Shift+H: Search History\n\
+Ctrl+Shift+T: Change Audio Track\n\
 Ctrl+P: Play / Pause\n\
 Ctrl+E: 10-Band Equalizer\n\
 Ctrl+Shift+S / Ctrl+Shift+E: Toggle / Open Spatial Audio Settings\n\
@@ -3242,6 +3621,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 }
             }
             IDC_YT_DOWNLOADER_BTN => self.handle_command(CMD_OPEN_DOWNLOADER),
+            IDC_YT_HISTORY_BTN => self.handle_command(CMD_SEARCH_HISTORY),
             IDC_DISC_CHARTS_BTN | IDC_DISC_NEW_BTN => {
                 let url = if id == IDC_DISC_CHARTS_BTN {
                     DISCOVERY_CHARTS_URL
@@ -3336,6 +3716,12 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             IDC_PL_CHAPTERS => self.handle_command(CMD_OPEN_CHAPTERS),
             IDC_PL_LOCAL => self.handle_command(CMD_OPEN_LOCAL),
             IDC_PL_VIDEO => self.handle_command(CMD_VIDEO_WINDOW),
+            IDC_PL_CHANGE_TRACK => self.handle_command(CMD_CHANGE_AUDIO_TRACK),
+            IDC_PL_AUDIO_TRACK if code == 1 => {
+                if let Some(sel) = combobox_get_sel(self.pl_audio_track) {
+                    self.switch_audio_track_by_index(sel);
+                }
+            }
             IDC_PL_RATE if code == 1 => {
                 let sel = unsafe { SendMessageW(self.pl_rate, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
                 let rates = [0.5f32, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -3487,26 +3873,70 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                     }
                 }
             }
+            IDC_LYR_NO_ARTIST => {
+                let checked = checkbox_get(self.lyr_no_artist);
+                if !self.lyr_artist.0.is_null() {
+                    unsafe {
+                        let _ = EnableWindow(self.lyr_artist, !checked);
+                    }
+                    if checked {
+                        set_text(self.lyr_artist, "");
+                    }
+                }
+                nvda::speak(if checked {
+                    "Artist field disabled. Searching by song title only."
+                } else {
+                    "Artist field enabled."
+                });
+            }
+            IDC_LYR_AUTO_FETCH => {
+                let checked = checkbox_get(self.lyr_auto_fetch);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.settings.auto_fetch_lyrics = checked;
+                    save_settings(&st.settings);
+                }
+                checkbox_set(self.set_auto_lyrics, checked);
+                nvda::speak(if checked {
+                    "Auto-fetch lyrics enabled"
+                } else {
+                    "Auto-fetch lyrics disabled"
+                });
+            }
             IDC_LYR_SEARCH => {
-                let title = get_text(self.lyr_title);
-                let artist = get_text(self.lyr_artist);
-                self.start_lyrics_search(title, artist);
+                self.search_lyrics_from_ui();
             }
             IDC_LYR_COPY => {
-                let txt = get_text(self.lyr_text);
-                if !txt.trim().is_empty() && copy_text_to_clipboard(&txt) {
-                    nvda::speak(&t("Lyrics copied to clipboard"));
+                let maybe_lyrics = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .current_lyrics
+                    .as_ref()
+                    .map(|l| l.lyrics.clone());
+                if let Some(txt) = maybe_lyrics {
+                    if copy_text_to_clipboard(&txt) {
+                        nvda::speak(&t("Lyrics copied to clipboard"));
+                    }
+                } else {
+                    nvda::speak(&t("No lyrics to copy."));
                 }
             }
             IDC_LYR_SAVE => {
-                let txt = get_text(self.lyr_text);
-                if txt.trim().is_empty() {
+                let maybe_lyrics = self.state.lock().unwrap().current_lyrics.clone();
+                let Some(lyr) = maybe_lyrics else {
+                    nvda::speak(&t("No lyrics to save."));
                     return;
-                }
-                let def = format!("{}.txt", sanitize_filename(&get_text(self.lyr_title)));
+                };
+                let def_base = if !lyr.artist.is_empty() && !lyr.title.is_empty() {
+                    format!("{} - {}", lyr.artist, lyr.title)
+                } else {
+                    get_text(self.lyr_title)
+                };
+                let def = format!("{}.txt", sanitize_filename(&def_base));
                 let filter = "Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
                 if let Some(path) = save_file_dialog(self.hwnd, &t("Save Lyrics"), &def, filter) {
-                    if fs::write(&path, txt).is_ok() {
+                    if fs::write(&path, &lyr.lyrics).is_ok() {
                         nvda::speak(&t("Lyrics saved"));
                     }
                 }
@@ -3521,6 +3951,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             IDC_SET_LANG
             | IDC_SET_THEME
             | IDC_SET_SEARCH_MODE
+            | IDC_SET_PREF_AUDIO_LANG
             | IDC_SET_COMMENT_LIMIT
             | IDC_SET_SEEK_INTERVAL
             | IDC_SET_PLAYBACK_RATE
@@ -3776,7 +4207,17 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                         }
                     }
                 }
-                4 => self.start_download(track.url),
+                4 => {
+                    show_downloader_dialog(
+                        self.hwnd,
+                        self.font,
+                        self.state.clone(),
+                        self.tx.clone(),
+                        None,
+                        Some((track.url, track.title)),
+                    );
+                    self.sync_settings_to_ui();
+                }
                 5 => {
                     let cid = if !track.channel_id.is_empty() {
                         track.channel_id.clone()
@@ -3852,6 +4293,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
         let lang_idx = combobox_get_sel(self.set_lang).unwrap_or(0);
         let theme_idx = combobox_get_sel(self.set_theme).unwrap_or(0);
         let search_mode_idx = combobox_get_sel(self.set_search_mode).unwrap_or(0);
+        let pref_audio_lang_idx = combobox_get_sel(self.set_pref_audio_lang).unwrap_or(0);
         let comment_idx = combobox_get_sel(self.set_comment_limit).unwrap_or(0);
         let seek_idx = combobox_get_sel(self.set_seek_interval).unwrap_or(2);
         let rate_idx = combobox_get_sel(self.set_playback_rate).unwrap_or(2);
@@ -3873,7 +4315,10 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             st.settings.theme = if theme_idx == 1 { THEME_DARK.into() } else { THEME_LIGHT.into() };
             self.is_dark.set(theme_idx == 1);
             st.settings.search_mode = if search_mode_idx == 1 { "ytmusic".into() } else { "youtube".into() };
-            st.settings.preferred_audio_language = get_text(self.set_pref_audio_lang).trim().to_string();
+            st.settings.preferred_audio_language = PREFERRED_AUDIO_LANG_OPTIONS
+                .get(pref_audio_lang_idx)
+                .map(|(code, _)| (*code).to_string())
+                .unwrap_or_default();
             if let Some(&lim) = COMMENT_LIMIT_OPTIONS.get(comment_idx) {
                 st.settings.comment_fetch_limit = lim;
             }
@@ -3952,6 +4397,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
         trackbar_set_pos(self.pl_vol, vol);
         combobox_set_sel(self.pl_rate, rate_idx);
         combobox_set_sel(self.yt_mode, search_mode_idx);
+        checkbox_set(self.lyr_auto_fetch, checkbox_get(self.set_auto_lyrics));
 
         if global_hk_enabled {
             register_global_hotkeys(self.hwnd);

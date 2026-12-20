@@ -10,7 +10,7 @@ use crate::core::settings::{AppSettings, TrackItem};
 use crate::core::updater::UpdateCheckResult;
 use crate::network::lyrics::LyricsResult;
 use crate::network::sponsorblock::SponsorSegment;
-use crate::network::ytdlp::{ChapterInfo, CommentItem};
+use crate::network::ytdlp::{AudioTrackOption, ChapterInfo, CommentItem};
 
 pub enum UiEvent {
     VlcReady(Result<VlcEngine, String>),
@@ -27,11 +27,15 @@ pub enum UiEvent {
         track: TrackItem,
         stream_url: String,
         chapters: Vec<ChapterInfo>,
+        audio_tracks: Vec<AudioTrackOption>,
+        active_audio_track_id: String,
+        user_agent: String,
         video_mode: bool,
     },
     StreamError(String),
     SponsorSegments(Vec<SponsorSegment>),
     LyricsDone(Result<LyricsResult, String>),
+    LyricsCandidatesDone(Result<Vec<LyricsResult>, String>),
     CommentsDone(Result<Vec<CommentItem>, String>),
     DownloadProgress {
         id: usize,
@@ -49,12 +53,58 @@ pub enum UiEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadState {
+    Queued,
+    Running,
+    Finished,
+    Error,
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadTask {
     pub id: usize,
     pub url: String,
+    pub title: String,
+    pub video_mode: bool,
     pub format: String,
     pub status: String,
+    pub state: DownloadState,
+    pub last_milestone: u8,
+}
+
+impl DownloadTask {
+    pub fn display_row(&self) -> String {
+        let label = if self.title.trim().is_empty() {
+            self.url.as_str()
+        } else {
+            self.title.as_str()
+        };
+        let kind = if self.video_mode {
+            "Video (MP4)".to_string()
+        } else {
+            format!("Audio ({})", self.format.to_ascii_uppercase())
+        };
+        format!("{} | {} | {}", label, kind, self.status)
+    }
+}
+
+/// Extracts the highest newly crossed NVDA milestone (25, 50, 75, 100) from a humanized progress line.
+pub fn extract_download_milestone(status: &str, last_milestone: u8) -> Option<u8> {
+    let pct_idx = status.find('%')?;
+    let prefix = &status[..pct_idx];
+    let num_start = prefix
+        .rfind(|c: char| !c.is_ascii_digit() && c != '.')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let pct: f32 = prefix[num_start..].trim().parse().ok()?;
+    let mut crossed = None;
+    for milestone in [25u8, 50, 75, 100] {
+        if pct >= milestone as f32 && milestone > last_milestone {
+            crossed = Some(milestone);
+        }
+    }
+    crossed
 }
 
 pub struct AppState {
@@ -68,6 +118,9 @@ pub struct AppState {
 
     pub current_track: Option<TrackItem>,
     pub current_stream_url: Option<String>,
+    pub current_stream_user_agent: String,
+    pub audio_tracks: Vec<AudioTrackOption>,
+    pub active_audio_track_id: String,
     pub is_local_track: bool,
     pub queue: VecDeque<TrackItem>,
     pub radio_mode: bool,
@@ -111,6 +164,9 @@ impl AppState {
             audio_devices: Vec::new(),
             current_track: None,
             current_stream_url: None,
+            current_stream_user_agent: String::new(),
+            audio_tracks: Vec::new(),
+            active_audio_track_id: String::new(),
             is_local_track: false,
             queue: VecDeque::new(),
             radio_mode: false,
@@ -174,3 +230,49 @@ impl AppState {
 }
 
 pub type SharedState = Arc<Mutex<AppState>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_milestone_advances_at_25_50_75_100() {
+        assert_eq!(extract_download_milestone("Downloading, 12.4% complete", 0), None);
+        assert_eq!(extract_download_milestone("Downloading, 25.0% complete", 0), Some(25));
+        assert_eq!(extract_download_milestone("Downloading, 49.9% complete", 25), None);
+        assert_eq!(extract_download_milestone("Downloading, 78.2% complete", 25), Some(75));
+        assert_eq!(extract_download_milestone("Downloading, 100.0% complete", 75), Some(100));
+        assert_eq!(extract_download_milestone("Downloading, 100.0% complete", 100), None);
+        assert_eq!(extract_download_milestone("Converting audio format, please wait.", 50), None);
+    }
+
+    #[test]
+    fn download_task_display_row_formats_audio_and_video() {
+        let audio = DownloadTask {
+            id: 1,
+            url: "https://www.youtube.com/watch?v=abc12345678".to_string(),
+            title: "Sample Song".to_string(),
+            video_mode: false,
+            format: "mp3".to_string(),
+            status: "Queued".to_string(),
+            state: DownloadState::Queued,
+            last_milestone: 0,
+        };
+        assert_eq!(audio.display_row(), "Sample Song | Audio (MP3) | Queued");
+
+        let video = DownloadTask {
+            id: 2,
+            url: "https://www.youtube.com/watch?v=xyz12345678".to_string(),
+            title: String::new(),
+            video_mode: true,
+            format: "mp4".to_string(),
+            status: "Downloading, 50.0% complete".to_string(),
+            state: DownloadState::Running,
+            last_milestone: 50,
+        };
+        assert_eq!(
+            video.display_row(),
+            "https://www.youtube.com/watch?v=xyz12345678 | Video (MP4) | Downloading, 50.0% complete"
+        );
+    }
+}

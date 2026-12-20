@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use reqwest::blocking::Client;
@@ -5,6 +6,8 @@ use serde::Deserialize;
 
 use crate::core::constants::{APP_NAME, APP_VERSION};
 use crate::core::utils::clean_title_for_lyrics;
+
+const MAX_LYRICS_CANDIDATES: usize = 15;
 
 #[derive(Deserialize)]
 struct LrcLibRecord {
@@ -18,11 +21,122 @@ struct LrcLibRecord {
     artist_name: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LyricsResult {
     pub title: String,
     pub artist: String,
     pub lyrics: String,
+}
+
+fn lyrics_http_client() -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent(format!("{}/{}", APP_NAME, APP_VERSION))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn get_json_with_retry<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    url: &str,
+    query: &[(&str, &str)],
+) -> Result<T, String> {
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        match client.get(url).query(query).send() {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok_resp) => match ok_resp.bytes() {
+                    Ok(bytes) if !bytes.is_empty() => match serde_json::from_slice::<T>(&bytes) {
+                        Ok(parsed) => return Ok(parsed),
+                        Err(e) => last_err = format!("Invalid lyrics response: {}", e),
+                    },
+                    Ok(_) => last_err = "Lyrics service returned an empty response.".to_string(),
+                    Err(e) => last_err = format!("Failed reading lyrics response: {}", e),
+                },
+                Err(e) => {
+                    let retryable = e
+                        .status()
+                        .map(|s| s.is_server_error() || s.as_u16() == 429)
+                        .unwrap_or(true);
+                    last_err = format!("Lyrics HTTP error: {}", e);
+                    if !retryable {
+                        return Err(last_err);
+                    }
+                }
+            },
+            Err(e) => last_err = format!("Lyrics request failed: {}", e),
+        }
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+    Err(last_err)
+}
+
+fn extract_lyrics_candidates(
+    records: Vec<LrcLibRecord>,
+    fallback_title: &str,
+    fallback_artist: &str,
+) -> Vec<LyricsResult> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut out: Vec<LyricsResult> = Vec::new();
+
+    for rec in records {
+        let Some(text) = rec.plain_lyrics.or(rec.synced_lyrics) else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let title = rec
+            .track_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_title)
+            .to_string();
+        let artist = rec
+            .artist_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_artist)
+            .to_string();
+        let key = (title.to_ascii_lowercase(), artist.to_ascii_lowercase());
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(LyricsResult {
+            title,
+            artist,
+            lyrics: text,
+        });
+        if out.len() >= MAX_LYRICS_CANDIDATES {
+            break;
+        }
+    }
+
+    out
+}
+
+pub fn search_lyrics_candidates(title: &str) -> Result<Vec<LyricsResult>, String> {
+    let clean_title = clean_title_for_lyrics(title);
+    if clean_title.is_empty() {
+        return Err("Please enter a song title.".to_string());
+    }
+
+    let client = lyrics_http_client()?;
+    let records: Vec<LrcLibRecord> = get_json_with_retry(
+        &client,
+        "https://lrclib.net/api/search",
+        &[("q", clean_title.as_str())],
+    )?;
+
+    let candidates = extract_lyrics_candidates(records, &clean_title, "Unknown Artist");
+    if candidates.is_empty() {
+        return Err("Song lyrics not found.".to_string());
+    }
+    Ok(candidates)
 }
 
 pub fn search_lyrics(title: &str, artist: &str) -> Result<LyricsResult, String> {
@@ -32,30 +146,22 @@ pub fn search_lyrics(title: &str, artist: &str) -> Result<LyricsResult, String> 
         return Err("Please enter a song title.".to_string());
     }
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!("{}/{}", APP_NAME, APP_VERSION))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = lyrics_http_client()?;
 
     // 1. Exact lookup on LRCLIB when artist is known.
     if !clean_artist.is_empty() {
-        if let Ok(resp) = client
-            .get("https://lrclib.net/api/get")
-            .query(&[("track_name", clean_title.as_str()), ("artist_name", clean_artist)])
-            .send()
-        {
-            if resp.status().is_success() {
-                if let Ok(rec) = resp.json::<LrcLibRecord>() {
-                    if let Some(text) = rec.plain_lyrics.or(rec.synced_lyrics) {
-                        if !text.trim().is_empty() {
-                            return Ok(LyricsResult {
-                                title: rec.track_name.unwrap_or(clean_title),
-                                artist: rec.artist_name.unwrap_or_else(|| clean_artist.to_string()),
-                                lyrics: text,
-                            });
-                        }
-                    }
+        if let Ok(rec) = get_json_with_retry::<LrcLibRecord>(
+            &client,
+            "https://lrclib.net/api/get",
+            &[("track_name", clean_title.as_str()), ("artist_name", clean_artist)],
+        ) {
+            if let Some(text) = rec.plain_lyrics.or(rec.synced_lyrics) {
+                if !text.trim().is_empty() {
+                    return Ok(LyricsResult {
+                        title: rec.track_name.unwrap_or(clean_title),
+                        artist: rec.artist_name.unwrap_or_else(|| clean_artist.to_string()),
+                        lyrics: text,
+                    });
                 }
             }
         }
@@ -67,27 +173,70 @@ pub fn search_lyrics(title: &str, artist: &str) -> Result<LyricsResult, String> 
     } else {
         format!("{} {}", clean_artist, clean_title)
     };
-    let resp = client
-        .get("https://lrclib.net/api/search")
-        .query(&[("q", q.as_str())])
-        .send()
-        .map_err(|e| format!("Lyrics request failed: {}", e))?;
+    let records: Vec<LrcLibRecord> = get_json_with_retry(
+        &client,
+        "https://lrclib.net/api/search",
+        &[("q", q.as_str())],
+    )?;
 
-    if resp.status().is_success() {
-        if let Ok(records) = resp.json::<Vec<LrcLibRecord>>() {
-            for rec in records {
-                if let Some(text) = rec.plain_lyrics.or(rec.synced_lyrics) {
-                    if !text.trim().is_empty() {
-                        return Ok(LyricsResult {
-                            title: rec.track_name.unwrap_or_else(|| clean_title.clone()),
-                            artist: rec.artist_name.unwrap_or_else(|| clean_artist.to_string()),
-                            lyrics: text,
-                        });
-                    }
-                }
-            }
-        }
+    let fallback_artist = if clean_artist.is_empty() {
+        "Unknown Artist"
+    } else {
+        clean_artist
+    };
+    let mut candidates = extract_lyrics_candidates(records, &clean_title, fallback_artist);
+    if !candidates.is_empty() {
+        return Ok(candidates.remove(0));
     }
 
     Err("Song lyrics not found.".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_lyrics_candidates_deduplicates_skips_empty_and_caps_at_15() {
+        let mut records = vec![
+            LrcLibRecord {
+                plain_lyrics: Some("   ".to_string()),
+                synced_lyrics: None,
+                track_name: Some("Empty".to_string()),
+                artist_name: Some("Nobody".to_string()),
+            },
+            LrcLibRecord {
+                plain_lyrics: Some("Line 1\nLine 2".to_string()),
+                synced_lyrics: None,
+                track_name: Some("Kangen".to_string()),
+                artist_name: Some("Dewa 19".to_string()),
+            },
+            LrcLibRecord {
+                plain_lyrics: None,
+                synced_lyrics: Some("[00:01.00] Duplicate".to_string()),
+                track_name: Some("kangen".to_string()),
+                artist_name: Some("dewa 19".to_string()),
+            },
+        ];
+        for i in 0..20 {
+            records.push(LrcLibRecord {
+                plain_lyrics: None,
+                synced_lyrics: Some(format!("[00:01.00] Verse {}", i)),
+                track_name: Some(format!("Song {}", i)),
+                artist_name: Some(format!("Artist {}", i)),
+            });
+        }
+
+        let candidates = extract_lyrics_candidates(records, "Fallback", "Unknown Artist");
+        assert_eq!(candidates.len(), MAX_LYRICS_CANDIDATES);
+        assert_eq!(candidates[0].title, "Kangen");
+        assert_eq!(candidates[0].artist, "Dewa 19");
+        assert_eq!(candidates[1].title, "Song 0");
+    }
+
+    #[test]
+    fn search_lyrics_candidates_rejects_empty_title() {
+        let err = search_lyrics_candidates("   ").unwrap_err();
+        assert!(err.contains("song title"));
+    }
 }
