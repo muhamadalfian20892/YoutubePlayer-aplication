@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::state::SharedState;
 use super::win32_helpers::{
     create_control, get_text, listbox_add, listbox_clear, listbox_get_sel, listbox_set_sel,
-    set_text, wide, TBM_GETPOS,
+    set_text, subclass_readonly_multiline_edit, wide, TBM_GETPOS,
 };
 use crate::core::constants::{
     EQUALIZER_BANDS, EQUALIZER_FREQUENCIES, EQUALIZER_PRESETS, SPATIAL_AUDIO_PRESETS,
@@ -705,6 +705,7 @@ pub fn show_text_viewer(parent: HWND, font: HFONT, title: &str, body: &str) {
         501,
         font,
     );
+    subclass_readonly_multiline_edit(edit);
     create_control("BUTTON", &t("Close"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), 470, 398, 100, 30, dlg, ID_OK, font);
     nvda::speak(title);
     unsafe { let _ = SetFocus(edit); }

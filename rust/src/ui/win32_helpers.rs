@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, HFONT, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE,
     FW_NORMAL, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -13,16 +13,20 @@ use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT, VK_TAB,
+};
 use windows::Win32::UI::Shell::{
-    SHBrowseForFolderW, SHGetPathFromIDListW, Shell_NotifyIconW, BIF_NEWDIALOGSTYLE,
-    BIF_RETURNONLYFSDIRS, BROWSEINFOW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    DefSubclassProc, SHBrowseForFolderW, SHGetPathFromIDListW, SetWindowSubclass,
+    Shell_NotifyIconW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, NIF_ICON,
+    NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, LoadIconW, MessageBoxW, SendMessageW,
-    SetWindowTextW, BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    IDI_APPLICATION, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WM_USER,
+    CreateWindowExW, GetAncestor, GetNextDlgTabItem, GetWindowTextLengthW, GetWindowTextW,
+    LoadIconW, MessageBoxW, SendMessageW, SetWindowTextW, BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING,
+    CB_GETCURSEL, CB_SETCURSEL, DLGC_WANTARROWS, GA_ROOT, IDI_APPLICATION, LB_ADDSTRING,
+    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETDLGCODE, WM_KEYDOWN, WM_SETFONT, WM_USER,
 };
 
 pub const WM_APP_EVENT: u32 = WM_USER + 100;
@@ -336,5 +340,47 @@ pub fn remove_tray(hwnd: HWND) {
     };
     unsafe {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+unsafe extern "system" fn readonly_multiline_edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_GETDLGCODE => {
+            return LRESULT(DLGC_WANTARROWS as isize);
+        }
+        WM_KEYDOWN if wparam.0 == VK_TAB.0 as usize => {
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+            if !ctrl && !alt {
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                let root = GetAncestor(hwnd, GA_ROOT);
+                if !root.0.is_null() {
+                    if let Ok(next) = GetNextDlgTabItem(root, hwnd, shift) {
+                        if !next.0.is_null() && next != hwnd {
+                            let _ = SetFocus(next);
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+/// Prevents IsDialogMessageW from trapping Tab or hanging on multiline ES_READONLY EDIT controls.
+pub fn subclass_readonly_multiline_edit(hwnd: HWND) {
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = SetWindowSubclass(hwnd, Some(readonly_multiline_edit_proc), 99, 0);
+        }
     }
 }

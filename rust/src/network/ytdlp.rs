@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use crate::core::constants::{APP_NAME, APP_VERSION};
 use crate::core::paths;
+use crate::core::utils::{get_youtube_video_id, is_youtube_url};
+use crate::network::innertube;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -47,6 +49,8 @@ const TURBOSTREAM_TTL: Duration = Duration::from_secs(15 * 60);
 
 static STREAM_CACHE: OnceLock<Mutex<HashMap<String, ResolvedStream>>> = OnceLock::new();
 static JS_RUNTIME_ARGS: OnceLock<Vec<String>> = OnceLock::new();
+static PROBE_CLIENT_FAST: OnceLock<Client> = OnceLock::new();
+static PROBE_CLIENT_FALLBACK: OnceLock<Client> = OnceLock::new();
 static AUTO_UPDATED_YTDLP: AtomicBool = AtomicBool::new(false);
 
 fn cache() -> &'static Mutex<HashMap<String, ResolvedStream>> {
@@ -67,7 +71,8 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
 }
 
 /// Detects installed JS runtimes (deno, node, bun, quickjs) for yt-dlp EJS challenge solving.
-fn js_runtime_args() -> &'static [String] {
+/// Does NOT include `--remote-components ejs:github` by default so fast attempts avoid GitHub fetches.
+fn js_runtime_base_args() -> &'static [String] {
     JS_RUNTIME_ARGS.get_or_init(|| {
         let mut args = Vec::new();
         #[cfg(windows)]
@@ -91,12 +96,19 @@ fn js_runtime_args() -> &'static [String] {
                 args.push(format!("{}:{}", runtime, path.display()));
             }
         }
-        if !args.is_empty() {
-            args.push("--remote-components".to_string());
-            args.push("ejs:github".to_string());
-        }
         args
     })
+}
+
+fn append_js_runtime_args(cmd: &mut Command, include_remote_components: bool) {
+    let base = js_runtime_base_args();
+    if base.is_empty() {
+        return;
+    }
+    cmd.args(base);
+    if include_remote_components {
+        cmd.args(["--remote-components", "ejs:github"]);
+    }
 }
 
 fn replace_file_atomic(tmp: &Path, dest: &Path) -> Result<(), String> {
@@ -192,17 +204,53 @@ pub fn ensure_or_update_yt_dlp(force_update: bool) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+fn probe_client(fast: bool) -> Option<&'static Client> {
+    let slot = if fast {
+        &PROBE_CLIENT_FAST
+    } else {
+        &PROBE_CLIENT_FALLBACK
+    };
+    if let Some(c) = slot.get() {
+        return Some(c);
+    }
+    let timeout = if fast {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(6)
+    };
+    let client = Client::builder()
+        .timeout(timeout)
+        .user_agent("VLC/3.0.21 LibVLC/3.0.21")
+        .build()
+        .ok()?;
+    let _ = slot.set(client);
+    slot.get()
+}
+
+/// Fast strict probe (3s timeout) used for direct InnerTube URLs: requires HTTP 200 or 206.
+fn probe_stream_url_fast(url: &str) -> bool {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return false;
+    }
+    let Some(client) = probe_client(true) else {
+        return false;
+    };
+    match client.get(url).header("Range", "bytes=0-").send() {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            code == 200 || code == 206
+        }
+        Err(_) => false,
+    }
+}
+
 /// Checks that an HTTP(S) stream URL accepts VLC's open-ended Range request
 /// (catching clients such as ANDROID_VR that return HTTP 403 Forbidden to VLC).
 fn probe_stream_url(url: &str) -> bool {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return true;
     }
-    let Ok(client) = Client::builder()
-        .timeout(Duration::from_secs(6))
-        .user_agent("VLC/3.0.21 LibVLC/3.0.21")
-        .build()
-    else {
+    let Some(client) = probe_client(false) else {
         return true;
     };
     match client.get(url).header("Range", "bytes=0-").send() {
@@ -296,10 +344,18 @@ fn run_yt_dlp_resolve(
     cookies: Option<&Path>,
     extractor_args: Option<&str>,
     video_mode: bool,
+    include_remote_components: bool,
 ) -> Result<ResolvedStream, String> {
     let mut cmd = Command::new(exe);
-    cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings", "-f", fmt]);
-    cmd.args(js_runtime_args());
+    cmd.args([
+        "--dump-single-json",
+        "--no-playlist",
+        "--no-warnings",
+        "--no-cache-dir",
+        "-f",
+        fmt,
+    ]);
+    append_js_runtime_args(&mut cmd, include_remote_components);
     if let Some(ea) = extractor_args {
         cmd.arg("--extractor-args").arg(ea);
     }
@@ -347,6 +403,26 @@ pub fn resolve_stream(
         }
     }
 
+    // Fast pure-Rust InnerTube path for YouTube audio playback (sub-second, no yt-dlp.exe startup).
+    if !video_mode && (is_youtube_url(url) || url.trim().len() == 11) {
+        if let Some(video_id) = get_youtube_video_id(url) {
+            if let Ok(fast) = innertube::resolve_audio_stream_fast(&video_id, prefer_high_bitrate) {
+                if probe_stream_url_fast(&fast.stream_url) {
+                    let resolved = ResolvedStream {
+                        stream_url: fast.stream_url,
+                        title: fast.title,
+                        uploader: fast.uploader,
+                        duration_secs: fast.duration_secs,
+                        chapters: Vec::new(),
+                        fetched_at: Instant::now(),
+                    };
+                    cache_resolved(cache_key, &resolved);
+                    return Ok(resolved);
+                }
+            }
+        }
+    }
+
     let exe = ensure_or_update_yt_dlp(false)?;
     let fmt = if video_mode {
         "best[ext=mp4]/best"
@@ -361,23 +437,35 @@ pub fn resolve_stream(
         "bestaudio/best"
     };
 
-    let attempts: [(&str, Option<&Path>, Option<&str>); 3] = [
-        (fmt, cookies, None),
+    // First try yt-dlp without `--remote-components ejs:github` to avoid slow GitHub network fetches;
+    // only enable remote EJS components on the final fallback attempt.
+    let attempts: [(&str, Option<&Path>, Option<&str>, bool); 3] = [
+        (fmt, cookies, None, false),
         (
             fallback_fmt,
             None,
-            Some("youtube:player_client=android,tv_simply,web_embedded"),
+            Some("youtube:player_client=android,ios,tv_simply"),
+            false,
         ),
         (
             fallback_fmt,
             cookies,
             Some("youtube:player_client=web,web_safari,mweb"),
+            true,
         ),
     ];
 
     let mut last_err = None;
-    for (attempt_fmt, attempt_cookies, attempt_ea) in attempts {
-        match run_yt_dlp_resolve(&exe, url, attempt_fmt, attempt_cookies, attempt_ea, video_mode) {
+    for (attempt_fmt, attempt_cookies, attempt_ea, use_remote) in attempts {
+        match run_yt_dlp_resolve(
+            &exe,
+            url,
+            attempt_fmt,
+            attempt_cookies,
+            attempt_ea,
+            video_mode,
+            use_remote,
+        ) {
             Ok(resolved) => {
                 if probe_stream_url(&resolved.stream_url) {
                     cache_resolved(cache_key, &resolved);
@@ -394,7 +482,9 @@ pub fn resolve_stream(
     // If an outdated yt-dlp binary failed or returned only 403 streams, download latest once and retry.
     if !AUTO_UPDATED_YTDLP.swap(true, Ordering::SeqCst) {
         if let Ok(fresh_exe) = ensure_or_update_yt_dlp(true) {
-            if let Ok(resolved) = run_yt_dlp_resolve(&fresh_exe, url, fmt, cookies, None, video_mode) {
+            if let Ok(resolved) =
+                run_yt_dlp_resolve(&fresh_exe, url, fmt, cookies, None, video_mode, true)
+            {
                 if probe_stream_url(&resolved.stream_url) {
                     cache_resolved(cache_key, &resolved);
                     return Ok(resolved);
@@ -435,7 +525,7 @@ pub fn download_audio(
         "-o",
     ])
     .arg(template);
-    cmd.args(js_runtime_args());
+    append_js_runtime_args(&mut cmd, true);
 
     if let Some(ff) = find_ffmpeg_exe() {
         if let Some(ff_dir) = ff.parent() {
@@ -498,7 +588,7 @@ pub fn fetch_comments(url: &str, limit: usize, cookies: Option<&Path>) -> Result
         "--extractor-args",
         &format!("youtube:max_comments={},all,0,0", limit.clamp(5, 200)),
     ]);
-    cmd.args(js_runtime_args());
+    append_js_runtime_args(&mut cmd, true);
     if let Some(c) = cookies {
         cmd.arg("--cookies").arg(c);
     }

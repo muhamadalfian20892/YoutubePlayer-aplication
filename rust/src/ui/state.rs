@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -60,6 +61,7 @@ pub struct AppState {
     pub settings: AppSettings,
     pub playlists: PlaylistManager,
     pub dsp: Arc<SpatialAudioProcessor>,
+    pub nvda_ducking_flag: Arc<AtomicBool>,
     pub vlc: Option<VlcEngine>,
     pub vlc_error: Option<String>,
     pub audio_devices: Vec<AudioDeviceInfo>,
@@ -98,10 +100,12 @@ pub struct AppState {
 impl AppState {
     pub fn new(settings: AppSettings) -> Self {
         let dsp = SpatialAudioProcessor::new(crate::core::constants::DSP_SAMPLE_RATE);
+        let nvda_ducking_flag = Arc::new(AtomicBool::new(settings.nvda_ducking_enabled));
         let mut st = Self {
             settings,
             playlists: PlaylistManager::load_default(),
             dsp,
+            nvda_ducking_flag,
             vlc: None,
             vlc_error: None,
             audio_devices: Vec::new(),
@@ -152,6 +156,8 @@ impl AppState {
     }
 
     pub fn sync_dsp_from_settings(&mut self) {
+        self.nvda_ducking_flag
+            .store(self.settings.nvda_ducking_enabled, Ordering::Relaxed);
         let params = self.dsp_params();
         self.dsp.configure(params);
         if let Some(vlc) = &self.vlc {

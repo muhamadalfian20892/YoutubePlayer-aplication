@@ -2,7 +2,8 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 
 use libloading::Library;
 
@@ -61,6 +62,7 @@ type FnMpNew = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type FnMpSetMedia = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type FnMpPlay = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnMpPause = unsafe extern "C" fn(*mut c_void);
+type FnMpSetPause = unsafe extern "C" fn(*mut c_void, c_int);
 type FnMpStop = unsafe extern "C" fn(*mut c_void);
 type FnMpIsPlaying = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnMpGetState = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -110,6 +112,7 @@ struct VlcApi {
     libvlc_media_player_set_media: FnMpSetMedia,
     libvlc_media_player_play: FnMpPlay,
     libvlc_media_player_pause: FnMpPause,
+    libvlc_media_player_set_pause: Option<FnMpSetPause>,
     libvlc_media_player_stop: FnMpStop,
     libvlc_media_player_is_playing: FnMpIsPlaying,
     libvlc_media_player_get_state: FnMpGetState,
@@ -173,13 +176,32 @@ unsafe extern "C" fn on_pcm_pause(data: *mut c_void, _pts: i64) {
     bridge.winmm.reset();
 }
 
+#[derive(Clone, Copy)]
+struct SendPtr(*mut c_void);
+unsafe impl Send for SendPtr {}
+
+enum VlcControlCmd {
+    Play,
+    Pause,
+    Stop,
+    LoadAndPlay {
+        source: CString,
+        is_local: bool,
+        media_opts: Vec<CString>,
+        attach_dsp: bool,
+        volume: i32,
+    },
+    Shutdown,
+}
+
 pub struct VlcEngine {
-    api: VlcApi,
+    api: Arc<VlcApi>,
     instance: *mut c_void,
     player: *mut c_void,
     dsp: Arc<SpatialAudioProcessor>,
     pcm_bridge: Option<Box<PcmBridge>>,
-    dsp_attached: bool,
+    cmd_tx: mpsc::Sender<VlcControlCmd>,
+    worker: Option<JoinHandle<()>>,
 }
 
 unsafe impl Send for VlcEngine {}
@@ -226,7 +248,7 @@ fn build_media_options(is_local: bool, lossless_bypass: bool) -> Vec<CString> {
     if is_local {
         opts.push(CString::new(":file-caching=500").unwrap());
     } else {
-        opts.push(CString::new(":network-caching=1000").unwrap());
+        opts.push(CString::new(":network-caching=800").unwrap());
         opts.push(CString::new(":http-reconnect").unwrap());
     }
     if lossless_bypass {
@@ -290,6 +312,10 @@ impl VlcEngine {
                 libvlc_media_player_set_media: sym!(libvlc_media_player_set_media, FnMpSetMedia),
                 libvlc_media_player_play: sym!(libvlc_media_player_play, FnMpPlay),
                 libvlc_media_player_pause: sym!(libvlc_media_player_pause, FnMpPause),
+                libvlc_media_player_set_pause: vlc_lib
+                    .get::<FnMpSetPause>(b"libvlc_media_player_set_pause\0")
+                    .ok()
+                    .map(|f| *f),
                 libvlc_media_player_stop: sym!(libvlc_media_player_stop, FnMpStop),
                 libvlc_media_player_is_playing: sym!(libvlc_media_player_is_playing, FnMpIsPlaying),
                 libvlc_media_player_get_state: sym!(libvlc_media_player_get_state, FnMpGetState),
@@ -335,87 +361,145 @@ impl VlcEngine {
             })
         });
 
+        let api = Arc::new(api);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<VlcControlCmd>();
+        let worker_api = api.clone();
+        let worker_instance = SendPtr(instance);
+        let worker_player = SendPtr(player);
+        let worker_bridge = SendPtr(
+            pcm_bridge
+                .as_deref()
+                .map(|b| (b as *const PcmBridge) as *mut c_void)
+                .unwrap_or(std::ptr::null_mut()),
+        );
+
+        let worker = std::thread::Builder::new()
+            .name("vlc-ctrl".to_string())
+            .spawn(move || {
+                let mut dsp_attached = false;
+                let SendPtr(instance_ptr) = worker_instance;
+                let SendPtr(player_ptr) = worker_player;
+                let SendPtr(bridge_ptr) = worker_bridge;
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        VlcControlCmd::Play => unsafe {
+                            let _ = (worker_api.libvlc_media_player_play)(player_ptr);
+                        },
+                        VlcControlCmd::Pause => unsafe {
+                            if let Some(set_pause) = worker_api.libvlc_media_player_set_pause {
+                                (set_pause)(player_ptr, 1);
+                            } else {
+                                (worker_api.libvlc_media_player_pause)(player_ptr);
+                            }
+                        },
+                        VlcControlCmd::Stop => unsafe {
+                            (worker_api.libvlc_media_player_stop)(player_ptr);
+                        },
+                        VlcControlCmd::LoadAndPlay {
+                            source,
+                            is_local,
+                            media_opts,
+                            attach_dsp,
+                            volume,
+                        } => {
+                            let media = unsafe {
+                                if is_local {
+                                    (worker_api.libvlc_media_new_path)(instance_ptr, source.as_ptr())
+                                } else {
+                                    (worker_api.libvlc_media_new_location)(
+                                        instance_ptr,
+                                        source.as_ptr(),
+                                    )
+                                }
+                            };
+                            if media.is_null() {
+                                continue;
+                            }
+                            unsafe {
+                                for opt in &media_opts {
+                                    (worker_api.libvlc_media_add_option)(media, opt.as_ptr());
+                                }
+                            }
+                            let want_dsp = attach_dsp && !bridge_ptr.is_null();
+                            if want_dsp != dsp_attached {
+                                if want_dsp {
+                                    let fmt = CString::new("FL32").unwrap();
+                                    unsafe {
+                                        (worker_api.libvlc_audio_set_format)(
+                                            player_ptr,
+                                            fmt.as_ptr(),
+                                            DSP_SAMPLE_RATE,
+                                            2,
+                                        );
+                                        (worker_api.libvlc_audio_set_callbacks)(
+                                            player_ptr,
+                                            Some(on_pcm_play),
+                                            Some(on_pcm_pause),
+                                            None,
+                                            Some(on_pcm_flush),
+                                            None,
+                                            bridge_ptr,
+                                        );
+                                    }
+                                    dsp_attached = true;
+                                } else {
+                                    unsafe {
+                                        (worker_api.libvlc_audio_set_callbacks)(
+                                            player_ptr,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            std::ptr::null_mut(),
+                                        );
+                                    }
+                                    dsp_attached = false;
+                                }
+                            }
+                            unsafe {
+                                (worker_api.libvlc_media_player_set_media)(player_ptr, media);
+                                (worker_api.libvlc_media_release)(media);
+                                let _ = (worker_api.libvlc_audio_set_volume)(player_ptr, volume);
+                                let _ = (worker_api.libvlc_media_player_play)(player_ptr);
+                            }
+                        }
+                        VlcControlCmd::Shutdown => {
+                            unsafe {
+                                (worker_api.libvlc_media_player_stop)(player_ptr);
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn VLC control thread: {}", e))?;
+
         Ok(Self {
             api,
             instance,
             player,
             dsp,
             pcm_bridge,
-            dsp_attached: false,
+            cmd_tx,
+            worker: Some(worker),
         })
     }
 
     pub fn load_and_play(&mut self, source: &str, is_local: bool, use_dsp_pipeline: bool, lossless_bypass: bool) -> Result<(), String> {
         let c_src = CString::new(source).map_err(|e| e.to_string())?;
-        let media = unsafe {
-            if is_local {
-                (self.api.libvlc_media_new_path)(self.instance, c_src.as_ptr())
-            } else {
-                (self.api.libvlc_media_new_location)(self.instance, c_src.as_ptr())
-            }
-        };
-        if media.is_null() {
-            return Err("Failed to create VLC media descriptor".to_string());
-        }
-
         let media_opts = build_media_options(is_local, lossless_bypass);
-        unsafe {
-            for opt in &media_opts {
-                (self.api.libvlc_media_add_option)(media, opt.as_ptr());
-            }
-        }
-
         let attach_dsp = use_dsp_pipeline && !lossless_bypass && self.pcm_bridge.is_some();
-        self.set_dsp_callbacks(attach_dsp);
-
-        let vol = self.dsp.params().volume_percent.clamp(0, 100);
-        unsafe {
-            (self.api.libvlc_media_player_set_media)(self.player, media);
-            (self.api.libvlc_media_release)(media);
-            let _ = (self.api.libvlc_audio_set_volume)(self.player, vol);
-            if (self.api.libvlc_media_player_play)(self.player) != 0 {
-                return Err("VLC failed to start playback".to_string());
-            }
-        }
-        Ok(())
-    }
-
-    fn set_dsp_callbacks(&mut self, enable: bool) {
-        if enable == self.dsp_attached {
-            return;
-        }
-        if enable {
-            if let Some(bridge) = self.pcm_bridge.as_mut() {
-                let ptr = (&mut **bridge as *mut PcmBridge) as *mut c_void;
-                let fmt = CString::new("FL32").unwrap();
-                unsafe {
-                    (self.api.libvlc_audio_set_format)(self.player, fmt.as_ptr(), DSP_SAMPLE_RATE, 2);
-                    (self.api.libvlc_audio_set_callbacks)(
-                        self.player,
-                        Some(on_pcm_play),
-                        Some(on_pcm_pause),
-                        None,
-                        Some(on_pcm_flush),
-                        None,
-                        ptr,
-                    );
-                }
-                self.dsp_attached = true;
-            }
-        } else {
-            unsafe {
-                (self.api.libvlc_audio_set_callbacks)(
-                    self.player,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    std::ptr::null_mut(),
-                );
-            }
-            self.dsp_attached = false;
-        }
+        let volume = self.dsp.params().volume_percent.clamp(0, 100);
+        self.cmd_tx
+            .send(VlcControlCmd::LoadAndPlay {
+                source: c_src,
+                is_local,
+                media_opts,
+                attach_dsp,
+                volume,
+            })
+            .map_err(|_| "VLC control thread is no longer running".to_string())
     }
 
     pub fn configure_dsp(&self, params: DspParams) {
@@ -427,25 +511,21 @@ impl VlcEngine {
     }
 
     pub fn play(&self) {
-        unsafe {
-            let _ = (self.api.libvlc_media_player_play)(self.player);
-        }
+        let _ = self.cmd_tx.send(VlcControlCmd::Play);
     }
 
     pub fn pause(&self) {
-        unsafe {
-            (self.api.libvlc_media_player_pause)(self.player);
-        }
+        let _ = self.cmd_tx.send(VlcControlCmd::Pause);
     }
 
     pub fn stop(&self) {
-        unsafe {
-            (self.api.libvlc_media_player_stop)(self.player);
-        }
+        // Silence WinMM/DSP first so any blocked audio callback unblocks immediately,
+        // then run blocking libvlc_media_player_stop off the UI thread.
         self.dsp.reset();
         if let Some(b) = &self.pcm_bridge {
             b.winmm.reset();
         }
+        let _ = self.cmd_tx.send(VlcControlCmd::Stop);
     }
 
     pub fn is_playing(&self) -> bool {
@@ -564,8 +644,15 @@ impl VlcEngine {
 
 impl Drop for VlcEngine {
     fn drop(&mut self) {
+        self.dsp.reset();
+        if let Some(b) = &self.pcm_bridge {
+            b.winmm.reset();
+        }
+        let _ = self.cmd_tx.send(VlcControlCmd::Shutdown);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
         unsafe {
-            (self.api.libvlc_media_player_stop)(self.player);
             (self.api.libvlc_media_player_release)(self.player);
             (self.api.libvlc_release)(self.instance);
         }
@@ -593,7 +680,7 @@ mod tests {
             .map(|c| c.into_string().unwrap())
             .collect();
         assert!(net.iter().any(|o| o == ":http-reconnect"));
-        assert!(net.iter().any(|o| o.starts_with(":network-caching=")));
+        assert!(net.iter().any(|o| o == ":network-caching=800"));
 
         let local_lossless: Vec<String> = build_media_options(true, true)
             .into_iter()

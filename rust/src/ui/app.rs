@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,28 +20,30 @@ use windows::Win32::UI::Controls::{
     TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT,
-    MOD_SHIFT, VK_RETURN,
+    EnableWindow, GetFocus, GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, VK_CONTROL, VK_DOWN, VK_LEFT, VK_MENU,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateAcceleratorTableW, CreateMenu, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyAcceleratorTable, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetDlgCtrlID, GetMessageW, GetParent, GetWindowRect, IsDialogMessageW,
-    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetMenu, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateAcceleratorW, TranslateMessage, ACCEL, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST,
-    CS_HREDRAW, CS_VREDRAW, DLGC_WANTMESSAGE, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, FCONTROL,
-    FSHIFT, FVIRTKEY, HACCEL, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
-    LBN_DBLCLK, LBN_SELCHANGE, LBS_NOTIFY, LB_GETITEMRECT, LB_ITEMFROMPOINT, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
-    SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_HOTKEY, WM_HSCROLL,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_NOTIFY, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSW, WS_BORDER,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    GetClassNameW, GetClientRect, GetDlgCtrlID, GetMessageW, GetParent, GetWindowLongW,
+    GetWindowRect, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetMenu, SetTimer,
+    SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateAcceleratorW,
+    TranslateMessage, ACCEL, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
+    CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW,
+    CS_VREDRAW, DLGC_WANTMESSAGE, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, FCONTROL, FSHIFT,
+    FVIRTKEY, GWL_EXSTYLE, HACCEL, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
+    IDI_APPLICATION, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOTIFY, LB_GETITEMRECT, LB_ITEMFROMPOINT,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_HOTKEY,
+    WM_HSCROLL, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_NOTIFY, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSW,
+    WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_DISABLED, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::dialogs::{
@@ -52,8 +55,9 @@ use super::win32_helpers::{
     add_or_update_tray, browse_folder_dialog, checkbox_get, checkbox_set, combobox_add,
     combobox_get_sel, combobox_set_sel, create_control, create_ui_font, get_text, listbox_add,
     listbox_clear, listbox_get_sel, listbox_set_sel, open_file_dialog, remove_tray,
-    save_file_dialog, set_text, show_error, show_info, trackbar_get_pos, trackbar_set_pos,
-    trackbar_setup, wide, TBM_GETPOS, WM_APP_EVENT, WM_TRAY_ICON,
+    save_file_dialog, set_text, show_error, show_info, subclass_readonly_multiline_edit,
+    trackbar_get_pos, trackbar_set_pos, trackbar_setup, wide, TBM_GETPOS, WM_APP_EVENT,
+    WM_TRAY_ICON,
 };
 use crate::audio::sound_fx;
 use crate::audio::vlc::{PlayerState, VlcEngine};
@@ -167,16 +171,8 @@ const IDC_YT_QUERY: isize = 2010;
 const IDC_YT_MODE: isize = 2011;
 const IDC_YT_SEARCH_BTN: isize = 2012;
 const IDC_YT_RESULTS: isize = 2013;
-const IDC_YT_PLAY_BTN: isize = 2014;
-const IDC_YT_QUEUE_BTN: isize = 2015;
-const IDC_YT_FAV_BTN: isize = 2016;
-const IDC_YT_DL_BTN: isize = 2017;
-const IDC_YT_CHANNEL_BTN: isize = 2018;
-const IDC_YT_RADIO_BTN: isize = 2019;
-const IDC_YT_COMMENTS_BTN: isize = 2020;
 const IDC_YT_MORE_BTN: isize = 2021;
 const IDC_YT_RELATED: isize = 2022;
-const IDC_YT_PLAY_REL_BTN: isize = 2023;
 const IDC_YT_DOWNLOADER_BTN: isize = 2024;
 
 const IDC_DISC_CHARTS_BTN: isize = 2030;
@@ -296,6 +292,7 @@ struct MainUi {
     status_bar: HWND,
     video_hwnd: Cell<Option<HWND>>,
     is_dark: Cell<bool>,
+    player_shortcuts_enabled: Cell<bool>,
     dark_bg: HBRUSH,
     light_bg: HBRUSH,
 
@@ -402,13 +399,14 @@ pub fn run_app() -> Result<(), String> {
 
     let state = Arc::new(Mutex::new(AppState::new(settings.clone())));
 
-    // Wire NVDA Smart Audio Ducking speech hook.
-    let duck_state = state.clone();
+    // Wire lock-free NVDA Smart Audio Ducking speech hook (never locks AppState).
+    let (duck_flag, duck_dsp) = {
+        let st = state.lock().unwrap();
+        (st.nvda_ducking_flag.clone(), st.dsp.clone())
+    };
     nvda::set_speech_hook(move |_| {
-        if let Ok(st) = duck_state.lock() {
-            if st.settings.nvda_ducking_enabled {
-                st.dsp.trigger_duck(1.6, 0.30);
-            }
+        if duck_flag.load(Ordering::Relaxed) {
+            duck_dsp.trigger_duck(1.6, 0.30);
         }
     });
 
@@ -442,7 +440,7 @@ pub fn run_app() -> Result<(), String> {
     let (w, h) = (settings.window_size[0].max(780), settings.window_size[1].max(560));
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_CONTROLPARENT,
+            WINDOW_EX_STYLE(0),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
@@ -552,6 +550,13 @@ pub fn run_app() -> Result<(), String> {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if !accel.0.is_null() && TranslateAcceleratorW(hwnd, accel, &msg) != 0 {
                 continue;
+            }
+            if msg.message == WM_KEYDOWN {
+                if let Some(ui_rc) = current_ui() {
+                    if ui_rc.handle_player_keydown(msg.wParam.0) {
+                        continue;
+                    }
+                }
             }
             if !IsDialogMessageW(hwnd, &msg).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -838,17 +843,36 @@ fn subclass_enter_action(hwnd: HWND, uid: usize) {
     }
 }
 
+fn set_panel_active(panel: HWND, active: bool) {
+    if panel.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongW(panel, GWL_EXSTYLE) as u32;
+        let next_ex = if active {
+            ex | WS_EX_CONTROLPARENT.0
+        } else {
+            ex & !WS_EX_CONTROLPARENT.0
+        };
+        if next_ex != ex {
+            SetWindowLongW(panel, GWL_EXSTYLE, next_ex as i32);
+        }
+        let _ = EnableWindow(panel, active);
+        let _ = ShowWindow(panel, if active { SW_SHOW } else { SW_HIDE });
+    }
+}
+
 fn make_panel(parent: HWND, font: HFONT, visible: bool) -> HWND {
-    let style = if visible {
-        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN
+    let (style, ex_style) = if visible {
+        (WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, WS_EX_CONTROLPARENT)
     } else {
-        WS_CHILD | WS_CLIPCHILDREN
+        (WS_CHILD | WS_CLIPCHILDREN | WS_DISABLED, WINDOW_EX_STYLE(0))
     };
     create_control(
         TAB_PANEL_CLASS,
         "",
         style,
-        WS_EX_CONTROLPARENT,
+        ex_style,
         14,
         40,
         860,
@@ -860,12 +884,12 @@ fn make_panel(parent: HWND, font: HFONT, visible: bool) -> HWND {
 }
 
 fn make_sub_panel(parent: HWND, font: HFONT, visible: bool, x: i32, y: i32, w: i32, h: i32) -> HWND {
-    let style = if visible {
-        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN
+    let (style, ex_style) = if visible {
+        (WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, WS_EX_CONTROLPARENT)
     } else {
-        WS_CHILD | WS_CLIPCHILDREN
+        (WS_CHILD | WS_CLIPCHILDREN | WS_DISABLED, WINDOW_EX_STYLE(0))
     };
-    create_control(TAB_PANEL_CLASS, "", style, WS_EX_CONTROLPARENT, x, y, w, h, parent, 0, font)
+    create_control(TAB_PANEL_CLASS, "", style, ex_style, x, y, w, h, parent, 0, font)
 }
 
 fn build_ui(
@@ -1016,22 +1040,13 @@ fn build_ui(
                 create_control("BUTTON", &t("Load More"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 730, 31, 100, 28, p, IDC_YT_MORE_BTN, font);
 
                 yt_status = create_control("STATIC", &t("Enter a search query and press Enter."), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 66, 820, 22, p, 0, font);
-                yt_results = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 92, 822, 210, p, IDC_YT_RESULTS, font);
+                yt_results = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 92, 822, 240, p, IDC_YT_RESULTS, font);
                 subclass_track_listbox(yt_results);
 
-                create_control("BUTTON", &t("Play"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 310, 75, 28, p, IDC_YT_PLAY_BTN, font);
-                create_control("BUTTON", &t("Add to Queue"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 90, 310, 108, 28, p, IDC_YT_QUEUE_BTN, font);
-                create_control("BUTTON", &t("Favorite"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 205, 310, 85, 28, p, IDC_YT_FAV_BTN, font);
-                create_control("BUTTON", &t("Download"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 297, 310, 90, 28, p, IDC_YT_DL_BTN, font);
-                create_control("BUTTON", &t("Channel Videos"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 394, 310, 118, 28, p, IDC_YT_CHANNEL_BTN, font);
-                create_control("BUTTON", &t("Start Radio"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 519, 310, 95, 28, p, IDC_YT_RADIO_BTN, font);
-                create_control("BUTTON", &t("Comments"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 621, 310, 95, 28, p, IDC_YT_COMMENTS_BTN, font);
-
-                create_control("STATIC", &t("Related Videos:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 348, 200, 22, p, 0, font);
-                yt_related = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 372, 822, 130, p, IDC_YT_RELATED, font);
+                create_control("STATIC", &t("Related Videos:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 340, 200, 22, p, 0, font);
+                yt_related = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 364, 822, 136, p, IDC_YT_RELATED, font);
                 subclass_track_listbox(yt_related);
-                create_control("BUTTON", &t("Play Related"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 510, 120, 28, p, IDC_YT_PLAY_REL_BTN, font);
-                create_control("BUTTON", &t("Open YouTube Downloader"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 138, 510, 195, 28, p, IDC_YT_DOWNLOADER_BTN, font);
+                create_control("BUTTON", &t("Open YouTube Downloader"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 508, 195, 28, p, IDC_YT_DOWNLOADER_BTN, font);
             }
             "discovery" => {
                 create_control("BUTTON", &t("Load Top Charts"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 10, 150, 30, p, IDC_DISC_CHARTS_BTN, font);
@@ -1132,6 +1147,7 @@ fn build_ui(
                     IDC_LYR_TEXT,
                     font,
                 );
+                subclass_readonly_multiline_edit(lyr_text);
                 create_control("BUTTON", &t("Copy Lyrics"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 492, 120, 30, p, IDC_LYR_COPY, font);
                 create_control("BUTTON", &t("Save Lyrics"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 136, 492, 120, 30, p, IDC_LYR_SAVE, font);
             }
@@ -1150,6 +1166,7 @@ fn build_ui(
                     IDC_STATS_TEXT,
                     font,
                 );
+                subclass_readonly_multiline_edit(stats_text);
             }
             "settings" => {
                 create_control("STATIC", &t("Settings Categories:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 200, 20, p, 0, font);
@@ -1411,6 +1428,7 @@ fn build_ui(
                     IDC_HELP_TEXT,
                     font,
                 );
+                subclass_readonly_multiline_edit(help_text);
                 create_control("BUTTON", &t("Copy Guide to Clipboard"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 492, 190, 30, p, IDC_HELP_COPY, font);
             }
             _ => {}
@@ -1433,6 +1451,7 @@ fn build_ui(
         status_bar,
         video_hwnd: Cell::new(None),
         is_dark: Cell::new(settings.theme == THEME_DARK),
+        player_shortcuts_enabled: Cell::new(settings.enable_player_shortcuts),
         dark_bg,
         light_bg,
         yt_query,
@@ -1525,6 +1544,102 @@ impl MainUi {
         set_text(self.status_bar, msg);
     }
 
+    fn active_tab_key(&self) -> Option<&str> {
+        let sel = unsafe { SendMessageW(self.tab_ctrl, TCM_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+        if sel >= 0 {
+            self.tab_keys.get(sel as usize).map(|s| s.as_str())
+        } else {
+            None
+        }
+    }
+
+    fn handle_player_keydown(&self, vk: usize) -> bool {
+        if !self.player_shortcuts_enabled.get() {
+            return false;
+        }
+        if self.active_tab_key() != Some("audio_player") {
+            return false;
+        }
+        unsafe {
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+            if ctrl || alt {
+                return false;
+            }
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            let focused = GetFocus();
+            let mut cls_buf = [0u16; 64];
+            let cls_len = if !focused.0.is_null() {
+                GetClassNameW(focused, &mut cls_buf) as usize
+            } else {
+                0
+            };
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+
+            if cls.eq_ignore_ascii_case("Edit") || cls.eq_ignore_ascii_case("ComboLBox") {
+                return false;
+            }
+            if cls.eq_ignore_ascii_case("ComboBox")
+                && SendMessageW(focused, CB_GETDROPPEDSTATE, WPARAM(0), LPARAM(0)).0 != 0
+            {
+                return false;
+            }
+
+            if vk == b'T' as usize {
+                self.handle_command(CMD_SPEAK_TIME);
+                return true;
+            }
+            if vk == b'I' as usize {
+                self.handle_command(CMD_SPEAK_INFO);
+                return true;
+            }
+            if !shift && (b'0' as usize..=b'9' as usize).contains(&vk) {
+                let pct = ((vk - b'0' as usize) * 10) as i64;
+                let announced = {
+                    let st = self.state.lock().unwrap();
+                    if let Some(vlc) = &st.vlc {
+                        let len = vlc.get_length_ms();
+                        if len > 0 {
+                            let target = (len * pct) / 100;
+                            vlc.set_time_ms(target);
+                            Some(format!("{}%, {}", pct, format_time_ms(target)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(msg) = announced {
+                    nvda::speak(&msg);
+                }
+                return true;
+            }
+            if vk == VK_LEFT.0 as usize || vk == VK_RIGHT.0 as usize {
+                if focused == self.pl_seek || focused == self.pl_vol || focused == self.tab_ctrl {
+                    return false;
+                }
+                self.handle_command(if vk == VK_LEFT.0 as usize { CMD_REWIND } else { CMD_FFWD });
+                return true;
+            }
+            if vk == VK_UP.0 as usize || vk == VK_DOWN.0 as usize {
+                if focused == self.pl_rate || focused == self.pl_device {
+                    return false;
+                }
+                self.handle_command(if vk == VK_UP.0 as usize { CMD_VOL_UP } else { CMD_VOL_DOWN });
+                return true;
+            }
+            if vk == VK_SPACE.0 as usize {
+                if cls.eq_ignore_ascii_case("Button") {
+                    return false;
+                }
+                self.handle_command(CMD_PLAY_PAUSE);
+                return true;
+            }
+        }
+        false
+    }
+
     fn primary_control_for_tab(&self, key: &str) -> HWND {
         match key {
             "youtube" => self.yt_query,
@@ -1549,11 +1664,11 @@ impl MainUi {
             SendMessageW(self.tab_ctrl, TCM_SETCURSEL, WPARAM(idx), LPARAM(0));
             for (i, &panel) in self.tab_panels.iter().enumerate() {
                 if i != idx {
-                    let _ = ShowWindow(panel, SW_HIDE);
+                    set_panel_active(panel, false);
                 }
             }
             let active = self.tab_panels[idx];
-            let _ = ShowWindow(active, SW_SHOW);
+            set_panel_active(active, true);
             let _ = SetWindowPos(active, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             let _ = InvalidateRect(active, None, true);
             let _ = UpdateWindow(active);
@@ -1593,11 +1708,11 @@ impl MainUi {
         unsafe {
             for (i, &pg) in self.set_pages.iter().enumerate() {
                 if i != idx {
-                    let _ = ShowWindow(pg, SW_HIDE);
+                    set_panel_active(pg, false);
                 }
             }
             let active = self.set_pages[idx];
-            let _ = ShowWindow(active, SW_SHOW);
+            set_panel_active(active, true);
             let _ = SetWindowPos(active, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             let _ = InvalidateRect(active, None, true);
             let _ = UpdateWindow(active);
@@ -2128,7 +2243,23 @@ impl MainUi {
                         st.search_results.extend(items);
                         st.search_continuation = continuation;
                     }
-                    let count = self.state.lock().unwrap().search_results.len();
+                    let (count, prebuffer_urls, cookies, prefer_hi) = {
+                        let st = self.state.lock().unwrap();
+                        let urls: Vec<String> = if !append {
+                            st.search_results.iter().take(2).map(|t| t.url.clone()).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        (
+                            st.search_results.len(),
+                            urls,
+                            st.settings.effective_cookies_path(),
+                            st.settings.prefer_high_bitrate_audio,
+                        )
+                    };
+                    for u in prebuffer_urls {
+                        ytdlp::prebuffer_async(u, cookies.clone(), prefer_hi);
+                    }
                     let msg = if count == 0 {
                         t("No results found.")
                     } else {
@@ -2314,6 +2445,7 @@ impl MainUi {
     fn on_timer_tick(&self) {
         let mut trigger_next = false;
         let mut streamguard_recover = false;
+        let mut speak_msgs: Vec<String> = Vec::new();
 
         {
             let mut st = self.state.lock().unwrap();
@@ -2353,7 +2485,7 @@ impl MainUi {
                         if let Some(vlc) = &st.vlc {
                             vlc.set_time_ms(end_ms);
                         }
-                        nvda::speak(&format!("Skipped {} segment", cat_owned));
+                        speak_msgs.push(format!("Skipped {} segment", cat_owned));
                     }
                 }
             }
@@ -2368,7 +2500,7 @@ impl MainUi {
                         vlc.pause();
                         vlc.set_volume(restore_vol);
                     }
-                    nvda::speak(&t("Sleep timer finished. Playback paused."));
+                    speak_msgs.push(t("Sleep timer finished. Playback paused."));
                 } else {
                     let rem = deadline.duration_since(now).as_secs_f32();
                     if rem <= 120.0 {
@@ -2392,11 +2524,15 @@ impl MainUi {
                     streamguard_recover = true;
                 } else if st.sleep_end_of_track {
                     st.sleep_end_of_track = false;
-                    nvda::speak(&t("Sleep timer stopped playback at end of track."));
+                    speak_msgs.push(t("Sleep timer stopped playback at end of track."));
                 } else {
                     trigger_next = true;
                 }
             }
+        }
+
+        for msg in speak_msgs {
+            nvda::speak(&msg);
         }
 
         if streamguard_recover {
@@ -2523,58 +2659,86 @@ impl MainUi {
                 }
             }
             CMD_PLAY_PAUSE => {
-                let st = self.state.lock().unwrap();
-                if let Some(vlc) = &st.vlc {
-                    if vlc.is_playing() {
-                        vlc.pause();
-                        nvda::speak(&t("Paused"));
-                    } else {
-                        vlc.play();
-                        nvda::speak(&t("Playing"));
-                    }
+                let msg = {
+                    let st = self.state.lock().unwrap();
+                    st.vlc.as_ref().map(|vlc| {
+                        if vlc.is_playing() {
+                            vlc.pause();
+                            t("Paused")
+                        } else {
+                            vlc.play();
+                            t("Playing")
+                        }
+                    })
+                };
+                if let Some(m) = msg {
+                    nvda::speak(&m);
                 }
             }
             CMD_STOP => {
-                let st = self.state.lock().unwrap();
-                if let Some(vlc) = &st.vlc {
-                    vlc.stop();
+                let stopped = {
+                    let st = self.state.lock().unwrap();
+                    if let Some(vlc) = &st.vlc {
+                        vlc.stop();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if stopped {
                     nvda::speak(&t("Stopped"));
                 }
             }
             CMD_REWIND => {
-                let st = self.state.lock().unwrap();
-                let step = (st.settings.seek_interval as i64) * 1000;
-                if let Some(vlc) = &st.vlc {
-                    let next = (vlc.get_time_ms() - step).max(0);
-                    vlc.set_time_ms(next);
+                let pos = {
+                    let st = self.state.lock().unwrap();
+                    let step = (st.settings.seek_interval as i64) * 1000;
+                    st.vlc.as_ref().map(|vlc| {
+                        let next = (vlc.get_time_ms() - step).max(0);
+                        vlc.set_time_ms(next);
+                        next
+                    })
+                };
+                if let Some(next) = pos {
                     nvda::speak_with(&format_time_ms(next), NVDA_VERBOSITY_VERBOSE, true);
                 }
             }
             CMD_FFWD => {
-                let st = self.state.lock().unwrap();
-                let step = (st.settings.seek_interval as i64) * 1000;
-                if let Some(vlc) = &st.vlc {
-                    let len = vlc.get_length_ms();
-                    let next = (vlc.get_time_ms() + step).min(if len > 0 { len } else { i64::MAX });
-                    vlc.set_time_ms(next);
+                let pos = {
+                    let st = self.state.lock().unwrap();
+                    let step = (st.settings.seek_interval as i64) * 1000;
+                    st.vlc.as_ref().map(|vlc| {
+                        let len = vlc.get_length_ms();
+                        let next = (vlc.get_time_ms() + step).min(if len > 0 { len } else { i64::MAX });
+                        vlc.set_time_ms(next);
+                        next
+                    })
+                };
+                if let Some(next) = pos {
                     nvda::speak_with(&format_time_ms(next), NVDA_VERBOSITY_VERBOSE, true);
                 }
             }
             CMD_VOL_UP => {
-                let mut st = self.state.lock().unwrap();
-                st.settings.volume = (st.settings.volume + VOLUME_ADJUST_STEP_PERCENT).clamp(0, 100);
-                let v = st.settings.volume;
-                st.sync_dsp_from_settings();
-                save_settings(&st.settings);
+                let v = {
+                    let mut st = self.state.lock().unwrap();
+                    st.settings.volume = (st.settings.volume + VOLUME_ADJUST_STEP_PERCENT).clamp(0, 100);
+                    let v = st.settings.volume;
+                    st.sync_dsp_from_settings();
+                    save_settings(&st.settings);
+                    v
+                };
                 unsafe { SendMessageW(self.pl_vol, TBM_SETPOS, WPARAM(1), LPARAM(v as isize)); }
                 nvda::speak(&format!("Volume {}%", v));
             }
             CMD_VOL_DOWN => {
-                let mut st = self.state.lock().unwrap();
-                st.settings.volume = (st.settings.volume - VOLUME_ADJUST_STEP_PERCENT).clamp(0, 100);
-                let v = st.settings.volume;
-                st.sync_dsp_from_settings();
-                save_settings(&st.settings);
+                let v = {
+                    let mut st = self.state.lock().unwrap();
+                    st.settings.volume = (st.settings.volume - VOLUME_ADJUST_STEP_PERCENT).clamp(0, 100);
+                    let v = st.settings.volume;
+                    st.sync_dsp_from_settings();
+                    save_settings(&st.settings);
+                    v
+                };
                 unsafe { SendMessageW(self.pl_vol, TBM_SETPOS, WPARAM(1), LPARAM(v as isize)); }
                 nvda::speak(&format!("Volume {}%", v));
             }
@@ -2700,8 +2864,10 @@ impl MainUi {
                 let on = {
                     let mut st = self.state.lock().unwrap();
                     st.settings.nvda_ducking_enabled = !st.settings.nvda_ducking_enabled;
+                    let on = st.settings.nvda_ducking_enabled;
+                    st.nvda_ducking_flag.store(on, Ordering::Relaxed);
                     save_settings(&st.settings);
-                    st.settings.nvda_ducking_enabled
+                    on
                 };
                 self.refresh_player_flags();
                 nvda::speak(if on { "NVDA Audio Ducking On" } else { "NVDA Audio Ducking Off" });
@@ -2739,20 +2905,22 @@ impl MainUi {
                     "End of current track".to_string(),
                 ];
                 if let Some(sel) = show_list_picker(self.hwnd, self.font, &t("Sleep Timer"), &t("Choose when to pause playback:"), &opts) {
-                    let mut st = self.state.lock().unwrap();
-                    st.sleep_base_volume = st.settings.volume;
-                    st.sleep_end_of_track = false;
-                    st.sleep_deadline = match sel {
-                        1 => Some(Instant::now() + Duration::from_secs(15 * 60)),
-                        2 => Some(Instant::now() + Duration::from_secs(30 * 60)),
-                        3 => Some(Instant::now() + Duration::from_secs(45 * 60)),
-                        4 => Some(Instant::now() + Duration::from_secs(60 * 60)),
-                        5 => {
-                            st.sleep_end_of_track = true;
-                            None
-                        }
-                        _ => None,
-                    };
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.sleep_base_volume = st.settings.volume;
+                        st.sleep_end_of_track = false;
+                        st.sleep_deadline = match sel {
+                            1 => Some(Instant::now() + Duration::from_secs(15 * 60)),
+                            2 => Some(Instant::now() + Duration::from_secs(30 * 60)),
+                            3 => Some(Instant::now() + Duration::from_secs(45 * 60)),
+                            4 => Some(Instant::now() + Duration::from_secs(60 * 60)),
+                            5 => {
+                                st.sleep_end_of_track = true;
+                                None
+                            }
+                            _ => None,
+                        };
+                    }
                     nvda::speak(&format!("Sleep timer: {}", opts[sel]));
                 }
             }
@@ -2785,28 +2953,37 @@ impl MainUi {
                 };
                 let default_note = format!("Bookmark at {}", format_time_ms(pos));
                 if let Some(desc) = show_input_dialog(self.hwnd, self.font, &t("Add Bookmark"), &t("Bookmark description:"), &default_note) {
-                    let mut st = self.state.lock().unwrap();
-                    let entry = st.settings.playback_bookmarks.entry(url).or_default();
-                    if entry.len() < MAX_BOOKMARKS_PER_VIDEO {
-                        entry.push(BookmarkItem { time: pos, desc });
-                        save_settings(&st.settings);
-                        sound_fx::play(&st.settings, "bookmark_added");
+                    let added = {
+                        let mut st = self.state.lock().unwrap();
+                        let entry = st.settings.playback_bookmarks.entry(url).or_default();
+                        if entry.len() < MAX_BOOKMARKS_PER_VIDEO {
+                            entry.push(BookmarkItem { time: pos, desc });
+                            save_settings(&st.settings);
+                            sound_fx::play(&st.settings, "bookmark_added");
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if added {
                         nvda::speak(&t("Bookmark added"));
                     }
                 }
             }
             CMD_OPEN_BOOKMARKS => {
-                let (rows, times): (Vec<String>, Vec<i64>) = {
+                let maybe_data: Option<(Vec<String>, Vec<i64>)> = {
                     let st = self.state.lock().unwrap();
-                    let Some(url) = st.current_track.as_ref().map(|t| t.url.as_str()) else {
-                        nvda::speak(&t("No track currently playing"));
-                        return;
-                    };
-                    let list = st.settings.playback_bookmarks.get(url).cloned().unwrap_or_default();
-                    (
-                        list.iter().map(|b| format_bookmark_row(b.time, &b.desc)).collect(),
-                        list.iter().map(|b| b.time).collect(),
-                    )
+                    st.current_track.as_ref().map(|tr| {
+                        let list = st.settings.playback_bookmarks.get(tr.url.as_str()).cloned().unwrap_or_default();
+                        (
+                            list.iter().map(|b| format_bookmark_row(b.time, &b.desc)).collect(),
+                            list.iter().map(|b| b.time).collect(),
+                        )
+                    })
+                };
+                let Some((rows, times)) = maybe_data else {
+                    nvda::speak(&t("No track currently playing"));
+                    return;
                 };
                 if rows.is_empty() {
                     show_info(self.hwnd, &t("Bookmarks"), &t("No bookmarks saved for this track."));
@@ -2838,37 +3015,87 @@ impl MainUi {
                 }
             }
             CMD_NEXT_CHAPTER | CMD_PREV_CHAPTER => {
-                let st = self.state.lock().unwrap();
-                if st.chapters.is_empty() {
-                    nvda::speak(&t("No chapters available"));
-                    return;
-                }
-                let pos = st.vlc.as_ref().map(|v| v.get_time_ms()).unwrap_or(0);
-                let target = if cmd == CMD_NEXT_CHAPTER {
-                    st.chapters.iter().find(|c| c.start_ms > pos + 1000)
-                } else {
-                    st.chapters.iter().rev().find(|c| c.start_ms < pos - 2000)
-                };
-                if let Some(ch) = target {
-                    if let Some(vlc) = &st.vlc {
-                        vlc.set_time_ms(ch.start_ms);
+                let msg = {
+                    let st = self.state.lock().unwrap();
+                    if st.chapters.is_empty() {
+                        Some(t("No chapters available"))
+                    } else {
+                        let pos = st.vlc.as_ref().map(|v| v.get_time_ms()).unwrap_or(0);
+                        let target = if cmd == CMD_NEXT_CHAPTER {
+                            st.chapters.iter().find(|c| c.start_ms > pos + 1000)
+                        } else {
+                            st.chapters.iter().rev().find(|c| c.start_ms < pos - 2000)
+                        };
+                        if let Some(ch) = target {
+                            if let Some(vlc) = &st.vlc {
+                                vlc.set_time_ms(ch.start_ms);
+                            }
+                            Some(format!("Chapter: {}", ch.title))
+                        } else {
+                            None
+                        }
                     }
-                    nvda::speak(&format!("Chapter: {}", ch.title));
+                };
+                if let Some(m) = msg {
+                    nvda::speak(&m);
                 }
             }
             CMD_SPEAK_TIME => {
-                let st = self.state.lock().unwrap();
-                if let Some(vlc) = &st.vlc {
-                    nvda::speak(&format!("{} of {}", format_time_ms(vlc.get_time_ms()), format_time_ms(vlc.get_length_ms())));
+                let msg = {
+                    let st = self.state.lock().unwrap();
+                    st.vlc.as_ref().map(|vlc| {
+                        format!(
+                            "{} of {}",
+                            format_time_ms(vlc.get_time_ms()),
+                            format_time_ms(vlc.get_length_ms())
+                        )
+                    })
+                };
+                if let Some(m) = msg {
+                    nvda::speak(&m);
                 }
             }
             CMD_SPEAK_INFO => {
-                let st = self.state.lock().unwrap();
-                if let Some(track) = &st.current_track {
-                    nvda::speak(&format!("{} by {}", track.title, track.uploader));
-                } else {
-                    nvda::speak(&t("Nothing playing"));
-                }
+                let msg = {
+                    let st = self.state.lock().unwrap();
+                    if let Some(track) = &st.current_track {
+                        let s = &st.settings;
+                        let mut active = Vec::new();
+                        if s.spatial_audio_enabled {
+                            active.push("Spatial");
+                        }
+                        if s.equalizer_enabled {
+                            active.push("EQ");
+                        }
+                        if s.bass_boost > 0 {
+                            active.push("Bass Boost");
+                        }
+                        if s.vocal_clarity_enabled {
+                            active.push("Vocal Clarity");
+                        }
+                        if s.night_mode_enabled {
+                            active.push("Night Mode");
+                        }
+                        if s.mono_audio {
+                            active.push("Mono");
+                        }
+                        if s.lossless_mode {
+                            active.push("Lossless");
+                        }
+                        let dsp_summary = if active.is_empty() {
+                            "DSP Off".to_string()
+                        } else {
+                            format!("Active: {}", active.join(", "))
+                        };
+                        format!(
+                            "{} by {}. Speed {:.2}x, Volume {}%. {}",
+                            track.title, track.uploader, s.playback_rate, s.volume, dsp_summary
+                        )
+                    } else {
+                        t("Nothing playing")
+                    }
+                };
+                nvda::speak(&msg);
             }
             CMD_VIDEO_WINDOW => {
                 let track = self.state.lock().unwrap().current_track.clone();
@@ -2977,103 +3204,8 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
         match id {
             IDC_YT_SEARCH_BTN => self.start_search(false),
             IDC_YT_MORE_BTN => self.start_search(true),
-            IDC_YT_PLAY_BTN => self.play_selected_yt(),
             IDC_YT_RESULTS if code == 2 => self.play_selected_yt(), // LBN_DBLCLK
-            IDC_YT_QUEUE_BTN => {
-                if let Some(idx) = listbox_get_sel(self.yt_results) {
-                    let mut st = self.state.lock().unwrap();
-                    if let Some(item) = st.search_results.get(idx).cloned() {
-                        st.queue.push_back(item.clone());
-                        nvda::speak(&format!("Added {} to queue", item.title));
-                    }
-                }
-            }
-            IDC_YT_FAV_BTN => {
-                if let Some(idx) = listbox_get_sel(self.yt_results) {
-                    let added = {
-                        let mut st = self.state.lock().unwrap();
-                        if let Some(item) = st.search_results.get(idx).cloned() {
-                            if !st.settings.favorites.iter().any(|f| f.url == item.url) {
-                                st.settings.favorites.push(item.clone());
-                                save_settings(&st.settings);
-                                Some(item.title)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(title) = added {
-                        self.refresh_favorites_list();
-                        nvda::speak(&format!("Added {} to favorites", title));
-                    }
-                }
-            }
-            IDC_YT_DL_BTN => {
-                if let Some(idx) = listbox_get_sel(self.yt_results) {
-                    let url = self.state.lock().unwrap().search_results.get(idx).map(|t| t.url.clone());
-                    if let Some(u) = url {
-                        self.start_download(u);
-                    }
-                }
-            }
-            IDC_YT_CHANNEL_BTN => {
-                if let Some(idx) = listbox_get_sel(self.yt_results) {
-                    let ch = self.state.lock().unwrap().search_results.get(idx).map(|t| {
-                        if !t.channel_id.is_empty() { t.channel_id.clone() } else { t.channel_url.clone() }
-                    });
-                    if let Some(cid) = ch.filter(|s| !s.is_empty()) {
-                        set_text(self.yt_status, &t("Loading channel videos..."));
-                        let tx = self.tx.clone();
-                        let hwnd_raw = self.hwnd.0 as isize;
-                        std::thread::spawn(move || {
-                            match innertube::fetch_channel_videos(&cid) {
-                                Ok(items) => Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::SearchDone { items, continuation: None, append: false }),
-                                Err(e) => Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::SearchError(e)),
-                            }
-                        });
-                    } else {
-                        nvda::speak(&t("No channel ID available for this item"));
-                    }
-                }
-            }
-            IDC_YT_RADIO_BTN => {
-                if let Some(idx) = listbox_get_sel(self.yt_results) {
-                    let item = self.state.lock().unwrap().search_results.get(idx).cloned();
-                    if let Some(track) = item {
-                        {
-                            let mut st = self.state.lock().unwrap();
-                            st.radio_mode = true;
-                            sound_fx::play(&st.settings, "radio_start");
-                        }
-                        nvda::speak(&t("Radio mode started"));
-                        self.play_track(track, false);
-                    }
-                }
-            }
-            IDC_YT_COMMENTS_BTN => {
-                if let Some(idx) = listbox_get_sel(self.yt_results) {
-                    let (url, limit, cookies) = {
-                        let st = self.state.lock().unwrap();
-                        (
-                            st.search_results.get(idx).map(|t| t.url.clone()),
-                            st.settings.comment_fetch_limit,
-                            st.settings.effective_cookies_path(),
-                        )
-                    };
-                    if let Some(u) = url {
-                        self.set_status(&t("Loading video comments..."));
-                        let tx = self.tx.clone();
-                        let hwnd_raw = self.hwnd.0 as isize;
-                        std::thread::spawn(move || {
-                            let res = ytdlp::fetch_comments(&u, limit, cookies.as_deref());
-                            Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::CommentsDone(res));
-                        });
-                    }
-                }
-            }
-            IDC_YT_PLAY_REL_BTN | IDC_YT_RELATED if id == IDC_YT_PLAY_REL_BTN || code == 2 => {
+            IDC_YT_RELATED if code == 2 => {
                 if let Some(idx) = listbox_get_sel(self.yt_related) {
                     let item = self.state.lock().unwrap().related_videos.get(idx).cloned();
                     if let Some(track) = item {
@@ -3106,10 +3238,16 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             }
             IDC_DISC_QUEUE_BTN => {
                 if let Some(idx) = listbox_get_sel(self.disc_list) {
-                    let mut st = self.state.lock().unwrap();
-                    if let Some(item) = st.discovery_items.get(idx).cloned() {
-                        st.queue.push_back(item.clone());
-                        nvda::speak(&format!("Queued {}", item.title));
+                    let queued_title = {
+                        let mut st = self.state.lock().unwrap();
+                        st.discovery_items.get(idx).cloned().map(|item| {
+                            let title = item.title.clone();
+                            st.queue.push_back(item);
+                            title
+                        })
+                    };
+                    if let Some(title) = queued_title {
+                        nvda::speak(&format!("Queued {}", title));
                     }
                 }
             }
@@ -3144,10 +3282,16 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             }
             IDC_RADAR_QUEUE_BTN => {
                 if let Some(idx) = listbox_get_sel(self.radar_list) {
-                    let mut st = self.state.lock().unwrap();
-                    if let Some(item) = st.radar_items.get(idx).cloned() {
-                        st.queue.push_back(item.clone());
-                        nvda::speak(&format!("Queued {}", item.title));
+                    let queued_title = {
+                        let mut st = self.state.lock().unwrap();
+                        st.radar_items.get(idx).cloned().map(|item| {
+                            let title = item.title.clone();
+                            st.queue.push_back(item);
+                            title
+                        })
+                    };
+                    if let Some(title) = queued_title {
+                        nvda::speak(&format!("Queued {}", title));
                     }
                 }
             }
@@ -3168,25 +3312,34 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 let sel = unsafe { SendMessageW(self.pl_rate, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
                 let rates = [0.5f32, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
                 if let Some(&r) = rates.get(sel as usize) {
-                    let mut st = self.state.lock().unwrap();
-                    st.settings.playback_rate = r;
-                    st.sync_dsp_from_settings();
-                    save_settings(&st.settings);
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.settings.playback_rate = r;
+                        st.sync_dsp_from_settings();
+                        save_settings(&st.settings);
+                    }
                     nvda::speak(&format!("Playback speed {:.2}x", r));
                 }
             }
             IDC_PL_DEVICE if code == 1 => {
                 let sel = unsafe { SendMessageW(self.pl_device, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
-                let mut st = self.state.lock().unwrap();
-                if sel > 0 {
+                let chosen_desc = if sel > 0 {
+                    let mut st = self.state.lock().unwrap();
                     if let Some(dev) = st.audio_devices.get((sel - 1) as usize).cloned() {
                         st.settings.audio_output_device = dev.id.clone();
                         if let Some(vlc) = &st.vlc {
                             vlc.set_audio_device(&dev.id);
                         }
                         save_settings(&st.settings);
-                        nvda::speak(&format!("Audio output: {}", dev.description));
+                        Some(dev.description)
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(desc) = chosen_desc {
+                    nvda::speak(&format!("Audio output: {}", desc));
                 }
             }
             IDC_HIST_PLAY | IDC_HIST_LIST if id == IDC_HIST_PLAY || code == 2 => {
@@ -3558,9 +3711,12 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             match chosen {
                 1 => self.play_track(track, false),
                 2 => {
-                    let mut st = self.state.lock().unwrap();
-                    st.queue.push_back(track.clone());
-                    nvda::speak(&format!("Added {} to queue", track.title));
+                    let title = track.title.clone();
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.queue.push_back(track);
+                    }
+                    nvda::speak(&format!("Added {} to queue", title));
                 }
                 3 => {
                     if is_fav_list {
@@ -3726,7 +3882,9 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 nvda::set_verbosity(v);
             }
             st.settings.nvda_ducking_enabled = checkbox_get(self.set_ducking);
-            st.settings.enable_player_shortcuts = checkbox_get(self.set_player_shortcuts);
+            let shortcuts_on = checkbox_get(self.set_player_shortcuts);
+            st.settings.enable_player_shortcuts = shortcuts_on;
+            self.player_shortcuts_enabled.set(shortcuts_on);
 
             st.settings.sound_effects_enabled = checkbox_get(self.set_sfx);
             st.settings.sound_effects_volume = sfx_vol;

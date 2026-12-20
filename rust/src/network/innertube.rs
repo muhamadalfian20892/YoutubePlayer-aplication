@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::blocking::Client;
@@ -8,12 +9,257 @@ use crate::core::utils::parse_duration_str;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
-fn http_client() -> Result<Client, String> {
-    Client::builder()
+static SHARED_CLIENT: OnceLock<Client> = OnceLock::new();
+static FAST_PLAYER_CLIENT: OnceLock<Client> = OnceLock::new();
+
+fn http_client() -> Result<&'static Client, String> {
+    if let Some(c) = SHARED_CLIENT.get() {
+        return Ok(c);
+    }
+    let client = Client::builder()
         .timeout(Duration::from_secs(10))
         .user_agent(UA)
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = SHARED_CLIENT.set(client);
+    Ok(SHARED_CLIENT.get().expect("client initialized"))
+}
+
+fn fast_player_client() -> Result<&'static Client, String> {
+    if let Some(c) = FAST_PLAYER_CLIENT.get() {
+        return Ok(c);
+    }
+    let client = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = FAST_PLAYER_CLIENT.set(client);
+    Ok(FAST_PLAYER_CLIENT.get().expect("player client initialized"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastAudioStream {
+    pub stream_url: String,
+    pub title: String,
+    pub uploader: String,
+    pub duration_secs: u64,
+}
+
+/// Parses an InnerTube `/youtubei/v1/player` JSON payload and extracts the best
+/// direct (non-ciphered) audio stream URL and basic metadata.
+pub fn parse_player_audio_stream(val: &Value, prefer_high_bitrate: bool) -> Option<FastAudioStream> {
+    if let Some(status) = val
+        .pointer("/playabilityStatus/status")
+        .and_then(|v| v.as_str())
+    {
+        if !status.eq_ignore_ascii_case("OK") {
+            return None;
+        }
+    }
+
+    let formats = val
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(|v| v.as_array())?;
+
+    struct Candidate<'a> {
+        url: &'a str,
+        bitrate: u64,
+        preferred_container: bool,
+    }
+
+    let mut candidates: Vec<Candidate<'_>> = Vec::new();
+    for fmt in formats {
+        // Skip ciphered entries that require JS signature decryption.
+        if fmt.get("signatureCipher").is_some() || fmt.get("cipher").is_some() {
+            continue;
+        }
+        let Some(url) = fmt.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            continue;
+        }
+        let Some(mime) = fmt.get("mimeType").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mime_low = mime.to_ascii_lowercase();
+        if !mime_low.starts_with("audio/") {
+            continue;
+        }
+        let preferred_container =
+            mime_low.starts_with("audio/mp4") || mime_low.starts_with("audio/webm");
+        let bitrate = fmt
+            .get("averageBitrate")
+            .or_else(|| fmt.get("bitrate"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        candidates.push(Candidate {
+            url,
+            bitrate,
+            preferred_container,
+        });
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let chosen = if prefer_high_bitrate {
+        candidates.into_iter().max_by_key(|c| (c.preferred_container, c.bitrate))?
+    } else {
+        let low_tier: Vec<Candidate<'_>> = candidates
+            .iter()
+            .filter(|c| c.bitrate > 0 && c.bitrate <= 96_000)
+            .map(|c| Candidate {
+                url: c.url,
+                bitrate: c.bitrate,
+                preferred_container: c.preferred_container,
+            })
+            .collect();
+        if !low_tier.is_empty() {
+            low_tier
+                .into_iter()
+                .max_by_key(|c| (c.preferred_container, c.bitrate))?
+        } else {
+            candidates
+                .into_iter()
+                .min_by_key(|c| (!c.preferred_container, c.bitrate))?
+        }
+    };
+
+    let details = val.get("videoDetails");
+    let title = details
+        .and_then(|d| d.get("title"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown Title")
+        .to_string();
+    let uploader = details
+        .and_then(|d| d.get("author"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown Artist")
+        .to_string();
+    let duration_secs = details
+        .and_then(|d| d.get("lengthSeconds"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .unwrap_or(0);
+
+    Some(FastAudioStream {
+        stream_url: chosen.url.to_string(),
+        title,
+        uploader,
+        duration_secs,
+    })
+}
+
+/// Fast pure-Rust InnerTube `/youtubei/v1/player` audio stream resolver.
+/// Tries IOS, ANDROID, and TVHTML5_SIMPLY_EMBEDDED_PLAYER clients in sequence
+/// to obtain a direct audio stream URL without spawning yt-dlp.exe.
+pub fn resolve_audio_stream_fast(
+    video_id: &str,
+    prefer_high_bitrate: bool,
+) -> Result<FastAudioStream, String> {
+    let client = fast_player_client()?;
+    let profiles: [(&str, Value); 3] = [
+        (
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            json!({
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "context": {
+                    "client": {
+                        "clientName": "IOS",
+                        "clientVersion": "20.10.4",
+                        "deviceMake": "Apple",
+                        "deviceModel": "iPhone16,2",
+                        "osName": "iPhone",
+                        "osVersion": "18.3.2.22D82",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }
+            }),
+        ),
+        (
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+            json!({
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "20.10.38",
+                        "androidSdkVersion": 30,
+                        "osName": "Android",
+                        "osVersion": "11",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }
+            }),
+        ),
+        (
+            UA,
+            json!({
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "context": {
+                    "client": {
+                        "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                        "clientVersion": "2.0",
+                        "hl": "en",
+                        "gl": "US"
+                    },
+                    "thirdParty": {
+                        "embedUrl": "https://www.youtube.com/"
+                    }
+                }
+            }),
+        ),
+    ];
+
+    let mut last_err = String::from("No direct InnerTube audio stream available");
+    for (ua, payload) in profiles {
+        let resp = match client
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", ua)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .json(&payload)
+            .send()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("InnerTube player request failed: {}", e);
+                continue;
+            }
+        };
+        let ok_resp = match resp.error_for_status() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("InnerTube player HTTP error: {}", e);
+                continue;
+            }
+        };
+        let val: Value = match ok_resp.json() {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = format!("InnerTube player JSON error: {}", e);
+                continue;
+            }
+        };
+        if let Some(stream) = parse_player_audio_stream(&val, prefer_high_bitrate) {
+            return Ok(stream);
+        }
+    }
+
+    Err(last_err)
 }
 
 pub fn search_suggestions(query: &str) -> Vec<String> {
@@ -505,5 +751,86 @@ mod tests {
         assert_eq!(items[0].id, "dQw4w9WgXcQ");
         assert_eq!(items[0].title, "Demo Song");
         assert_eq!(items[0].duration, 213);
+    }
+
+    #[test]
+    fn parses_innertube_player_audio_high_and_low_bitrate() {
+        let sample = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "title": "Test Track",
+                "author": "Test Artist",
+                "lengthSeconds": "215"
+            },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "mimeType": "video/mp4; codecs=\"avc1.64001F\"",
+                        "bitrate": 1500000,
+                        "url": "https://example.invalid/video.mp4"
+                    },
+                    {
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                        "bitrate": 49500,
+                        "url": "https://example.invalid/audio_48k.m4a"
+                    },
+                    {
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 72000,
+                        "url": "https://example.invalid/audio_72k.webm"
+                    },
+                    {
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 145000,
+                        "url": "https://example.invalid/audio_145k.webm"
+                    },
+                    {
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 256000,
+                        "signatureCipher": "s=abc&url=https://example.invalid/ciphered"
+                    }
+                ]
+            }
+        });
+
+        let hi = parse_player_audio_stream(&sample, true).expect("should parse high bitrate");
+        assert_eq!(hi.stream_url, "https://example.invalid/audio_145k.webm");
+        assert_eq!(hi.title, "Test Track");
+        assert_eq!(hi.uploader, "Test Artist");
+        assert_eq!(hi.duration_secs, 215);
+
+        let lo = parse_player_audio_stream(&sample, false).expect("should parse low bitrate");
+        assert_eq!(lo.stream_url, "https://example.invalid/audio_72k.webm");
+    }
+
+    #[test]
+    fn rejects_unplayable_or_cipher_only_player_response() {
+        let blocked = json!({
+            "playabilityStatus": { "status": "LOGIN_REQUIRED" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "mimeType": "audio/mp4",
+                        "bitrate": 128000,
+                        "url": "https://example.invalid/audio.m4a"
+                    }
+                ]
+            }
+        });
+        assert!(parse_player_audio_stream(&blocked, true).is_none());
+
+        let cipher_only = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "mimeType": "audio/mp4",
+                        "bitrate": 128000,
+                        "signatureCipher": "s=xyz&url=https://example.invalid/a.m4a"
+                    }
+                ]
+            }
+        });
+        assert!(parse_player_audio_stream(&cipher_only, true).is_none());
     }
 }
