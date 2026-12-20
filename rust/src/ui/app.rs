@@ -1,6 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -210,7 +211,8 @@ struct MainUi {
     tab_keys: Vec<String>,
     tab_panels: Vec<HWND>,
     status_bar: HWND,
-    video_hwnd: Option<HWND>,
+    video_hwnd: Cell<Option<HWND>>,
+    is_dark: Cell<bool>,
     dark_bg: HBRUSH,
     light_bg: HBRUSH,
 
@@ -268,7 +270,11 @@ struct MainUi {
 }
 
 thread_local! {
-    static APP: RefCell<Option<MainUi>> = const { RefCell::new(None) };
+    static APP: RefCell<Option<Rc<MainUi>>> = const { RefCell::new(None) };
+}
+
+fn current_ui() -> Option<Rc<MainUi>> {
+    APP.with(|c| c.borrow().clone())
 }
 
 pub fn run_app() -> Result<(), String> {
@@ -346,7 +352,7 @@ pub fn run_app() -> Result<(), String> {
     let global_hk = features::is_feature_enabled(&ui.state.lock().unwrap().settings, features::FEATURE_GLOBAL_HOTKEYS);
 
     APP.with(|cell| {
-        *cell.borrow_mut() = Some(ui);
+        *cell.borrow_mut() = Some(Rc::new(ui));
     });
 
     if always_on_top {
@@ -893,7 +899,8 @@ fn build_ui(
         tab_keys,
         tab_panels,
         status_bar,
-        video_hwnd: None,
+        video_hwnd: Cell::new(None),
+        is_dark: Cell::new(settings.theme == THEME_DARK),
         dark_bg,
         light_bg,
         yt_query,
@@ -1343,7 +1350,7 @@ impl MainUi {
         set_text(self.pl_flags, &line);
     }
 
-    fn process_events(&mut self) {
+    fn process_events(&self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 UiEvent::VlcReady(res) => match res {
@@ -1465,7 +1472,7 @@ impl MainUi {
                         };
                         if let Some(vlc) = st.vlc.as_mut() {
                             if video_mode {
-                                if let Some(vh) = self.video_hwnd {
+                                if let Some(vh) = self.video_hwnd.get() {
                                     vlc.set_hwnd(vh.0);
                                 }
                             }
@@ -1586,7 +1593,7 @@ impl MainUi {
         }
     }
 
-    fn on_timer_tick(&mut self) {
+    fn on_timer_tick(&self) {
         let mut trigger_next = false;
         let mut streamguard_recover = false;
 
@@ -1698,7 +1705,7 @@ impl MainUi {
         }
     }
 
-    fn on_clipboard_tick(&mut self) {
+    fn on_clipboard_tick(&self) {
         let enabled = {
             let st = self.state.lock().unwrap();
             st.settings.monitor_clipboard_for_urls
@@ -1722,7 +1729,7 @@ impl MainUi {
         }
     }
 
-    fn handle_command(&mut self, cmd: usize) {
+    fn handle_command(&self, cmd: usize) {
         if cmd >= CMD_TAB_BASE && cmd < CMD_TAB_BASE + 10 {
             self.switch_tab(cmd - CMD_TAB_BASE);
             return;
@@ -2172,7 +2179,7 @@ impl MainUi {
                     .ok()
                 };
                 if let Some(vh) = vhwnd {
-                    self.video_hwnd = Some(vh);
+                    self.video_hwnd.set(Some(vh));
                     self.play_track(track, true);
                 }
             }
@@ -2240,7 +2247,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
         }
     }
 
-    fn handle_control_click(&mut self, id: isize, code: u32) {
+    fn handle_control_click(&self, id: isize, code: u32) {
         match id {
             IDC_YT_SEARCH_BTN => self.start_search(false),
             IDC_YT_MORE_BTN => self.start_search(true),
@@ -2641,6 +2648,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 i18n::set_language(code);
             }
             st.settings.theme = if theme_idx == 1 { THEME_DARK.into() } else { THEME_LIGHT.into() };
+            self.is_dark.set(theme_idx == 1);
             if let Some(&v) = verbs.get(verb_idx) {
                 st.settings.nvda_verbosity = v.to_string();
                 nvda::set_verbosity(v);
@@ -2705,108 +2713,94 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
 unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_APP_EVENT => {
-            APP.with(|c| {
-                if let Some(ui) = c.borrow_mut().as_mut() {
-                    ui.process_events();
-                }
-            });
+            if let Some(ui) = current_ui() {
+                ui.process_events();
+            }
             return LRESULT(0);
         }
         WM_TIMER => {
-            APP.with(|c| {
-                if let Some(ui) = c.borrow_mut().as_mut() {
-                    if wparam.0 == TIMER_TICK_ID {
-                        ui.on_timer_tick();
-                    } else if wparam.0 == TIMER_CLIPBOARD_ID {
-                        ui.on_clipboard_tick();
-                    }
+            if let Some(ui) = current_ui() {
+                if wparam.0 == TIMER_TICK_ID {
+                    ui.on_timer_tick();
+                } else if wparam.0 == TIMER_CLIPBOARD_ID {
+                    ui.on_clipboard_tick();
                 }
-            });
+            }
             return LRESULT(0);
         }
         WM_SIZE => {
-            APP.with(|c| {
-                if let Some(ui) = c.borrow().as_ref() {
-                    ui.on_resize();
-                }
-            });
+            if let Some(ui) = current_ui() {
+                ui.on_resize();
+            }
             return LRESULT(0);
         }
         WM_NOTIFY => {
             let hdr = &*(lparam.0 as *const NMHDR);
             if hdr.idFrom as isize == IDC_TAB && hdr.code == TCN_SELCHANGE {
-                APP.with(|c| {
-                    if let Some(ui) = c.borrow().as_ref() {
-                        let sel = SendMessageW(ui.tab_ctrl, TCM_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-                        if sel >= 0 {
-                            ui.switch_tab(sel as usize);
-                        }
+                if let Some(ui) = current_ui() {
+                    let sel = SendMessageW(ui.tab_ctrl, TCM_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    if sel >= 0 {
+                        ui.switch_tab(sel as usize);
                     }
-                });
+                }
                 return LRESULT(0);
             }
         }
         WM_HSCROLL => {
             let src = HWND(lparam.0 as *mut _);
-            APP.with(|c| {
-                if let Some(ui) = c.borrow().as_ref() {
-                    if src == ui.pl_vol {
-                        let vol = SendMessageW(ui.pl_vol, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32;
-                        let mut st = ui.state.lock().unwrap();
-                        st.settings.volume = vol.clamp(0, 100);
-                        st.sync_dsp_from_settings();
-                        save_settings(&st.settings);
-                    } else if src == ui.pl_seek {
-                        let pos_scaled = SendMessageW(ui.pl_seek, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as f64;
-                        let st = ui.state.lock().unwrap();
-                        if let Some(vlc) = &st.vlc {
-                            let len = vlc.get_length_ms();
-                            if len > 0 {
-                                vlc.set_time_ms(((pos_scaled / 1000.0) * len as f64) as i64);
-                            }
+            if let Some(ui) = current_ui() {
+                if src == ui.pl_vol {
+                    let vol = SendMessageW(ui.pl_vol, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32;
+                    let mut st = ui.state.lock().unwrap();
+                    st.settings.volume = vol.clamp(0, 100);
+                    st.sync_dsp_from_settings();
+                    save_settings(&st.settings);
+                } else if src == ui.pl_seek {
+                    let pos_scaled = SendMessageW(ui.pl_seek, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as f64;
+                    let st = ui.state.lock().unwrap();
+                    if let Some(vlc) = &st.vlc {
+                        let len = vlc.get_length_ms();
+                        if len > 0 {
+                            vlc.set_time_ms(((pos_scaled / 1000.0) * len as f64) as i64);
                         }
                     }
                 }
-            });
+            }
             return LRESULT(0);
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as usize;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            APP.with(|c| {
-                if let Some(ui) = c.borrow_mut().as_mut() {
-                    if (1000..2000).contains(&id) {
-                        ui.handle_command(id);
-                    } else {
-                        ui.handle_control_click(id as isize, code);
-                    }
+            if let Some(ui) = current_ui() {
+                if (1000..2000).contains(&id) {
+                    ui.handle_command(id);
+                } else {
+                    ui.handle_control_click(id as isize, code);
                 }
-            });
+            }
             return LRESULT(0);
         }
         WM_HOTKEY => {
             let hk = wparam.0 as i32;
-            APP.with(|c| {
-                if let Some(ui) = c.borrow_mut().as_mut() {
-                    match hk {
-                        HK_GLOBAL_PLAY_PAUSE => ui.handle_command(CMD_PLAY_PAUSE),
-                        HK_GLOBAL_REWIND => ui.handle_command(CMD_REWIND),
-                        HK_GLOBAL_FFWD => ui.handle_command(CMD_FFWD),
-                        HK_GLOBAL_VOL_UP => ui.handle_command(CMD_VOL_UP),
-                        HK_GLOBAL_VOL_DOWN => ui.handle_command(CMD_VOL_DOWN),
-                        HK_GLOBAL_PLAY_NEXT => ui.handle_command(CMD_NEXT_TRACK),
-                        HK_GLOBAL_PLAY_PREV => ui.handle_command(CMD_PREV_TRACK),
-                        HK_GLOBAL_SHOW_WINDOW => {
-                            if IsWindowVisible(hwnd).as_bool() {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                            } else {
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
-                            }
+            if let Some(ui) = current_ui() {
+                match hk {
+                    HK_GLOBAL_PLAY_PAUSE => ui.handle_command(CMD_PLAY_PAUSE),
+                    HK_GLOBAL_REWIND => ui.handle_command(CMD_REWIND),
+                    HK_GLOBAL_FFWD => ui.handle_command(CMD_FFWD),
+                    HK_GLOBAL_VOL_UP => ui.handle_command(CMD_VOL_UP),
+                    HK_GLOBAL_VOL_DOWN => ui.handle_command(CMD_VOL_DOWN),
+                    HK_GLOBAL_PLAY_NEXT => ui.handle_command(CMD_NEXT_TRACK),
+                    HK_GLOBAL_PLAY_PREV => ui.handle_command(CMD_PREV_TRACK),
+                    HK_GLOBAL_SHOW_WINDOW => {
+                        if IsWindowVisible(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        } else {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
-            });
+            }
             return LRESULT(0);
         }
         WM_TRAY_ICON => {
@@ -2821,34 +2815,25 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let hdc = HDC(wparam.0 as *mut _);
-            let mut brush = None;
-            APP.with(|c| {
-                if let Some(ui) = c.borrow().as_ref() {
-                    if ui.state.lock().unwrap().settings.theme == THEME_DARK {
-                        SetTextColor(hdc, COLORREF(0x00F2F2F2));
-                        SetBkColor(hdc, COLORREF(0x0024211E));
-                        brush = Some(ui.dark_bg);
-                    } else {
-                        SetTextColor(hdc, COLORREF(0x001A1A1A));
-                        SetBkColor(hdc, COLORREF(0x00F5F5F5));
-                        brush = Some(ui.light_bg);
-                    }
+            if let Some(ui) = current_ui() {
+                if ui.is_dark.get() {
+                    SetTextColor(hdc, COLORREF(0x00F2F2F2));
+                    SetBkColor(hdc, COLORREF(0x0024211E));
+                    return LRESULT(ui.dark_bg.0 as isize);
+                } else {
+                    SetTextColor(hdc, COLORREF(0x001A1A1A));
+                    SetBkColor(hdc, COLORREF(0x00F5F5F5));
+                    return LRESULT(ui.light_bg.0 as isize);
                 }
-            });
-            if let Some(b) = brush {
-                return LRESULT(b.0 as isize);
             }
         }
         WM_CLOSE => {
-            let hide_to_tray = APP.with(|c| {
-                c.borrow()
-                    .as_ref()
-                    .map(|ui| {
-                        let st = ui.state.lock().unwrap();
-                        st.settings.minimize_to_tray && st.tray_active
-                    })
-                    .unwrap_or(false)
-            });
+            let hide_to_tray = current_ui()
+                .map(|ui| {
+                    let st = ui.state.lock().unwrap();
+                    st.settings.minimize_to_tray && st.tray_active
+                })
+                .unwrap_or(false);
             if hide_to_tray {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 return LRESULT(0);
@@ -2861,19 +2846,18 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let _ = KillTimer(hwnd, TIMER_CLIPBOARD_ID);
             unregister_global_hotkeys(hwnd);
             remove_tray(hwnd);
-            APP.with(|c| {
-                if let Some(ui) = c.borrow_mut().take() {
-                    let mut rc = RECT::default();
-                    if GetWindowRect(hwnd, &mut rc).is_ok() {
-                        let mut st = ui.state.lock().unwrap();
-                        st.settings.window_size = [rc.right - rc.left, rc.bottom - rc.top];
-                        save_settings(&st.settings);
-                    }
-                    let _ = DeleteObject(ui.dark_bg);
-                    let _ = DeleteObject(ui.light_bg);
-                    let _ = DeleteObject(ui.font);
+            let taken = APP.with(|c| c.borrow_mut().take());
+            if let Some(ui) = taken {
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let mut st = ui.state.lock().unwrap();
+                    st.settings.window_size = [rc.right - rc.left, rc.bottom - rc.top];
+                    save_settings(&st.settings);
                 }
-            });
+                let _ = DeleteObject(ui.dark_bg);
+                let _ = DeleteObject(ui.light_bg);
+                let _ = DeleteObject(ui.font);
+            }
             PostQuitMessage(0);
             return LRESULT(0);
         }
