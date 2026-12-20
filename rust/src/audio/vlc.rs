@@ -176,10 +176,6 @@ unsafe extern "C" fn on_pcm_pause(data: *mut c_void, _pts: i64) {
     bridge.winmm.reset();
 }
 
-#[derive(Clone, Copy)]
-struct SendPtr(*mut c_void);
-unsafe impl Send for SendPtr {}
-
 enum VlcControlCmd {
     Play,
     Pause,
@@ -364,22 +360,20 @@ impl VlcEngine {
         let api = Arc::new(api);
         let (cmd_tx, cmd_rx) = mpsc::channel::<VlcControlCmd>();
         let worker_api = api.clone();
-        let worker_instance = SendPtr(instance);
-        let worker_player = SendPtr(player);
-        let worker_bridge = SendPtr(
-            pcm_bridge
-                .as_deref()
-                .map(|b| (b as *const PcmBridge) as *mut c_void)
-                .unwrap_or(std::ptr::null_mut()),
-        );
+        let worker_instance_addr = instance as usize;
+        let worker_player_addr = player as usize;
+        let worker_bridge_addr = pcm_bridge
+            .as_deref()
+            .map(|b| (b as *const PcmBridge) as usize)
+            .unwrap_or(0);
 
         let worker = std::thread::Builder::new()
             .name("vlc-ctrl".to_string())
             .spawn(move || {
                 let mut dsp_attached = false;
-                let SendPtr(instance_ptr) = worker_instance;
-                let SendPtr(player_ptr) = worker_player;
-                let SendPtr(bridge_ptr) = worker_bridge;
+                let instance_ptr = worker_instance_addr as *mut c_void;
+                let player_ptr = worker_player_addr as *mut c_void;
+                let bridge_ptr = worker_bridge_addr as *mut c_void;
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         VlcControlCmd::Play => unsafe {
