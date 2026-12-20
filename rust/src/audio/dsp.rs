@@ -60,14 +60,17 @@ pub fn soft_clip(x: f32) -> f32 {
     }
 }
 
+/// Matches LibVLC's perceptual cubic volume curve `(percent / 100)^3` so toggling
+/// between Lossless (native LibVLC) and DSP playback keeps loudness identical.
 #[inline]
-fn volume_gain(percent: i32) -> f32 {
+pub fn volume_gain(percent: i32) -> f32 {
     if percent <= 0 {
         0.0
     } else if percent >= 100 {
         1.0
     } else {
-        (percent as f32 / 100.0).powf(1.8)
+        let x = percent as f32 / 100.0;
+        x * x * x
     }
 }
 
@@ -332,7 +335,7 @@ impl SpatialAudioProcessor {
         let w = p.width as f32 / 100.0;
         let r = p.room_size as f32 / 100.0;
         let d = p.depth as f32 / 100.0;
-        let headroom_sp = 1.0 / (1.0 + 0.16 * (w - 1.0).max(0.0) + 0.12 * d + 0.10 * r);
+        let headroom_sp = 1.0 / (1.0 + 0.34 * (w - 1.0).max(0.0) + 0.22 * d + 0.22 * r);
         let use_reverb = use_spatial && (r > 0.01 || d > 0.01);
 
         if p.mono_enabled || !p.vocal_clarity {
@@ -345,12 +348,12 @@ impl SpatialAudioProcessor {
             st.was_spatial = true;
         }
 
-        let c1 = 0.28 * d;
-        let c2 = 0.20 * r;
-        let c3 = 0.18 * (0.5 * d + 0.5 * r);
-        let c4 = 0.14 * r;
-        let tank_fb = (0.28 + 0.42 * r).clamp(0.0, 0.72);
-        let tank_wet = 0.38 * r + 0.14 * d;
+        let c1 = 0.24 * d;
+        let c2 = 0.18 * r;
+        let c3 = 0.15 * (0.5 * d + 0.5 * r);
+        let c4 = 0.12 * r;
+        let tank_fb = (0.30 + 0.40 * r).clamp(0.0, 0.70);
+        let tank_wet = 0.34 * r + 0.12 * d;
         let damp_alpha = st.tank_damp_alpha;
         let hist = st.hist_frames;
         let d1 = st.d1;
@@ -582,6 +585,65 @@ mod tests {
             side_energy > 1e-5,
             "Concert Hall tail should be stereo-decorrelated: {}",
             side_energy
+        );
+    }
+
+    #[test]
+    fn volume_curve_matches_libvlc_cubic_and_concert_hall_avoids_loudness_jump() {
+        assert_eq!(volume_gain(0), 0.0);
+        assert_eq!(volume_gain(100), 1.0);
+        assert!((volume_gain(50) - 0.125).abs() < 1e-5);
+        assert!((volume_gain(80) - 0.512).abs() < 1e-5);
+
+        let frames = 24_000; // 500ms at 48 kHz
+        let mut dry = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            let t = i as f32 / 48_000.0;
+            let mid = 0.35 * (2.0 * PI * 330.0 * t).sin() + 0.20 * (2.0 * PI * 660.0 * t).sin();
+            let side = 0.12 * (2.0 * PI * 520.0 * t).sin();
+            dry[i * 2] = mid + side;
+            dry[i * 2 + 1] = mid - side;
+        }
+
+        let dsp_dry = SpatialAudioProcessor::new(48_000);
+        dsp_dry.configure(DspParams {
+            spatial_enabled: false,
+            volume_percent: 70,
+            ..Default::default()
+        });
+        let mut dry_out = dry.clone();
+        dsp_dry.process_interleaved(&mut dry_out);
+
+        let dsp_hall = SpatialAudioProcessor::new(48_000);
+        dsp_hall.configure(DspParams {
+            spatial_enabled: true,
+            width: 175,
+            room_size: 55,
+            depth: 45,
+            volume_percent: 70,
+            ..Default::default()
+        });
+        let mut hall_out = dry.clone();
+        dsp_hall.process_interleaved(&mut hall_out);
+
+        let rms = |slice: &[f32]| -> f32 {
+            (slice.iter().map(|&x| x * x).sum::<f32>() / slice.len() as f32).sqrt()
+        };
+        // Compare steady-state second half after reverb tank settles.
+        let half = frames;
+        let dry_rms = rms(&dry_out[half..]);
+        let hall_rms = rms(&hall_out[half..]);
+        assert!(
+            hall_rms <= dry_rms * 1.05,
+            "Concert Hall jumped louder than dry: hall={} dry={}",
+            hall_rms,
+            dry_rms
+        );
+        assert!(
+            hall_rms >= dry_rms * 0.60,
+            "Concert Hall too quiet relative to dry: hall={} dry={}",
+            hall_rms,
+            dry_rms
         );
     }
 }

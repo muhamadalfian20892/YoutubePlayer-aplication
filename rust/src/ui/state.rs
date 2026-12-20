@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -51,6 +52,14 @@ pub enum UiEvent {
         result: UpdateCheckResult,
         silent: bool,
     },
+    SuggestionsDone(Vec<String>),
+    ChannelDone {
+        items: Vec<TrackItem>,
+        continuation: Option<String>,
+        append: bool,
+    },
+    UpdateDownloadProgress(u8),
+    UpdateDownloadDone(Result<PathBuf, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,10 +127,13 @@ pub struct AppState {
 
     pub current_track: Option<TrackItem>,
     pub current_stream_url: Option<String>,
+    pub active_stream_raw_url: Option<String>,
+    pub active_stream_source_label: String,
     pub current_stream_user_agent: String,
     pub audio_tracks: Vec<AudioTrackOption>,
     pub active_audio_track_id: String,
     pub is_local_track: bool,
+    pub is_track_ended: bool,
     pub queue: VecDeque<TrackItem>,
     pub radio_mode: bool,
     pub chapters: Vec<ChapterInfo>,
@@ -141,11 +153,16 @@ pub struct AppState {
 
     pub search_results: Vec<TrackItem>,
     pub search_continuation: Option<String>,
+    pub search_suggestions: Vec<String>,
+    pub channel_active_id: Option<String>,
+    pub channel_continuation: Option<String>,
+    pub active_playlist_name: Option<String>,
     pub related_videos: Vec<TrackItem>,
     pub discovery_items: Vec<TrackItem>,
     pub radar_items: Vec<TrackItem>,
     pub current_lyrics: Option<LyricsResult>,
     pub downloads: Vec<DownloadTask>,
+    pub download_cancel: Arc<AtomicBool>,
     pub next_download_id: usize,
     pub tray_active: bool,
 }
@@ -164,10 +181,13 @@ impl AppState {
             audio_devices: Vec::new(),
             current_track: None,
             current_stream_url: None,
+            active_stream_raw_url: None,
+            active_stream_source_label: String::new(),
             current_stream_user_agent: String::new(),
             audio_tracks: Vec::new(),
             active_audio_track_id: String::new(),
             is_local_track: false,
+            is_track_ended: false,
             queue: VecDeque::new(),
             radio_mode: false,
             chapters: Vec::new(),
@@ -183,11 +203,16 @@ impl AppState {
             last_clipboard_url: String::new(),
             search_results: Vec::new(),
             search_continuation: None,
+            search_suggestions: Vec::new(),
+            channel_active_id: None,
+            channel_continuation: None,
+            active_playlist_name: None,
             related_videos: Vec::new(),
             discovery_items: Vec::new(),
             radar_items: Vec::new(),
             current_lyrics: None,
             downloads: Vec::new(),
+            download_cancel: Arc::new(AtomicBool::new(false)),
             next_download_id: 1,
             tray_active: false,
         };

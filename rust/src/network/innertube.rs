@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use regex::Regex;
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 
@@ -181,6 +183,38 @@ fn extract_query_u64(url: &str, key: &str) -> Option<u64> {
         }
     }
     None
+}
+
+fn extract_expire_timestamp(url: &str) -> Option<u64> {
+    let no_frag = url.split('#').next().unwrap_or(url);
+    if let Some(ts) = extract_query_u64(no_frag, "expire") {
+        return Some(ts);
+    }
+    if let Some(idx) = no_frag.find("/expire/") {
+        let rest = &no_frag[idx + 8..];
+        let digits = rest.split(['/', '?', '&']).next().unwrap_or("");
+        if let Ok(ts) = digits.parse::<u64>() {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+fn url_expires_within_secs_at(url: &str, threshold_secs: u64, now_secs: u64) -> bool {
+    match extract_expire_timestamp(url) {
+        Some(expire_ts) => expire_ts <= now_secs.saturating_add(threshold_secs),
+        None => false,
+    }
+}
+
+/// Returns `true` when a YouTube stream URL contains an `expire=<unix_ts>` (or `/expire/<unix_ts>`)
+/// timestamp that is already expired or expires within `threshold_secs`.
+pub fn url_expires_within_secs(url: &str, threshold_secs: u64) -> bool {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    url_expires_within_secs_at(url, threshold_secs, now_secs)
 }
 
 fn extract_lang_code_from_track_id(track_id: &str) -> String {
@@ -988,6 +1022,291 @@ pub fn resolve_audio_stream_fast(
     resolve_audio_stream_fast_with_lang(video_id, prefer_high_bitrate, "")
 }
 
+fn is_video_hls_manifest(manifest: &str) -> bool {
+    manifest.contains("#EXTM3U") && manifest.contains("#EXT-X-STREAM-INF")
+}
+
+/// Extracts the best non-ciphered muxed video+audio format (e.g. MP4 itag=22/18)
+/// from an InnerTube `/youtubei/v1/player` JSON payload.
+pub fn parse_player_muxed_video_stream(val: &Value) -> Option<FastAudioStream> {
+    if let Some(status) = val
+        .pointer("/playabilityStatus/status")
+        .and_then(|v| v.as_str())
+    {
+        if !status.eq_ignore_ascii_case("OK") {
+            return None;
+        }
+    }
+
+    let formats = val.pointer("/streamingData/formats").and_then(|v| v.as_array())?;
+    let mut best: Option<(u8, u64, u64, String, Option<u64>, String)> = None;
+
+    for fmt in formats {
+        if fmt.get("signatureCipher").is_some() || fmt.get("cipher").is_some() {
+            continue;
+        }
+        let Some(url) = fmt.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            continue;
+        }
+        let Some(mime) = fmt.get("mimeType").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let base_mime = mime
+            .split(';')
+            .next()
+            .unwrap_or(mime)
+            .trim()
+            .to_ascii_lowercase();
+        if !base_mime.starts_with("video/") {
+            continue;
+        }
+        let mp4_rank: u8 = if base_mime == "video/mp4" { 2 } else { 1 };
+        let height = fmt.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+        let bitrate = fmt
+            .get("averageBitrate")
+            .or_else(|| fmt.get("bitrate"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let content_length = fmt
+            .get("contentLength")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .or_else(|| extract_query_u64(url, "clen"));
+
+        let cand = (
+            mp4_rank,
+            height,
+            bitrate,
+            url.to_string(),
+            content_length,
+            base_mime,
+        );
+        if best
+            .as_ref()
+            .map(|b| (cand.0, cand.1, cand.2) > (b.0, b.1, b.2))
+            .unwrap_or(true)
+        {
+            best = Some(cand);
+        }
+    }
+
+    let (_, _, _, stream_url, content_length, mime_type) = best?;
+    let details = val.get("videoDetails");
+    let title = details
+        .and_then(|d| d.get("title"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown Title")
+        .to_string();
+    let uploader = details
+        .and_then(|d| d.get("author"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown Artist")
+        .to_string();
+    let duration_secs = details
+        .and_then(|d| d.get("lengthSeconds"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .unwrap_or(0);
+
+    Some(FastAudioStream {
+        stream_url,
+        title,
+        uploader,
+        duration_secs,
+        content_length,
+        mime_type,
+        user_agent: String::new(),
+        audio_tracks: Vec::new(),
+        active_audio_track_id: String::new(),
+    })
+}
+
+fn fetch_video_hls_manifest(client: &Client, manifest_url: &str, user_agent: &str) -> Option<String> {
+    if !manifest_url.starts_with("http://") && !manifest_url.starts_with("https://") {
+        return None;
+    }
+    let resp = client
+        .get(manifest_url)
+        .header("User-Agent", user_agent)
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let mut buf = Vec::with_capacity(16_384);
+    let _ = resp.take(65_536).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if is_video_hls_manifest(&text) {
+        Some(text)
+    } else {
+        None
+    }
+}
+
+/// Fast pure-Rust InnerTube video+audio stream resolver (`VISIONOS 1.02` -> `IOS` -> `ANDROID`).
+/// Prefers verified `hlsManifestUrl` (full adaptive video+audio) or muxed `formats` (`itag=22`/`18` MP4)
+/// so the Video Player Window always receives a real playable video stream without waiting on yt-dlp.
+pub fn resolve_video_stream_fast(video_id: &str) -> Result<FastAudioStream, String> {
+    let client = fast_player_client()?;
+    let mut visitor_data = get_visitor_data(client)?;
+    let mut refreshed_visitor = false;
+
+    let kinds = [
+        PlayerClientKind::VisionOs,
+        PlayerClientKind::Ios,
+        PlayerClientKind::Android,
+    ];
+    let mut last_err = String::from("No direct InnerTube video stream available");
+
+    for kind in kinds {
+        let mut retries = 0u8;
+        loop {
+            let req = build_player_client_request(kind, video_id, &visitor_data);
+            let resp = match client
+                .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .header("User-Agent", req.ua)
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Origin", "https://www.youtube.com")
+                .header("X-YouTube-Client-Name", req.client_name_id)
+                .header("X-YouTube-Client-Version", req.client_version)
+                .header("X-Goog-Visitor-Id", &visitor_data)
+                .json(&req.payload)
+                .send()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("InnerTube video player request failed: {}", e);
+                    if retries == 0 {
+                        retries += 1;
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            if resp.status().as_u16() == 400 && !refreshed_visitor {
+                refreshed_visitor = true;
+                if let Ok(fresh) = fetch_visitor_data_fresh(client) {
+                    visitor_data = fresh;
+                    continue;
+                }
+            }
+
+            let ok_resp = match resp.error_for_status() {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("InnerTube video player HTTP error: {}", e);
+                    break;
+                }
+            };
+            let bytes = match ok_resp.bytes() {
+                Ok(b) if !b.is_empty() => b,
+                _ => {
+                    last_err = "InnerTube video player returned empty body".to_string();
+                    break;
+                }
+            };
+            let val: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = format!("InnerTube video player JSON error: {}", e);
+                    break;
+                }
+            };
+
+            if should_refresh_visitor_for_playability(&val) && !refreshed_visitor {
+                refreshed_visitor = true;
+                if let Ok(fresh) = fetch_visitor_data_fresh(client) {
+                    visitor_data = fresh;
+                    continue;
+                }
+            }
+
+            if let Some(status) = val
+                .pointer("/playabilityStatus/status")
+                .and_then(|v| v.as_str())
+            {
+                if !status.eq_ignore_ascii_case("OK") {
+                    last_err = format!("Video playability status: {}", status);
+                    break;
+                }
+            }
+
+            let details = val.get("videoDetails");
+            let title = details
+                .and_then(|d| d.get("title"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Unknown Title")
+                .to_string();
+            let uploader = details
+                .and_then(|d| d.get("author"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Unknown Artist")
+                .to_string();
+            let duration_secs = details
+                .and_then(|d| d.get("lengthSeconds"))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .unwrap_or(0);
+
+            if let Some(hls_url) = val
+                .pointer("/streamingData/hlsManifestUrl")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(manifest) = fetch_video_hls_manifest(client, hls_url, req.ua) {
+                    let audio_tracks = parse_hls_audio_tracks(&manifest, true);
+                    let active_id = audio_tracks
+                        .iter()
+                        .find(|t| t.is_default)
+                        .or_else(|| audio_tracks.first())
+                        .map(|t| t.id.clone())
+                        .unwrap_or_default();
+                    return Ok(FastAudioStream {
+                        stream_url: hls_url.to_string(),
+                        title,
+                        uploader,
+                        duration_secs,
+                        content_length: None,
+                        mime_type: "application/vnd.apple.mpegurl".to_string(),
+                        user_agent: req.ua.to_string(),
+                        audio_tracks,
+                        active_audio_track_id: active_id,
+                    });
+                }
+            }
+
+            if let Some(mut muxed) = parse_player_muxed_video_stream(&val) {
+                muxed.user_agent = req.ua.to_string();
+                if probe_candidate_bounded(
+                    client,
+                    &muxed.stream_url,
+                    &muxed.user_agent,
+                    muxed.content_length,
+                ) {
+                    return Ok(muxed);
+                }
+                last_err = "InnerTube muxed video rejected bounded range probe".to_string();
+            }
+            break;
+        }
+    }
+
+    Err(last_err)
+}
+
 pub fn search_suggestions(query: &str) -> Vec<String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -1101,46 +1420,367 @@ pub fn fetch_related(video_id: &str) -> Result<Vec<TrackItem>, String> {
     Ok(parse_related_response(&val, video_id))
 }
 
-pub fn fetch_channel_videos(channel_id: &str) -> Result<Vec<TrackItem>, String> {
-    let browse_id = if channel_id.starts_with("UC") {
-        channel_id.to_string()
-    } else if let Some(idx) = channel_id.find("/channel/") {
-        channel_id[idx + 9..]
-            .split(['/', '?', '&'])
+fn is_valid_channel_browse_id(id: &str) -> bool {
+    id.starts_with("UC")
+        && id.len() >= 16
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn extract_direct_channel_browse_id(identifier: &str) -> Option<String> {
+    let trimmed = identifier.trim();
+    if is_valid_channel_browse_id(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    if let Some(idx) = trimmed.find("/channel/") {
+        let candidate = trimmed[idx + 9..]
+            .split(['/', '?', '&', '#'])
             .next()
+            .unwrap_or("");
+        if is_valid_channel_browse_id(candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn build_channel_handle_url(identifier: &str) -> Option<String> {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("www.youtube.com/")
+        || low.starts_with("youtube.com/")
+        || low.starts_with("m.youtube.com/")
+    {
+        return Some(format!("https://{}", trimmed));
+    }
+    let clean = trimmed.trim_start_matches('/');
+    if clean.starts_with('@') || clean.starts_with("c/") || clean.starts_with("user/") {
+        return Some(format!("https://www.youtube.com/{}", clean));
+    }
+    None
+}
+
+fn extract_browse_id_from_html(html: &str) -> Option<String> {
+    static RE_BROWSE: OnceLock<Regex> = OnceLock::new();
+    static RE_EXT: OnceLock<Regex> = OnceLock::new();
+    static RE_PATH: OnceLock<Regex> = OnceLock::new();
+
+    let re_browse = RE_BROWSE
+        .get_or_init(|| Regex::new(r#"browseId["'\s:]+(UC[a-zA-Z0-9_-]{16,})"#).unwrap());
+    if let Some(caps) = re_browse.captures(html) {
+        if let Some(m) = caps.get(1) {
+            return Some(m.as_str().to_string());
+        }
+    }
+    let re_ext = RE_EXT.get_or_init(|| {
+        Regex::new(r#"(?:externalId|channelId)["'\s:]+(UC[a-zA-Z0-9_-]{16,})"#).unwrap()
+    });
+    if let Some(caps) = re_ext.captures(html) {
+        if let Some(m) = caps.get(1) {
+            return Some(m.as_str().to_string());
+        }
+    }
+    let re_path = RE_PATH.get_or_init(|| Regex::new(r#"/channel/(UC[a-zA-Z0-9_-]{16,})"#).unwrap());
+    if let Some(caps) = re_path.captures(html) {
+        if let Some(m) = caps.get(1) {
+            return Some(m.as_str().to_string());
+        }
+    }
+    None
+}
+
+fn resolve_channel_browse_id(client: &Client, channel_identifier: &str) -> Result<String, String> {
+    if let Some(id) = extract_direct_channel_browse_id(channel_identifier) {
+        return Ok(id);
+    }
+    let handle_url = build_channel_handle_url(channel_identifier)
+        .ok_or_else(|| "Unsupported channel identifier".to_string())?;
+    let resp = client
+        .get(&handle_url)
+        .header("User-Agent", UA)
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .send()
+        .map_err(|e| format!("Could not resolve channel handle: {}", e))?
+        .error_for_status()
+        .map_err(|e| format!("Channel handle HTTP error: {}", e))?;
+    let mut buf = Vec::with_capacity(65_536);
+    let _ = resp.take(262_144).read_to_end(&mut buf);
+    let html = String::from_utf8_lossy(&buf);
+    extract_browse_id_from_html(&html)
+        .ok_or_else(|| "Could not find channel ID from handle page".to_string())
+}
+
+fn find_continuation_token_recursive(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(tok) = map
+                .get("continuationItemRenderer")
+                .and_then(|c| c.pointer("/continuationEndpoint/continuationCommand/token"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(tok.to_string());
+            }
+            for v in map.values() {
+                if let Some(tok) = find_continuation_token_recursive(v) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if let Some(tok) = find_continuation_token_recursive(v) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_channel_lockup(
+    lvm: &Value,
+    channel_title: &str,
+    browse_id: &str,
+    ch_url: &str,
+) -> Option<TrackItem> {
+    let vid = lvm.get("contentId")?.as_str()?;
+    let title = lvm
+        .pointer("/metadata/lockupMetadataViewModel/title/content")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown Title")
+        .to_string();
+    let mut dur_str = String::new();
+    if let Some(overlays) = lvm
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .and_then(|v| v.as_array())
+    {
+        'outer: for ov in overlays {
+            if let Some(badges) = ov
+                .pointer("/thumbnailBottomOverlayViewModel/badges")
+                .and_then(|v| v.as_array())
+            {
+                for b in badges {
+                    if let Some(t) = b
+                        .pointer("/thumbnailBadgeViewModel/text")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        dur_str = t.to_string();
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    Some(TrackItem {
+        id: vid.to_string(),
+        title,
+        uploader: if channel_title.is_empty() {
+            "Unknown Channel".to_string()
+        } else {
+            channel_title.to_string()
+        },
+        url: format!("https://www.youtube.com/watch?v={}", vid),
+        duration: parse_duration_str(&dur_str),
+        duration_string: dur_str,
+        channel_id: browse_id.to_string(),
+        channel_url: ch_url.to_string(),
+        timestamp: String::new(),
+        source: "youtube".to_string(),
+    })
+}
+
+pub fn parse_channel_videos_response(
+    val: &Value,
+    fallback_channel_id: &str,
+) -> (Vec<TrackItem>, Option<String>) {
+    let channel_title = val
+        .pointer("/header/c4TabbedHeaderRenderer/title")
+        .or_else(|| val.pointer("/header/pageHeaderRenderer/pageTitle"))
+        .or_else(|| val.pointer("/metadata/channelMetadataRenderer/title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let browse_id = if !fallback_channel_id.is_empty() {
+        fallback_channel_id.to_string()
+    } else {
+        val.pointer("/metadata/channelMetadataRenderer/externalId")
+            .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string()
-    } else {
-        return Err("Unsupported channel identifier".to_string());
     };
-    if browse_id.is_empty() {
-        return Err("Missing channel ID".to_string());
+    let ch_url = if !browse_id.is_empty() {
+        format!("https://www.youtube.com/channel/{}", browse_id)
+    } else {
+        String::new()
+    };
+
+    let mut grid_items: Vec<&Value> = Vec::new();
+    for key in ["onResponseReceivedActions", "onResponseReceivedCommands"] {
+        if let Some(actions) = val.get(key).and_then(|v| v.as_array()) {
+            for act in actions {
+                if let Some(items) = act
+                    .pointer("/appendContinuationItemsAction/continuationItems")
+                    .and_then(|v| v.as_array())
+                {
+                    grid_items.extend(items.iter());
+                }
+            }
+        }
+    }
+    if grid_items.is_empty() {
+        if let Some(tabs) = val
+            .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+            .and_then(|v| v.as_array())
+        {
+            for tab in tabs {
+                let Some(tr) = tab.get("tabRenderer") else {
+                    continue;
+                };
+                let selected = tr.get("selected").and_then(|v| v.as_bool()).unwrap_or(false);
+                let title = tr.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                if selected || matches!(title, "Videos" | "Uploads") {
+                    if let Some(contents) = tr
+                        .pointer("/content/richGridRenderer/contents")
+                        .and_then(|v| v.as_array())
+                    {
+                        grid_items.extend(contents.iter());
+                    }
+                }
+            }
+        }
     }
 
-    let client = http_client()?;
-    let payload = json!({
-        "context": {
-            "client": {
-                "clientName": "WEB",
-                "clientVersion": "2.20240101.00.00",
-                "hl": "en",
-                "gl": "US"
+    let mut results: Vec<TrackItem> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut next_cont: Option<String> = None;
+
+    for it in grid_items {
+        if let Some(tok) = it
+            .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            next_cont = Some(tok.to_string());
+            continue;
+        }
+        let content = it.pointer("/richItemRenderer/content").unwrap_or(it);
+        if let Some(lvm) = content.get("lockupViewModel") {
+            if let Some(track) = parse_channel_lockup(lvm, &channel_title, &browse_id, &ch_url) {
+                if seen.insert(track.id.clone()) {
+                    results.push(track);
+                }
             }
-        },
-        "browseId": browse_id,
-        "params": "EgZ2aWRlb3PyBgQKAjoA"
-    });
+            continue;
+        }
+        if let Some(vr) = content
+            .get("videoRenderer")
+            .or_else(|| content.get("gridVideoRenderer"))
+        {
+            if let Some(mut track) = parse_video_renderer(vr) {
+                if (track.uploader.is_empty() || track.uploader == "Unknown Artist")
+                    && !channel_title.is_empty()
+                {
+                    track.uploader = channel_title.clone();
+                }
+                if track.channel_id.is_empty() && !browse_id.is_empty() {
+                    track.channel_id = browse_id.clone();
+                    track.channel_url = ch_url.clone();
+                }
+                if seen.insert(track.id.clone()) {
+                    results.push(track);
+                }
+            }
+        }
+    }
+
+    if results.is_empty() {
+        collect_video_renderers(val, &mut results);
+        for track in &mut results {
+            if (track.uploader.is_empty() || track.uploader == "Unknown Artist")
+                && !channel_title.is_empty()
+            {
+                track.uploader = channel_title.clone();
+            }
+            if track.channel_id.is_empty() && !browse_id.is_empty() {
+                track.channel_id = browse_id.clone();
+                track.channel_url = ch_url.clone();
+            }
+        }
+    }
+    if next_cont.is_none() {
+        next_cont = find_continuation_token_recursive(val);
+    }
+
+    (results, next_cont)
+}
+
+/// Fetches a page of channel videos supporting `UC...`, `/channel/UC...`, `@handle`,
+/// `https://www.youtube.com/@handle`, and pagination via InnerTube `continuation` tokens.
+pub fn fetch_channel_videos_paged(
+    channel_identifier: &str,
+    continuation: Option<&str>,
+) -> Result<(Vec<TrackItem>, Option<String>), String> {
+    let client = http_client()?;
+    let cont = continuation.map(str::trim).filter(|s| !s.is_empty());
+
+    let (browse_id, payload) = if let Some(tok) = cont {
+        let p = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20240101.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "continuation": tok
+        });
+        (
+            extract_direct_channel_browse_id(channel_identifier).unwrap_or_default(),
+            p,
+        )
+    } else {
+        let resolved_id = resolve_channel_browse_id(client, channel_identifier)?;
+        let p = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20240101.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "browseId": resolved_id,
+            "params": "EgZ2aWRlb3PyBgQKAjoA"
+        });
+        (resolved_id, p)
+    };
+
     let val = post_json_with_retry(
         client,
         "https://www.youtube.com/youtubei/v1/browse",
-        &[],
+        &[("Accept-Language", "en-US,en;q=0.9")],
         &payload,
         "channel",
     )?;
 
-    let mut out = Vec::new();
-    collect_video_renderers(&val, &mut out);
-    Ok(out)
+    Ok(parse_channel_videos_response(&val, &browse_id))
+}
+
+pub fn fetch_channel_videos(channel_id: &str) -> Result<Vec<TrackItem>, String> {
+    fetch_channel_videos_paged(channel_id, None).map(|(items, _)| items)
 }
 
 pub fn fetch_playlist_items(playlist_url_or_id: &str) -> Result<Vec<TrackItem>, String> {
@@ -1724,5 +2364,203 @@ mod tests {
         assert_eq!(visionos_single.audio_tracks.len(), 2);
         assert_eq!(visionos_single.active_audio_track_id, "id.hls");
         assert!(visionos_single.stream_url.contains("/lang/id/"));
+    }
+
+    #[test]
+    fn detects_signed_youtube_url_expiry_proactively() {
+        let now = 1_700_000_000u64;
+        let expiring_soon =
+            "https://rr1---sn-demo.googlevideo.com/videoplayback?itag=140&expire=1700000120&ei=abc";
+        let fresh =
+            "https://rr1---sn-demo.googlevideo.com/videoplayback?itag=140&expire=1700007200&ei=abc";
+        let already_expired =
+            "https://rr1---sn-demo.googlevideo.com/videoplayback?itag=140&expire=1699999900";
+        let hls_expiring =
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1700000050/itag/234/index.m3u8";
+        let no_expire = "http://127.0.0.1:50000/stream/s1.m4a";
+
+        assert!(url_expires_within_secs_at(expiring_soon, 180, now));
+        assert!(url_expires_within_secs_at(expiring_soon, 120, now));
+        assert!(!url_expires_within_secs_at(expiring_soon, 60, now));
+        assert!(!url_expires_within_secs_at(fresh, 600, now));
+        assert!(url_expires_within_secs_at(already_expired, 0, now));
+        assert!(url_expires_within_secs_at(hls_expiring, 60, now));
+        assert!(!url_expires_within_secs_at(no_expire, 3600, now));
+        assert!(url_expires_within_secs(
+            "https://rr1.googlevideo.com/videoplayback?expire=1000",
+            60
+        ));
+        assert!(!url_expires_within_secs(no_expire, 60));
+    }
+
+    #[test]
+    fn parses_channel_identifiers_html_and_paginated_responses() {
+        assert_eq!(
+            extract_direct_channel_browse_id("UCX6OQ3DkcsbYNE6H8uQQuVA"),
+            Some("UCX6OQ3DkcsbYNE6H8uQQuVA".to_string())
+        );
+        assert_eq!(
+            extract_direct_channel_browse_id(
+                "https://www.youtube.com/channel/UCX6OQ3DkcsbYNE6H8uQQuVA/videos"
+            ),
+            Some("UCX6OQ3DkcsbYNE6H8uQQuVA".to_string())
+        );
+        assert_eq!(extract_direct_channel_browse_id("@MrBeast"), None);
+        assert_eq!(
+            build_channel_handle_url("@MrBeast"),
+            Some("https://www.youtube.com/@MrBeast".to_string())
+        );
+        assert_eq!(
+            build_channel_handle_url("https://www.youtube.com/@MrBeast"),
+            Some("https://www.youtube.com/@MrBeast".to_string())
+        );
+
+        let html = r#"<html><script>var x = {"browseId":"UCX6OQ3DkcsbYNE6H8uQQuVA"};</script></html>"#;
+        assert_eq!(
+            extract_browse_id_from_html(html),
+            Some("UCX6OQ3DkcsbYNE6H8uQQuVA".to_string())
+        );
+
+        let initial_page = json!({
+            "header": { "c4TabbedHeaderRenderer": { "title": "MrBeast" } },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "title": "Videos",
+                            "selected": true,
+                            "content": {
+                                "richGridRenderer": {
+                                    "contents": [
+                                        {
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "videoRenderer": {
+                                                        "videoId": "vid11111111",
+                                                        "title": { "runs": [{ "text": "First Video" }] },
+                                                        "lengthText": { "simpleText": "10:05" }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "continuationItemRenderer": {
+                                                "continuationEndpoint": {
+                                                    "continuationCommand": { "token": "CONT_TOKEN_PAGE2" }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let (items, cont) = parse_channel_videos_response(&initial_page, "UCX6OQ3DkcsbYNE6H8uQQuVA");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "vid11111111");
+        assert_eq!(items[0].uploader, "MrBeast");
+        assert_eq!(items[0].channel_id, "UCX6OQ3DkcsbYNE6H8uQQuVA");
+        assert_eq!(cont.as_deref(), Some("CONT_TOKEN_PAGE2"));
+
+        let cont_page = json!({
+            "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [
+                        {
+                            "richItemRenderer": {
+                                "content": {
+                                    "lockupViewModel": {
+                                        "contentId": "vid22222222",
+                                        "metadata": {
+                                            "lockupMetadataViewModel": {
+                                                "title": { "content": "Second Video" }
+                                            }
+                                        },
+                                        "contentImage": {
+                                            "thumbnailViewModel": {
+                                                "overlays": [{
+                                                    "thumbnailBottomOverlayViewModel": {
+                                                        "badges": [{
+                                                            "thumbnailBadgeViewModel": { "text": "4:20" }
+                                                        }]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                    "continuationCommand": { "token": "CONT_TOKEN_PAGE3" }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        let (items2, cont2) = parse_channel_videos_response(&cont_page, "UCX6OQ3DkcsbYNE6H8uQQuVA");
+        assert_eq!(items2.len(), 1);
+        assert_eq!(items2[0].id, "vid22222222");
+        assert_eq!(items2[0].title, "Second Video");
+        assert_eq!(items2[0].duration, 260);
+        assert_eq!(cont2.as_deref(), Some("CONT_TOKEN_PAGE3"));
+    }
+
+    #[test]
+    fn parses_muxed_mp4_video_stream_and_validates_video_hls_manifest() {
+        let sample = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "title": "Demo Video",
+                "author": "Demo Creator",
+                "lengthSeconds": "125"
+            },
+            "streamingData": {
+                "formats": [
+                    {
+                        "itag": 18,
+                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                        "height": 360,
+                        "bitrate": 500000,
+                        "contentLength": "8000000",
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=18"
+                    },
+                    {
+                        "itag": 22,
+                        "mimeType": "video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"",
+                        "height": 720,
+                        "bitrate": 2200000,
+                        "contentLength": "28000000",
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=22"
+                    },
+                    {
+                        "itag": 37,
+                        "mimeType": "video/mp4",
+                        "height": 1080,
+                        "bitrate": 4000000,
+                        "signatureCipher": "s=abc&url=https://rr1.googlevideo.com/ciphered"
+                    }
+                ]
+            }
+        });
+        let vid = parse_player_muxed_video_stream(&sample).expect("should parse muxed video");
+        assert_eq!(vid.stream_url, "https://rr1.googlevideo.com/videoplayback?itag=22");
+        assert_eq!(vid.mime_type, "video/mp4");
+        assert_eq!(vid.title, "Demo Video");
+        assert_eq!(vid.duration_secs, 125);
+
+        assert!(is_video_hls_manifest(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nhttps://example.invalid/720.m3u8"
+        ));
+        assert!(!is_video_hls_manifest(
+            "#EXTM3U\n#EXTINF:5.0,\nhttps://example.invalid/audio_only.ts"
+        ));
     }
 }

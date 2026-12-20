@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
@@ -15,7 +15,7 @@ use crate::core::paths;
 use crate::core::utils::{get_youtube_video_id, is_youtube_url};
 use crate::network::{innertube, stream_proxy};
 
-pub use crate::network::innertube::AudioTrackOption;
+pub use crate::network::innertube::{url_expires_within_secs, AudioTrackOption};
 
 const DEFAULT_TRACK_PROXY_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
@@ -304,7 +304,34 @@ pub fn find_ffmpeg_exe() -> Option<PathBuf> {
     None
 }
 
-/// Downloads or updates standalone yt-dlp.exe into %APPDATA%/tunevia/yt-dlp.exe.
+const YTDLP_RELEASE_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const MIN_YTDLP_BINARY_BYTES: u64 = 5 * 1024 * 1024;
+
+fn validate_pe_binary_header_and_size(header: &[u8], size: u64) -> Result<(), String> {
+    if size < MIN_YTDLP_BINARY_BYTES {
+        return Err(format!(
+            "Downloaded yt-dlp binary is unexpectedly small ({} bytes)",
+            size
+        ));
+    }
+    if header.len() < 2 || header[0] != b'M' || header[1] != b'Z' {
+        return Err("Downloaded yt-dlp binary is not a valid Windows executable".to_string());
+    }
+    Ok(())
+}
+
+fn validate_ytdlp_binary(path: &Path) -> Result<(), String> {
+    let meta = fs::metadata(path).map_err(|e| format!("Could not stat yt-dlp download: {}", e))?;
+    let mut f = fs::File::open(path).map_err(|e| format!("Could not open yt-dlp download: {}", e))?;
+    let mut hdr = [0u8; 2];
+    f.read_exact(&mut hdr)
+        .map_err(|e| format!("Could not read yt-dlp header: {}", e))?;
+    validate_pe_binary_header_and_size(&hdr, meta.len())
+}
+
+/// Downloads or updates standalone yt-dlp.exe into %APPDATA%/tunevia/yt-dlp.exe
+/// with identity encoding, up to 3 retry/resume attempts, and PE header + size validation.
 pub fn ensure_or_update_yt_dlp(force_update: bool) -> Result<PathBuf, String> {
     if !force_update {
         if let Some(existing) = find_yt_dlp_exe() {
@@ -313,35 +340,127 @@ pub fn ensure_or_update_yt_dlp(force_update: bool) -> Result<PathBuf, String> {
     }
     let dest = paths::get_app_data_dir().join("yt-dlp.exe");
     let tmp = dest.with_extension("exe.tmp");
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::remove_file(&tmp);
+
     let client = Client::builder()
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(600))
+        .no_gzip()
         .user_agent(format!("{}/{}", APP_NAME, APP_VERSION))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let mut resp = client
-        .get("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe")
-        .send()
-        .map_err(|e| format!("Could not download yt-dlp: {}", e))?
-        .error_for_status()
-        .map_err(|e| format!("yt-dlp download HTTP error: {}", e))?;
+    let mut downloaded: u64 = 0;
+    let mut expected_total: Option<u64> = None;
+    let mut last_err = String::from("Could not download yt-dlp.");
 
-    if let Some(parent) = dest.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    let mut buf = [0u8; 65_536];
-    loop {
-        let n = resp.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+    for attempt in 0..3u32 {
+        let mut req = client
+            .get(YTDLP_RELEASE_URL)
+            .header("Accept-Encoding", "identity");
+        if downloaded > 0 {
+            req = req.header("Range", format!("bytes={}-", downloaded));
         }
-        file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+
+        let mut resp = match req.send() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("Could not download yt-dlp: {}", e);
+                std::thread::sleep(Duration::from_millis(500 * (attempt as u64 + 1)));
+                continue;
+            }
+        };
+
+        let status = resp.status().as_u16();
+        let append_mode = if status == 206 && downloaded > 0 {
+            if expected_total.is_none() {
+                if let Some(rem) = resp.content_length() {
+                    expected_total = Some(downloaded.saturating_add(rem));
+                }
+            }
+            true
+        } else if status == 200 {
+            downloaded = 0;
+            expected_total = resp.content_length();
+            false
+        } else {
+            last_err = format!("yt-dlp download HTTP error: status {}", status);
+            downloaded = 0;
+            expected_total = None;
+            let _ = fs::remove_file(&tmp);
+            std::thread::sleep(Duration::from_millis(500 * (attempt as u64 + 1)));
+            continue;
+        };
+
+        let mut file = if append_mode {
+            match fs::OpenOptions::new().create(true).append(true).open(&tmp) {
+                Ok(f) => f,
+                Err(e) => return Err(e.to_string()),
+            }
+        } else {
+            match fs::File::create(&tmp) {
+                Ok(f) => f,
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+
+        let mut buf = [0u8; 65_536];
+        let mut read_failed = false;
+        loop {
+            match resp.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = file.write_all(&buf[..n]) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e.to_string());
+                    }
+                    downloaded = downloaded.saturating_add(n as u64);
+                }
+                Err(e) => {
+                    last_err = format!("yt-dlp stream interrupted: {}", e);
+                    read_failed = true;
+                    break;
+                }
+            }
+        }
+        let _ = file.flush();
+        drop(file);
+
+        if read_failed {
+            std::thread::sleep(Duration::from_millis(600 * (attempt as u64 + 1)));
+            continue;
+        }
+        if let Some(total) = expected_total {
+            if downloaded < total {
+                last_err = format!(
+                    "yt-dlp download incomplete ({} of {} bytes)",
+                    downloaded, total
+                );
+                std::thread::sleep(Duration::from_millis(600 * (attempt as u64 + 1)));
+                continue;
+            }
+        }
+
+        match validate_ytdlp_binary(&tmp) {
+            Ok(()) => {
+                replace_file_atomic(&tmp, &dest)?;
+                return Ok(dest);
+            }
+            Err(e) => {
+                last_err = e;
+                downloaded = 0;
+                expected_total = None;
+                let _ = fs::remove_file(&tmp);
+                std::thread::sleep(Duration::from_millis(500 * (attempt as u64 + 1)));
+            }
+        }
     }
-    file.flush().map_err(|e| e.to_string())?;
-    drop(file);
-    replace_file_atomic(&tmp, &dest)?;
-    Ok(dest)
+
+    let _ = fs::remove_file(&tmp);
+    Err(last_err)
 }
 
 fn probe_client() -> Option<&'static Client> {
@@ -661,6 +780,39 @@ fn resolve_youtube_audio_fast_cached(
     })
 }
 
+/// Pure-Rust InnerTube video+audio stream resolver (`VISIONOS 1.02` HLS / muxed MP4).
+fn resolve_youtube_video_fast_cached(url: &str) -> Result<ResolvedStream, String> {
+    if !is_youtube_url(url) && url.trim().len() != 11 {
+        return Err("Not a YouTube URL".to_string());
+    }
+    let video_id = get_youtube_video_id(url)
+        .ok_or_else(|| "Could not extract YouTube video ID".to_string())?;
+    let cache_key = format!("{}|true|true|", url);
+    if let Some(hit) = get_cached_stream(&cache_key) {
+        return Ok(hit);
+    }
+
+    fast_flight().run(&cache_key, || {
+        if let Some(hit) = get_cached_stream(&cache_key) {
+            return Ok(hit);
+        }
+        let fast = innertube::resolve_video_stream_fast(&video_id)?;
+        let resolved = ResolvedStream {
+            stream_url: fast.stream_url,
+            title: fast.title,
+            uploader: fast.uploader,
+            duration_secs: fast.duration_secs,
+            chapters: Vec::new(),
+            fetched_at: Instant::now(),
+            audio_tracks: fast.audio_tracks,
+            active_audio_track_id: fast.active_audio_track_id,
+            user_agent: fast.user_agent,
+        };
+        cache_resolved(cache_key.clone(), &resolved);
+        Ok(resolved)
+    })
+}
+
 pub fn resolve_stream_with_lang(
     url: &str,
     cookies: Option<&Path>,
@@ -679,9 +831,14 @@ pub fn resolve_stream_with_lang(
             return Ok(hit);
         }
 
-        // Fast pure-Rust InnerTube + local chunked proxy path for YouTube audio playback.
-        if !video_mode && (is_youtube_url(url) || url.trim().len() == 11) {
-            if let Ok(resolved) =
+        // Fast pure-Rust InnerTube resolution for YouTube audio AND video playback.
+        if is_youtube_url(url) || url.trim().len() == 11 {
+            if video_mode {
+                if let Ok(resolved) = resolve_youtube_video_fast_cached(url) {
+                    cache_resolved(cache_key.clone(), &resolved);
+                    return Ok(resolved);
+                }
+            } else if let Ok(resolved) =
                 resolve_youtube_audio_fast_cached(url, prefer_high_bitrate, &lang_key)
             {
                 return Ok(resolved);
@@ -797,36 +954,106 @@ pub fn prebuffer_async(url: String, cookies: Option<PathBuf>, prefer_high_bitrat
     prebuffer_async_with_lang(url, cookies, prefer_high_bitrate, String::new());
 }
 
-pub fn download_media(
+fn supports_embedded_thumbnail(audio_format: &str) -> bool {
+    matches!(
+        audio_format.trim().to_ascii_lowercase().as_str(),
+        "mp3" | "m4a" | "opus" | "flac"
+    )
+}
+
+fn build_download_format_args(video_mode: bool, audio_format: &str) -> Vec<String> {
+    let mut args = vec!["--newline".to_string(), "--no-warnings".to_string()];
+    if video_mode {
+        args.extend([
+            "-f".to_string(),
+            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best".to_string(),
+            "--merge-output-format".to_string(),
+            "mp4".to_string(),
+        ]);
+    } else {
+        args.extend([
+            "-x".to_string(),
+            "--audio-format".to_string(),
+            audio_format.to_string(),
+            "--audio-quality".to_string(),
+            "0".to_string(),
+        ]);
+        if supports_embedded_thumbnail(audio_format) {
+            args.push("--embed-thumbnail".to_string());
+        }
+    }
+    args
+}
+
+fn run_child_with_cancel(
+    child: &mut Child,
+    cancel: &AtomicBool,
+    mut on_line: impl FnMut(&str),
+) -> Result<ExitStatus, String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    let reader_handle = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(rx);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Download cancelled".to_string());
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => on_line(&line),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        drop(rx);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Download cancelled".to_string());
+    }
+
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if let Some(h) = reader_handle {
+        let _ = h.join();
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Download cancelled".to_string());
+    }
+    Ok(status)
+}
+
+pub fn download_media_cancellable(
     url: &str,
     output_dir: &Path,
     video_mode: bool,
     audio_format: &str,
     cookies: Option<&Path>,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(&str),
 ) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Download cancelled".to_string());
+    }
     let exe = ensure_or_update_yt_dlp(false)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Download cancelled".to_string());
+    }
     fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
     let template = output_dir.join("%(title)s.%(ext)s");
 
     let mut cmd = Command::new(&exe);
-    cmd.args(["--newline", "--no-warnings"]);
-    if video_mode {
-        cmd.args([
-            "-f",
-            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-            "--merge-output-format",
-            "mp4",
-        ]);
-    } else {
-        cmd.args([
-            "-x",
-            "--audio-format",
-            audio_format,
-            "--audio-quality",
-            "0",
-        ]);
-    }
+    cmd.args(build_download_format_args(video_mode, audio_format));
     cmd.arg("-o").arg(template);
     append_js_runtime_args(&mut cmd, true);
 
@@ -848,21 +1075,37 @@ pub fn download_media(
         .spawn()
         .map_err(|e| format!("Failed to start download: {}", e))?;
 
-    if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if let Some(human) = humanize_progress_line(&line) {
-                on_progress(&human);
-            }
+    let status = run_child_with_cancel(&mut child, cancel, |line| {
+        if let Some(human) = humanize_progress_line(line) {
+            on_progress(&human);
         }
-    }
+    })?;
 
-    let status = child.wait().map_err(|e| e.to_string())?;
     if status.success() {
         Ok("Download complete".to_string())
     } else {
         Err("Download failed. Check your connection or URL and try again.".to_string())
     }
+}
+
+pub fn download_media(
+    url: &str,
+    output_dir: &Path,
+    video_mode: bool,
+    audio_format: &str,
+    cookies: Option<&Path>,
+    on_progress: impl FnMut(&str),
+) -> Result<String, String> {
+    let cancel = AtomicBool::new(false);
+    download_media_cancellable(
+        url,
+        output_dir,
+        video_mode,
+        audio_format,
+        cookies,
+        &cancel,
+        on_progress,
+    )
 }
 
 pub fn download_audio(
@@ -1098,5 +1341,93 @@ mod tests {
         assert!(!attempts[1].use_js_runtime);
         assert!(attempts[2].use_js_runtime);
         assert!(attempts[2].include_remote_components);
+    }
+
+    #[test]
+    fn download_args_embed_thumbnail_for_supported_audio_formats() {
+        for fmt in ["mp3", "m4a", "opus", "flac", "MP3"] {
+            let args = build_download_format_args(false, fmt);
+            assert!(
+                args.iter().any(|a| a == "--embed-thumbnail"),
+                "expected --embed-thumbnail for {}",
+                fmt
+            );
+        }
+        let wav_args = build_download_format_args(false, "wav");
+        assert!(!wav_args.iter().any(|a| a == "--embed-thumbnail"));
+
+        let video_args = build_download_format_args(true, "mp3");
+        assert!(!video_args.iter().any(|a| a == "--embed-thumbnail"));
+        assert!(video_args.iter().any(|a| a == "--merge-output-format"));
+    }
+
+    #[test]
+    fn download_media_cancellable_stops_immediately_when_cancelled() {
+        let cancel = AtomicBool::new(true);
+        let dir = std::env::temp_dir();
+        let res = download_media_cancellable(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &dir,
+            false,
+            "mp3",
+            None,
+            &cancel,
+            |_| {},
+        );
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_ascii_lowercase().contains("cancel"));
+    }
+
+    #[test]
+    fn run_child_with_cancel_kills_running_process_promptly() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("ping.exe");
+            c.args(["-n", "10", "127.0.0.1"]);
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("10");
+            c
+        };
+
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeper");
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+
+        let started = Instant::now();
+        let res = run_child_with_cancel(&mut child, &cancel, |_| {});
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn validates_ytdlp_pe_header_and_minimum_size() {
+        assert!(validate_pe_binary_header_and_size(b"MZ", MIN_YTDLP_BINARY_BYTES).is_ok());
+        assert!(validate_pe_binary_header_and_size(b"MZ", 23_676_803).is_ok());
+        assert!(validate_pe_binary_header_and_size(b"MZ", MIN_YTDLP_BINARY_BYTES - 1).is_err());
+        assert!(validate_pe_binary_header_and_size(b"PK", MIN_YTDLP_BINARY_BYTES).is_err());
+        assert!(validate_pe_binary_header_and_size(b"<h", MIN_YTDLP_BINARY_BYTES).is_err());
+        assert!(validate_pe_binary_header_and_size(b"M", MIN_YTDLP_BINARY_BYTES).is_err());
+
+        let dir = std::env::temp_dir().join(format!("tunevia_pe_val_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let bad = dir.join("tiny.exe");
+        fs::write(&bad, b"MZtiny").unwrap();
+        assert!(validate_ytdlp_binary(&bad).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

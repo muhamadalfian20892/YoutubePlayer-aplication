@@ -1,7 +1,15 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use regex::Regex;
 use reqwest::blocking::Client;
@@ -253,6 +261,299 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> std::io::Result<()>
     Ok(())
 }
 
+fn verify_zip_integrity(zip_path: &Path) -> Result<(), String> {
+    let file = File::open(zip_path).map_err(|e| format!("Could not open update archive: {}", e))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("Invalid update zip archive: {}", e))?;
+    let mut buf = [0u8; 32_768];
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Corrupt zip entry: {}", e))?;
+        let rel_path = PathBuf::from(entry.name());
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            return Err(format!("Unsafe zip member path: {}", entry.name()));
+        }
+        if !entry.is_dir() {
+            loop {
+                let n = entry
+                    .read(&mut buf)
+                    .map_err(|e| format!("Corrupt zip member {}: {}", entry.name(), e))?;
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Downloads an update package in 64 KB chunks with cancellation, optional SHA-256 verification,
+/// and zip integrity + Zip-Slip validation.
+pub fn download_and_verify_update(
+    download_url: &str,
+    asset_name: &str,
+    sha256_url: Option<&str>,
+    dest_dir: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u8),
+) -> Result<PathBuf, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(t("Update download cancelled."));
+    }
+    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let safe_name = Path::new(asset_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("tunevia_update.zip");
+    let dest_path = dest_dir.join(safe_name);
+
+    let cleanup = |p: &Path| {
+        let _ = fs::remove_file(p);
+    };
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent(format!("{}/{}", APP_NAME, normalize_version(APP_VERSION)))
+        .build()
+        .map_err(|e| format!("Could not start download client: {}", e))?;
+
+    let mut resp = client
+        .get(download_url)
+        .send()
+        .map_err(|_| {
+            if cancel.load(Ordering::Relaxed) {
+                t("Update download cancelled.")
+            } else {
+                t("Could not download the update right now. Please check your connection and try again.")
+            }
+        })?
+        .error_for_status()
+        .map_err(|_| {
+            t("Could not download the update right now. Please check your connection and try again.")
+        })?;
+
+    let total = resp.content_length().unwrap_or(0);
+    let mut downloaded: u64 = 0;
+    let mut last_pct: i16 = -1;
+
+    {
+        let mut out = File::create(&dest_path).map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 65_536];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                drop(out);
+                cleanup(&dest_path);
+                return Err(t("Update download cancelled."));
+            }
+            let n = match resp.read(&mut buf) {
+                Ok(n) => n,
+                Err(_) => {
+                    drop(out);
+                    cleanup(&dest_path);
+                    return Err(if cancel.load(Ordering::Relaxed) {
+                        t("Update download cancelled.")
+                    } else {
+                        t("Could not download the update right now. Please check your connection and try again.")
+                    });
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            if let Err(e) = out.write_all(&buf[..n]) {
+                drop(out);
+                cleanup(&dest_path);
+                return Err(e.to_string());
+            }
+            downloaded = downloaded.saturating_add(n as u64);
+            if total > 0 {
+                let pct = ((downloaded.saturating_mul(100)) / total).min(99) as u8;
+                if pct as i16 != last_pct {
+                    last_pct = pct as i16;
+                    on_progress(pct);
+                }
+            }
+        }
+        if let Err(e) = out.flush() {
+            drop(out);
+            cleanup(&dest_path);
+            return Err(e.to_string());
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        cleanup(&dest_path);
+        return Err(t("Update download cancelled."));
+    }
+
+    if let Some(sha_url) = sha256_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let sha_text = client
+            .get(sha_url)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.text())
+            .map_err(|_| {
+                cleanup(&dest_path);
+                t("The downloaded update file could not be verified. Please try again.")
+            })?;
+        let expected = sha_text.split_whitespace().next().unwrap_or("").trim();
+        let valid_hex = expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit());
+        let matches = valid_hex && verify_sha256(&dest_path, expected).unwrap_or(false);
+        if !matches {
+            cleanup(&dest_path);
+            return Err(t("The downloaded update file could not be verified. Please try again."));
+        }
+    }
+
+    if safe_name.to_ascii_lowercase().ends_with(".zip") {
+        if verify_zip_integrity(&dest_path).is_err() {
+            cleanup(&dest_path);
+            return Err(t("The downloaded update package was incomplete. Please try again."));
+        }
+    }
+
+    on_progress(100);
+    Ok(dest_path)
+}
+
+fn escape_batch_value(val: &str) -> Result<String, String> {
+    if val.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0' | '"')) {
+        return Err("Invalid characters in path for batch script".to_string());
+    }
+    Ok(val.replace('%', "%%"))
+}
+
+fn build_staged_update_batch_script(
+    pid: u32,
+    app_dir: &Path,
+    source_dir: &Path,
+    stage_root: &Path,
+    package_path: &Path,
+    exe_name: &str,
+) -> Result<String, String> {
+    let app_str = escape_batch_value(&app_dir.to_string_lossy())?;
+    let src_str = escape_batch_value(&source_dir.to_string_lossy())?;
+    let stage_str = escape_batch_value(&stage_root.to_string_lossy())?;
+    let pkg_str = escape_batch_value(&package_path.to_string_lossy())?;
+    let target_exe = escape_batch_value(&app_dir.join(exe_name).to_string_lossy())?;
+
+    let lines = [
+        "@echo off".to_string(),
+        "chcp 65001 >nul".to_string(),
+        "setlocal".to_string(),
+        format!("set \"APP_DIR={}\"", app_str),
+        format!("set \"SRC_DIR={}\"", src_str),
+        format!("set \"STAGE_ROOT={}\"", stage_str),
+        format!("set \"PKG_FILE={}\"", pkg_str),
+        format!("set \"TARGET_EXE={}\"", target_exe),
+        ":waitloop".to_string(),
+        format!("tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul"),
+        "if not errorlevel 1 (".to_string(),
+        "    timeout /t 1 /nobreak >nul".to_string(),
+        "    goto waitloop".to_string(),
+        ")".to_string(),
+        "robocopy \"%SRC_DIR%\" \"%APP_DIR%\" /E /IS /IT /R:5 /W:1 /XF portable.dat portable.txt youtube_player_settings.json www.youtube.com_cookies.txt cookies.txt /XD data >nul".to_string(),
+        "start \"\" \"%TARGET_EXE%\"".to_string(),
+        "del \"%PKG_FILE%\" >nul 2>&1".to_string(),
+        "rmdir /s /q \"%STAGE_ROOT%\" >nul 2>&1".to_string(),
+        "(goto) 2>nul & del \"%~f0\"".to_string(),
+    ];
+    Ok(format!("{}\r\n", lines.join("\r\n")))
+}
+
+fn is_dir_writable(target_dir: &Path) -> bool {
+    let probe = target_dir.join(format!(".tunevia_write_probe_{}", std::process::id()));
+    match fs::write(&probe, b"1") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Extracts a verified update archive safely into a temp staging directory and launches
+/// a detached Windows `.bat` swapper that waits for this process to exit, copies files, and relaunches.
+pub fn launch_staged_update_installer(package_path: &Path, app_dir: &Path) -> Result<(), String> {
+    let pkg_low = package_path.to_string_lossy().to_ascii_lowercase();
+    if pkg_low.ends_with(".exe") {
+        Command::new(package_path)
+            .spawn()
+            .map_err(|e| format!("Could not launch update installer: {}", e))?;
+        return Ok(());
+    }
+    if !pkg_low.ends_with(".zip") {
+        return Err(t("Unsupported update package format."));
+    }
+
+    let pid = std::process::id();
+    let stage_root = std::env::temp_dir().join(format!("tunevia_update_stage_{}", pid));
+    if stage_root.exists() {
+        let _ = fs::remove_dir_all(&stage_root);
+    }
+    let mut source_dir = stage_root.join("payload");
+    safe_extract_zip(package_path, &source_dir)
+        .map_err(|e| format!("Could not extract update archive: {}", e))?;
+
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .filter(|s| s.to_ascii_lowercase().ends_with(".exe"))
+        .unwrap_or_else(|| "Tunevia.exe".to_string());
+
+    // Unwrap a single top-level wrapper folder (e.g. Tunevia/Tunevia.exe) if present.
+    if let Ok(entries) = fs::read_dir(&source_dir) {
+        let items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        if items.len() == 1 && items[0].is_dir() && items[0].join(&exe_name).is_file() {
+            source_dir = items[0].clone();
+        }
+    }
+
+    let bat_path = std::env::temp_dir().join(format!("apply_tunevia_update_{}.bat", pid));
+    let script = build_staged_update_batch_script(
+        pid,
+        app_dir,
+        &source_dir,
+        &stage_root,
+        package_path,
+        &exe_name,
+    )?;
+    fs::write(&bat_path, script).map_err(|e| format!("Could not write update script: {}", e))?;
+
+    if is_dir_writable(app_dir) {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/c"]).arg(&bat_path);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("Could not start update script: {}", e))?;
+    } else {
+        let ps_bat = bat_path.to_string_lossy().replace('\'', "''");
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', '{}' -Verb RunAs -WindowStyle Hidden",
+                ps_bat
+            ),
+        ]);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("Could not start elevated update script: {}", e))?;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +570,76 @@ mod tests {
     fn sanitizes_markdown_notes() {
         let clean = sanitize_release_notes("## Release\n**Fixed** [bug](https://example.com)", 200);
         assert_eq!(clean, "Release\nFixed bug");
+    }
+
+    #[test]
+    fn escapes_batch_paths_and_rejects_injection_chars() {
+        assert_eq!(
+            escape_batch_value(r"C:\Users\100% Real\Tunevia").unwrap(),
+            r"C:\Users\100%% Real\Tunevia"
+        );
+        assert!(escape_batch_value("C:\\bad\"quote").is_err());
+        assert!(escape_batch_value("C:\\bad\nline").is_err());
+        assert!(escape_batch_value("C:\\bad\0nul").is_err());
+    }
+
+    #[test]
+    fn builds_staged_update_batch_script_safely() {
+        let script = build_staged_update_batch_script(
+            4242,
+            Path::new(r"C:\Apps\Tunevia 100%"),
+            Path::new(r"C:\Temp\stage\payload"),
+            Path::new(r"C:\Temp\stage"),
+            Path::new(r"C:\Temp\Tunevia-2.1.0.zip"),
+            "Tunevia.exe",
+        )
+        .expect("should build script");
+        assert!(script.contains("set \"APP_DIR=C:\\Apps\\Tunevia 100%%\""));
+        assert!(script.contains("PID eq 4242"));
+        assert!(script.contains("robocopy \"%SRC_DIR%\" \"%APP_DIR%\""));
+        assert!(script.contains("start \"\" \"%TARGET_EXE%\""));
+    }
+
+    #[test]
+    fn verifies_zip_integrity_and_rejects_zip_slip() {
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!("tunevia_upd_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        let good_zip = dir.join("good.zip");
+        {
+            let f = File::create(&good_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("Tunevia.exe", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"MZ_FAKE_BINARY").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(verify_zip_integrity(&good_zip).is_ok());
+
+        let bad_zip = dir.join("slip.zip");
+        {
+            let f = File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("../evil.exe", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(verify_zip_integrity(&bad_zip).is_err());
+
+        let cancel = AtomicBool::new(true);
+        let res = download_and_verify_update(
+            "https://example.invalid/Tunevia.zip",
+            "Tunevia.zip",
+            None,
+            &dir,
+            &cancel,
+            |_| {},
+        );
+        assert!(res.is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

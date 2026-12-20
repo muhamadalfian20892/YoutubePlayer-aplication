@@ -170,6 +170,12 @@ pub struct AppSettings {
     pub cookies_disabled: bool,
     #[serde(default = "default_true")]
     pub enable_sponsorblock: bool,
+    #[serde(default)]
+    pub play_counts: HashMap<String, usize>,
+    #[serde(default)]
+    pub total_listening_seconds: u64,
+    #[serde(default)]
+    pub video_listening_seconds: u64,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
@@ -280,6 +286,9 @@ impl Default for AppSettings {
             cookies_file_path: String::new(),
             cookies_disabled: false,
             enable_sponsorblock: true,
+            play_counts: HashMap::new(),
+            total_listening_seconds: 0,
+            video_listening_seconds: 0,
             extra: HashMap::new(),
         };
         super::features::sync_all_features(&mut s);
@@ -448,6 +457,26 @@ mod tests {
         assert_eq!(loaded.equalizer_bands[0], EQUALIZER_MAX_GAIN);
         assert_eq!(loaded.equalizer_bands[1], EQUALIZER_MIN_GAIN);
         assert_eq!(loaded.extra.get("custom_legacy_key").and_then(|v| v.as_str()), Some("kept"));
+        assert!(loaded.play_counts.is_empty());
+        assert_eq!(loaded.total_listening_seconds, 0);
+        assert_eq!(loaded.video_listening_seconds, 0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn round_trips_listening_stats_and_play_counts() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("tunevia_stats_test_{}.json", std::process::id()));
+        let mut settings = AppSettings::default();
+        settings.play_counts.insert("dQw4w9WgXcQ".to_string(), 7);
+        settings.total_listening_seconds = 3665;
+        settings.video_listening_seconds = 420;
+        save_settings_to(&path, &settings).unwrap();
+
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.play_counts.get("dQw4w9WgXcQ"), Some(&7));
+        assert_eq!(loaded.total_listening_seconds, 3665);
+        assert_eq!(loaded.video_listening_seconds, 420);
         let _ = fs::remove_file(&path);
     }
 }

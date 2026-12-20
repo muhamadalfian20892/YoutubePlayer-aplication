@@ -1,8 +1,9 @@
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,44 +22,48 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, VK_CONTROL, VK_DOWN, VK_LEFT, VK_MENU,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateAcceleratorTableW, CreateMenu, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyAcceleratorTable, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetClassNameW, GetClientRect, GetDlgCtrlID, GetMessageW, GetParent, GetWindowLongW,
-    GetWindowRect, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
-    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetMenu, SetTimer,
-    SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateAcceleratorW,
-    TranslateMessage, ACCEL, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
-    CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW,
-    CS_VREDRAW, DLGC_WANTMESSAGE, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, FCONTROL, FSHIFT,
-    FVIRTKEY, GWL_EXSTYLE, HACCEL, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
-    IDI_APPLICATION, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOTIFY, LB_GETITEMRECT, LB_ITEMFROMPOINT,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_HOTKEY,
-    WM_HSCROLL, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_NOTIFY, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSW,
-    WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_DISABLED, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetClassNameW, GetClientRect, GetCursorPos, GetDlgCtrlID, GetMessageW, GetParent,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, IsDialogMessageW, IsIconic, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetMenu, SetTimer, SetWindowLongW,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateAcceleratorW, TranslateMessage, ACCEL,
+    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
+    CB_GETDROPPEDSTATE, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW,
+    DLGC_WANTMESSAGE, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, FCONTROL, FSHIFT, FVIRTKEY,
+    GWL_EXSTYLE, HACCEL, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
+    LBN_DBLCLK, LBN_SELCHANGE, LBS_NOTIFY, LB_GETITEMRECT, LB_ITEMFROMPOINT, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_HOTKEY, WM_HSCROLL,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_NOTIFY, WM_NULL, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND,
+    WM_TIMER, WM_VSCROLL, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_DISABLED,
+    WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::dialogs::{
-    format_bookmark_row, notify_downloader_dialog, show_command_palette, show_downloader_dialog,
-    show_equalizer_dialog, show_input_dialog, show_list_picker, show_search_history_dialog,
-    show_spatial_dialog, show_text_viewer, SearchHistoryAction,
+    notify_downloader_dialog, show_bookmarks_manager_dialog, show_command_palette,
+    show_comments_dialog, show_downloader_dialog, show_equalizer_dialog, show_input_dialog,
+    show_list_picker, show_onboarding_dialog, show_queue_manager_dialog,
+    show_search_history_dialog, show_sound_settings_dialog, show_spatial_dialog,
+    show_tab_management_dialog, show_text_viewer, SearchHistoryAction,
 };
 use super::state::{extract_download_milestone, AppState, DownloadState, SharedState, UiEvent};
 use super::win32_helpers::{
-    add_or_update_tray, browse_folder_dialog, checkbox_get, checkbox_set, combobox_add,
-    combobox_clear, combobox_get_sel, combobox_set_sel, create_control, create_ui_font, get_text,
-    listbox_add, listbox_clear, listbox_get_sel, listbox_set_sel, open_file_dialog, remove_tray,
-    save_file_dialog, set_text, show_error, show_info, subclass_readonly_multiline_edit,
-    trackbar_get_pos, trackbar_set_pos, trackbar_setup, wide, TBM_GETPOS, WM_APP_EVENT,
-    WM_TRAY_ICON,
+    add_or_update_tray, ask_yes_no, browse_folder_dialog, checkbox_get, checkbox_set,
+    combobox_add, combobox_clear, combobox_get_sel, combobox_set_sel, create_control,
+    create_ui_font, get_text, listbox_add, listbox_clear, listbox_get_sel, listbox_set_sel,
+    open_file_dialog, open_files_dialog, open_url_in_browser, remove_tray, save_file_dialog,
+    set_text, show_error, show_info, subclass_readonly_multiline_edit, trackbar_get_pos,
+    trackbar_set_pos, trackbar_setup, wide, TBM_GETPOS, WM_APP_EVENT, WM_TRAY_ICON,
 };
 use crate::audio::sound_fx;
 use crate::audio::vlc::{PlayerState, VlcEngine};
@@ -81,6 +86,9 @@ use crate::network::{innertube, lyrics, sponsorblock, stream_proxy, ytdlp};
 
 const TIMER_TICK_ID: usize = 1;
 const TIMER_CLIPBOARD_ID: usize = 2;
+const TIMER_SUGGESTIONS_ID: usize = 3;
+const EN_CHANGE_CODE: u32 = 0x0300;
+const SC_MINIMIZE_CMD: usize = 0xF020;
 
 // Menu & Accelerator Command IDs
 const CMD_OPEN_LOCAL: usize = 1001;
@@ -169,21 +177,6 @@ const PREFERRED_AUDIO_LANG_OPTIONS: &[(&str, &str)] = &[
     ("ru", "Russian (ru)"),
 ];
 
-const SETTINGS_FEATURE_ITEMS: &[(&str, &str)] = &[
-    (features::FEATURE_DISCOVER, "Discovery Tab"),
-    (features::FEATURE_RADAR, "Radar Tab"),
-    (features::FEATURE_HISTORY, "History Tab"),
-    (features::FEATURE_FAVORITES, "Favorites Tab"),
-    (features::FEATURE_LYRICS_SEARCH, "Lyrics Tab"),
-    (features::FEATURE_STATS, "Listening Stats Tab"),
-    (features::FEATURE_DOWNLOADER, "YouTube Downloader"),
-    (features::FEATURE_GLOBAL_HOTKEYS, "Global Hotkeys"),
-    (features::FEATURE_SYSTEM_TRAY, "System Tray"),
-    (features::FEATURE_CLIPBOARD_DETECTION, "Clipboard URL Detection"),
-    (features::FEATURE_SPONSORBLOCK, "SponsorBlock Auto-Skip"),
-    (features::FEATURE_VIDEO_PLAYER, "Video Player Window"),
-];
-
 // Control IDs
 const IDC_TAB: isize = 2000;
 const IDC_YT_QUERY: isize = 2010;
@@ -194,6 +187,7 @@ const IDC_YT_MORE_BTN: isize = 2021;
 const IDC_YT_RELATED: isize = 2022;
 const IDC_YT_DOWNLOADER_BTN: isize = 2024;
 const IDC_YT_HISTORY_BTN: isize = 2025;
+const IDC_YT_SUGGEST_BTN: isize = 2026;
 
 const IDC_DISC_CHARTS_BTN: isize = 2030;
 const IDC_DISC_NEW_BTN: isize = 2031;
@@ -225,11 +219,17 @@ const IDC_PL_LOCAL: isize = 2065;
 const IDC_PL_VIDEO: isize = 2066;
 const IDC_PL_AUDIO_TRACK: isize = 2067;
 const IDC_PL_CHANGE_TRACK: isize = 2068;
+const IDC_PL_FAVORITE: isize = 2069;
+const IDC_PL_SHARE: isize = 2074;
+const IDC_PL_AUTOPLAY: isize = 2075;
 
 const IDC_HIST_LIST: isize = 2070;
 const IDC_HIST_PLAY: isize = 2071;
 const IDC_HIST_COPY: isize = 2072;
 const IDC_HIST_CLEAR: isize = 2073;
+const IDC_HIST_FILTER: isize = 2076;
+const IDC_HIST_REMOVE: isize = 2077;
+const IDC_HIST_EXPORT: isize = 2078;
 
 const IDC_FAV_LIST: isize = 2080;
 const IDC_FAV_PLAY: isize = 2081;
@@ -237,6 +237,12 @@ const IDC_FAV_REMOVE: isize = 2082;
 const IDC_FAV_NEW_PL: isize = 2083;
 const IDC_FAV_IMPORT_M3U: isize = 2084;
 const IDC_FAV_EXPORT_M3U: isize = 2085;
+const IDC_FAV_PL_COMBO: isize = 2086;
+const IDC_FAV_PLAY_ALL: isize = 2087;
+const IDC_FAV_RENAME_PL: isize = 2088;
+const IDC_FAV_DELETE_PL: isize = 2089;
+const IDC_FAV_MOVE_UP: isize = 2098;
+const IDC_FAV_MOVE_DOWN: isize = 2099;
 
 const IDC_LYR_TITLE: isize = 2090;
 const IDC_LYR_ARTIST: isize = 2091;
@@ -294,7 +300,13 @@ const IDC_SET_COOKIES_BROWSE: isize = 2159;
 const IDC_SET_COOKIES_CLEAR: isize = 2160;
 const IDC_SET_OPEN_DOWNLOADER: isize = 2161;
 const IDC_SET_UPDATE_YTDLP: isize = 2162;
-const IDC_SET_FEAT_BASE: isize = 2200; // 2200..2219
+const IDC_SET_SFX_EVENTS: isize = 2163;
+const IDC_SET_PRESET_REC: isize = 2164;
+const IDC_SET_PRESET_MUSIC: isize = 2165;
+const IDC_SET_PRESET_DISC: isize = 2166;
+const IDC_SET_PRESET_POWER: isize = 2167;
+const IDC_SET_MANAGE_TABS: isize = 2168;
+const IDC_SET_FEAT_BASE: isize = 2200; // 2200..2239
 
 const IDC_HELP_SHORTCUTS: isize = 2130;
 const IDC_HELP_README: isize = 2131;
@@ -326,20 +338,25 @@ struct MainUi {
     yt_results: HWND,
     yt_related: HWND,
     yt_status: HWND,
+    yt_suggest_btn: HWND,
 
     // Discovery tab
     disc_list: HWND,
     disc_status: HWND,
+    discovery_loaded: Cell<bool>,
 
     // Radar tab
     radar_list: HWND,
     radar_status: HWND,
+    radar_loaded: Cell<bool>,
 
     // Audio Player tab
     pl_title: HWND,
     pl_time: HWND,
     pl_seek: HWND,
     pl_play_pause: HWND,
+    pl_favorite: HWND,
+    pl_autoplay: HWND,
     pl_vol: HWND,
     pl_rate: HWND,
     pl_device: HWND,
@@ -347,10 +364,21 @@ struct MainUi {
     pl_flags: HWND,
 
     // History tab
+    hist_filter: HWND,
     hist_list: HWND,
+    hist_filtered_indices: RefCell<Vec<usize>>,
 
-    // Favorites tab
+    // Favorites & Playlists tab
+    fav_pl_combo: HWND,
     fav_list: HWND,
+
+    // Runtime guards & trackers (UI thread only)
+    clipboard_prompt_open: Cell<bool>,
+    url_refresh_in_flight: Cell<bool>,
+    url_check_tick: Cell<u32>,
+    listening_half_secs: Cell<u32>,
+    update_last_milestone: Cell<u8>,
+    last_window_title: RefCell<String>,
 
     // Lyrics tab
     lyr_title: HWND,
@@ -461,18 +489,20 @@ pub fn run_app() -> Result<(), String> {
         RegisterClassW(&wc);
     }
     ensure_tab_panel_class();
+    ensure_video_window_class();
 
     let title = format!("{} v{} - {}", APP_NAME, APP_VERSION, APP_AUTHOR);
     let title_w = wide(&title);
     let (w, h) = (settings.window_size[0].max(780), settings.window_size[1].max(560));
+    let (x, y) = clamp_window_position(settings.window_position);
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            100,
-            80,
+            x,
+            y,
             w,
             h,
             None,
@@ -562,6 +592,48 @@ pub fn run_app() -> Result<(), String> {
                 let _ = SetWindowPos(first_panel, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
                 let _ = InvalidateRect(first_panel, None, true);
                 let _ = UpdateWindow(first_panel);
+            }
+        }
+        if !ui_rc.yt_query.0.is_null() {
+            unsafe {
+                let _ = SetFocus(ui_rc.yt_query);
+            }
+        }
+
+        // First-launch onboarding wizard
+        let needs_onboarding = !state.lock().unwrap().settings.first_launch_completed;
+        if needs_onboarding {
+            show_onboarding_dialog(hwnd, font, state.clone());
+            ui_rc.sync_settings_to_ui();
+        }
+
+        // Post-update What's New check
+        let upgraded_from = {
+            let mut st = state.lock().unwrap();
+            let prev = st.settings.last_run_version.clone();
+            if prev != APP_VERSION {
+                st.settings.last_run_version = APP_VERSION.to_string();
+                save_settings(&st.settings);
+                if !prev.is_empty()
+                    && prev != "0.0.0"
+                    && updater::is_newer_version(APP_VERSION, &prev)
+                {
+                    Some(prev)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(prev_ver) = upgraded_from {
+            let msg = format!(
+                "Tunevia has been updated from v{} to v{}.\n\nWould you like to view What's New / Changelog?",
+                prev_ver, APP_VERSION
+            );
+            nvda::speak(&format!("Tunevia updated to version {}", APP_VERSION));
+            if ask_yes_no(hwnd, &t("What's New"), &msg) {
+                ui_rc.handle_command(CMD_SHOW_CHANGELOG);
             }
         }
         if !ui_rc.yt_query.0.is_null() {
@@ -727,6 +799,22 @@ fn build_menus(hwnd: HWND) {
 }
 
 const TAB_PANEL_CLASS: &str = "TuneviaTabPanel";
+const VIDEO_WINDOW_CLASS: &str = "TuneviaVideoWindow";
+
+fn clamp_window_position(pos: [i32; 2]) -> (i32, i32) {
+    if pos[0] == -1 && pos[1] == -1 {
+        return (100, 80);
+    }
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(800);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(600);
+        let max_x = (vx + vw - 200).max(vx);
+        let max_y = (vy + vh - 120).max(vy);
+        (pos[0].clamp(vx, max_x), pos[1].clamp(vy, max_y))
+    }
+}
 
 fn ensure_tab_panel_class() {
     let cls = wide(TAB_PANEL_CLASS);
@@ -743,6 +831,76 @@ fn ensure_tab_panel_class() {
         };
         let _ = RegisterClassW(&wc);
     }
+}
+
+fn ensure_video_window_class() {
+    let cls = wide(VIDEO_WINDOW_CLASS);
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(video_wnd_proc),
+            hInstance: hinst.into(),
+            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH(std::ptr::null_mut()),
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    }
+}
+
+unsafe extern "system" fn video_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_KEYDOWN => {
+            if let Some(ui) = current_ui() {
+                let vk = wparam.0;
+                if vk == VK_SPACE.0 as usize {
+                    ui.handle_command(CMD_PLAY_PAUSE);
+                    return LRESULT(0);
+                } else if vk == VK_ESCAPE.0 as usize {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    return LRESULT(0);
+                } else if vk == VK_LEFT.0 as usize {
+                    ui.handle_command(CMD_REWIND);
+                    return LRESULT(0);
+                } else if vk == VK_RIGHT.0 as usize {
+                    ui.handle_command(CMD_FFWD);
+                    return LRESULT(0);
+                } else if vk == VK_UP.0 as usize {
+                    ui.handle_command(CMD_VOL_UP);
+                    return LRESULT(0);
+                } else if vk == VK_DOWN.0 as usize {
+                    ui.handle_command(CMD_VOL_DOWN);
+                    return LRESULT(0);
+                }
+            }
+        }
+        WM_CLOSE => {
+            if let Some(ui) = current_ui() {
+                ui.close_video_window(hwnd);
+            } else {
+                let _ = DestroyWindow(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            if let Some(ui) = current_ui() {
+                if ui.video_hwnd.get() == Some(hwnd) {
+                    ui.video_hwnd.set(None);
+                }
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 unsafe extern "system" fn panel_wnd_proc(
@@ -813,6 +971,29 @@ unsafe extern "system" fn track_listbox_subclass_proc(
                 }
             }
         }
+        WM_KEYDOWN if wparam.0 == VK_DELETE.0 as usize => {
+            let id = GetDlgCtrlID(hwnd) as isize;
+            if let Some(ui) = current_ui() {
+                if id == IDC_FAV_LIST {
+                    ui.handle_control_click(IDC_FAV_REMOVE, 0);
+                    return LRESULT(0);
+                } else if id == IDC_HIST_LIST {
+                    ui.handle_control_click(IDC_HIST_REMOVE, 0);
+                    return LRESULT(0);
+                }
+            }
+        }
+        WM_KEYDOWN if wparam.0 == b'C' as usize => {
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+            if ctrl && !alt {
+                if let Some(ui) = current_ui() {
+                    if ui.copy_selected_track_link(hwnd) {
+                        return LRESULT(0);
+                    }
+                }
+            }
+        }
         _ => {}
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
@@ -847,6 +1028,15 @@ unsafe extern "system" fn enter_action_subclass_proc(
                     _ => {}
                 }
                 return LRESULT(0);
+            }
+        }
+        WM_KEYDOWN if uid == 1 && wparam.0 == VK_DOWN.0 as usize => {
+            if let Some(ui) = current_ui() {
+                let has_suggestions = !ui.state.lock().unwrap().search_suggestions.is_empty();
+                if has_suggestions {
+                    ui.open_suggestions_picker();
+                    return LRESULT(0);
+                }
             }
         }
         _ => {}
@@ -985,6 +1175,7 @@ fn build_ui(
     let mut yt_results = HWND::default();
     let mut yt_related = HWND::default();
     let mut yt_status = HWND::default();
+    let mut yt_suggest_btn = HWND::default();
 
     let mut disc_list = HWND::default();
     let mut disc_status = HWND::default();
@@ -996,13 +1187,17 @@ fn build_ui(
     let mut pl_time = HWND::default();
     let mut pl_seek = HWND::default();
     let mut pl_play_pause = HWND::default();
+    let mut pl_favorite = HWND::default();
+    let mut pl_autoplay = HWND::default();
     let mut pl_vol = HWND::default();
     let mut pl_rate = HWND::default();
     let mut pl_device = HWND::default();
     let mut pl_audio_track = HWND::default();
     let mut pl_flags = HWND::default();
 
+    let mut hist_filter = HWND::default();
     let mut hist_list = HWND::default();
+    let mut fav_pl_combo = HWND::default();
     let mut fav_list = HWND::default();
     let mut lyr_title = HWND::default();
     let mut lyr_artist = HWND::default();
@@ -1078,6 +1273,7 @@ fn build_ui(
                 subclass_track_listbox(yt_related);
                 create_control("BUTTON", &t("Open YouTube Downloader"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 508, 195, 28, p, IDC_YT_DOWNLOADER_BTN, font);
                 create_control("BUTTON", &t("Search History"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 211, 508, 145, 28, p, IDC_YT_HISTORY_BTN, font);
+                yt_suggest_btn = create_control("BUTTON", &t("Suggestions"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 364, 508, 175, 28, p, IDC_YT_SUGGEST_BTN, font);
             }
             "discovery" => {
                 create_control("BUTTON", &t("Load Top Charts"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 10, 150, 30, p, IDC_DISC_CHARTS_BTN, font);
@@ -1103,24 +1299,28 @@ fn build_ui(
                 trackbar_setup(pl_seek, 0, 1000, 0);
 
                 pl_play_pause = create_control("BUTTON", &t("Play / Pause"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 122, 110, 32, p, IDC_PL_PLAY_PAUSE, font);
-                create_control("BUTTON", &t("Stop"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 130, 122, 80, 32, p, IDC_PL_STOP, font);
-                create_control("BUTTON", &t("Rewind"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 218, 122, 85, 32, p, IDC_PL_REWIND, font);
-                create_control("BUTTON", &t("Forward"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 311, 122, 85, 32, p, IDC_PL_FFWD, font);
-                create_control("BUTTON", &t("Previous"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 404, 122, 85, 32, p, IDC_PL_PREV, font);
-                create_control("BUTTON", &t("Next"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 497, 122, 85, 32, p, IDC_PL_NEXT, font);
+                create_control("BUTTON", &t("Stop"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 130, 122, 75, 32, p, IDC_PL_STOP, font);
+                create_control("BUTTON", &t("Rewind"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 213, 122, 80, 32, p, IDC_PL_REWIND, font);
+                create_control("BUTTON", &t("Forward"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 301, 122, 80, 32, p, IDC_PL_FFWD, font);
+                create_control("BUTTON", &t("Previous"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 389, 122, 85, 32, p, IDC_PL_PREV, font);
+                create_control("BUTTON", &t("Next"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 482, 122, 75, 32, p, IDC_PL_NEXT, font);
+                pl_favorite = create_control("BUTTON", &t("Favorite"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 565, 122, 105, 32, p, IDC_PL_FAVORITE, font);
+                create_control("BUTTON", &t("Share"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 678, 122, 85, 32, p, IDC_PL_SHARE, font);
 
                 create_control("STATIC", &t("Volume (0-100%):"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 172, 130, 22, p, 0, font);
-                pl_vol = create_control("msctls_trackbar32", "Volume", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 148, 168, 280, 28, p, IDC_PL_VOL, font);
+                pl_vol = create_control("msctls_trackbar32", "Volume", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 148, 168, 250, 28, p, IDC_PL_VOL, font);
                 trackbar_setup(pl_vol, 0, 100, settings.volume);
 
-                create_control("STATIC", &t("Speed:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 450, 172, 60, 22, p, 0, font);
-                pl_rate = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 515, 168, 100, 180, p, IDC_PL_RATE, font);
+                create_control("STATIC", &t("Speed:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 410, 172, 55, 22, p, 0, font);
+                pl_rate = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 470, 168, 95, 180, p, IDC_PL_RATE, font);
                 for (i, (label, val)) in PLAYBACK_RATE_OPTIONS.iter().enumerate() {
                     combobox_add(pl_rate, label);
                     if (*val - settings.playback_rate).abs() < 0.05 {
                         combobox_set_sel(pl_rate, i);
                     }
                 }
+                pl_autoplay = create_control("BUTTON", &t("Autoplay Next Track"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 580, 170, 225, 24, p, IDC_PL_AUTOPLAY, font);
+                checkbox_set(pl_autoplay, settings.autoplay_enabled);
 
                 create_control("STATIC", &t("Audio Output Device:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 214, 150, 22, p, 0, font);
                 pl_device = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 168, 210, 447, 180, p, IDC_PL_DEVICE, font);
@@ -1145,22 +1345,32 @@ fn build_ui(
                 pl_flags = create_control("STATIC", "", WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 376, 810, 64, p, 0, font);
             }
             "history" => {
-                create_control("STATIC", &t("Playback History:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 220, 22, p, 0, font);
+                create_control("STATIC", &t("Filter History:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 9, 100, 22, p, 0, font);
+                hist_filter = create_control("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 112, 6, 360, 24, p, IDC_HIST_FILTER, font);
                 hist_list = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 36, 822, 445, p, IDC_HIST_LIST, font);
                 subclass_track_listbox(hist_list);
-                create_control("BUTTON", &t("Replay Selected"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 492, 130, 30, p, IDC_HIST_PLAY, font);
-                create_control("BUTTON", &t("Copy Link"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 148, 492, 110, 30, p, IDC_HIST_COPY, font);
-                create_control("BUTTON", &t("Clear History"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 268, 492, 120, 30, p, IDC_HIST_CLEAR, font);
+                create_control("BUTTON", &t("Replay Selected"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 492, 125, 30, p, IDC_HIST_PLAY, font);
+                create_control("BUTTON", &t("Remove Selected"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 141, 492, 135, 30, p, IDC_HIST_REMOVE, font);
+                create_control("BUTTON", &t("Copy Link"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 284, 492, 100, 30, p, IDC_HIST_COPY, font);
+                create_control("BUTTON", &t("Export M3U/PLS"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 392, 492, 130, 30, p, IDC_HIST_EXPORT, font);
+                create_control("BUTTON", &t("Clear History"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 530, 492, 120, 30, p, IDC_HIST_CLEAR, font);
             }
             "favorites" => {
-                create_control("STATIC", &t("Favorites & Playlists:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 260, 22, p, 0, font);
-                fav_list = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 36, 822, 445, p, IDC_FAV_LIST, font);
+                create_control("STATIC", &t("Collection:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 9, 80, 22, p, 0, font);
+                fav_pl_combo = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 92, 5, 255, 220, p, IDC_FAV_PL_COMBO, font);
+                create_control("BUTTON", &t("New Playlist"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 355, 5, 110, 26, p, IDC_FAV_NEW_PL, font);
+                create_control("BUTTON", &t("Rename Playlist"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 473, 5, 120, 26, p, IDC_FAV_RENAME_PL, font);
+                create_control("BUTTON", &t("Delete Playlist"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 601, 5, 120, 26, p, IDC_FAV_DELETE_PL, font);
+
+                fav_list = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 38, 822, 443, p, IDC_FAV_LIST, font);
                 subclass_track_listbox(fav_list);
-                create_control("BUTTON", &t("Play Selected"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 492, 120, 30, p, IDC_FAV_PLAY, font);
-                create_control("BUTTON", &t("Remove"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 136, 492, 95, 30, p, IDC_FAV_REMOVE, font);
-                create_control("BUTTON", &t("New Playlist"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 239, 492, 120, 30, p, IDC_FAV_NEW_PL, font);
-                create_control("BUTTON", &t("Import M3U/PLS"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 367, 492, 130, 30, p, IDC_FAV_IMPORT_M3U, font);
-                create_control("BUTTON", &t("Export M3U/PLS"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 505, 492, 130, 30, p, IDC_FAV_EXPORT_M3U, font);
+                create_control("BUTTON", &t("Play Selected"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 492, 110, 30, p, IDC_FAV_PLAY, font);
+                create_control("BUTTON", &t("Play All"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 124, 492, 82, 30, p, IDC_FAV_PLAY_ALL, font);
+                create_control("BUTTON", &t("Move Up"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 212, 492, 82, 30, p, IDC_FAV_MOVE_UP, font);
+                create_control("BUTTON", &t("Move Down"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 300, 492, 95, 30, p, IDC_FAV_MOVE_DOWN, font);
+                create_control("BUTTON", &t("Remove"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 401, 492, 82, 30, p, IDC_FAV_REMOVE, font);
+                create_control("BUTTON", &t("Import M3U/PLS"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 489, 492, 125, 30, p, IDC_FAV_IMPORT_M3U, font);
+                create_control("BUTTON", &t("Export M3U/PLS"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 620, 492, 125, 30, p, IDC_FAV_EXPORT_M3U, font);
             }
             "lyrics" => {
                 create_control("STATIC", &t("Song Title:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 12, 85, 22, p, 0, font);
@@ -1402,35 +1612,43 @@ fn build_ui(
                 set_sfx_vol = create_control("msctls_trackbar32", "Sound Effects Volume", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 224, 48, 250, 28, pg4, IDC_SET_SFX_VOL, font);
                 trackbar_setup(set_sfx_vol, 0, 100, settings.sound_effects_volume);
                 create_control("BUTTON", &t("Test Sound Effect"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 94, 170, 30, pg4, IDC_SET_SFX_TEST, font);
+                create_control("BUTTON", &t("Per-Event Sound Settings..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 188, 94, 225, 30, pg4, IDC_SET_SFX_EVENTS, font);
                 set_pages.push(pg4);
                 set_page_first_ctrl.push(set_sfx);
 
                 // Page 5: Features & Tabs
                 let pg5 = make_sub_panel(p, font, false, 218, 8, 616, 514);
-                create_control("STATIC", &t("Enable or disable optional modules (tab changes apply on restart):"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 560, 22, pg5, 0, font);
-                for (i, &(feat_id, label)) in SETTINGS_FEATURE_ITEMS.iter().enumerate() {
-                    let col = (i % 2) as i32;
-                    let row = (i / 2) as i32;
-                    let x = 8 + col * 285;
-                    let y = 38 + row * 32;
+                let preset_rec = create_control("BUTTON", &t("Recommended"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 6, 125, 26, pg5, IDC_SET_PRESET_REC, font);
+                create_control("BUTTON", &t("Music Player"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 139, 6, 115, 26, pg5, IDC_SET_PRESET_MUSIC, font);
+                create_control("BUTTON", &t("Music + Discovery"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 260, 6, 145, 26, pg5, IDC_SET_PRESET_DISC, font);
+                create_control("BUTTON", &t("Power User"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 411, 6, 105, 26, pg5, IDC_SET_PRESET_POWER, font);
+                create_control("BUTTON", &t("Manage Tabs..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 38, 135, 26, pg5, IDC_SET_MANAGE_TABS, font);
+                create_control("STATIC", &t("Tab changes apply on restart. Core modules stay enabled."), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 152, 42, 456, 20, pg5, 0, font);
+                let mut feat_idx = 0usize;
+                for def in features::FEATURE_REGISTRY.iter().filter(|f| !f.is_core) {
+                    let col = (feat_idx % 2) as i32;
+                    let row = (feat_idx / 2) as i32;
+                    let x = 8 + col * 296;
+                    let y = 70 + row * 26;
                     let cb = create_control(
                         "BUTTON",
-                        &t(label),
+                        &t(def.name),
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
                         WINDOW_EX_STYLE(0),
                         x,
                         y,
-                        275,
-                        24,
+                        288,
+                        22,
                         pg5,
-                        IDC_SET_FEAT_BASE + i as isize,
+                        IDC_SET_FEAT_BASE + feat_idx as isize,
                         font,
                     );
-                    checkbox_set(cb, features::is_feature_enabled(&settings, feat_id));
-                    set_feat_checks.push((feat_id, cb));
+                    checkbox_set(cb, features::is_feature_enabled(&settings, def.id));
+                    set_feat_checks.push((def.id, cb));
+                    feat_idx += 1;
                 }
                 set_pages.push(pg5);
-                set_page_first_ctrl.push(set_feat_checks.first().map(|(_, h)| *h).unwrap_or(pg5));
+                set_page_first_ctrl.push(preset_rec);
 
                 // Page 6: Downloader & Cookies
                 let pg6 = make_sub_panel(p, font, false, 218, 8, 616, 514);
@@ -1447,8 +1665,16 @@ fn build_ui(
                     }
                 }
 
+                let initial_cookies_display = if !settings.cookies_file_path.trim().is_empty() {
+                    settings.cookies_file_path.clone()
+                } else {
+                    settings
+                        .effective_cookies_path()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                };
                 create_control("STATIC", &t("Cookies File Path (cookies.txt):"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 116, 260, 22, pg6, 0, font);
-                set_cookies_path = create_control("EDIT", &settings.cookies_file_path, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 8, 140, 390, 26, pg6, IDC_SET_COOKIES_PATH, font);
+                set_cookies_path = create_control("EDIT", &initial_cookies_display, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 8, 140, 390, 26, pg6, IDC_SET_COOKIES_PATH, font);
                 create_control("BUTTON", &t("Browse..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 406, 139, 85, 28, pg6, IDC_SET_COOKIES_BROWSE, font);
                 create_control("BUTTON", &t("Clear"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 498, 139, 83, 28, pg6, IDC_SET_COOKIES_CLEAR, font);
 
@@ -1510,21 +1736,35 @@ fn build_ui(
         yt_results,
         yt_related,
         yt_status,
+        yt_suggest_btn,
         disc_list,
         disc_status,
+        discovery_loaded: Cell::new(false),
         radar_list,
         radar_status,
+        radar_loaded: Cell::new(false),
         pl_title,
         pl_time,
         pl_seek,
         pl_play_pause,
+        pl_favorite,
+        pl_autoplay,
         pl_vol,
         pl_rate,
         pl_device,
         pl_audio_track,
         pl_flags,
+        hist_filter,
         hist_list,
+        hist_filtered_indices: RefCell::new(Vec::new()),
+        fav_pl_combo,
         fav_list,
+        clipboard_prompt_open: Cell::new(false),
+        url_refresh_in_flight: Cell::new(false),
+        url_check_tick: Cell::new(0),
+        listening_half_secs: Cell::new(0),
+        update_last_milestone: Cell::new(0),
+        last_window_title: RefCell::new(String::new()),
         lyr_title,
         lyr_artist,
         lyr_no_artist,
@@ -1577,9 +1817,11 @@ fn build_ui(
     };
 
     ui.refresh_history_list();
+    ui.refresh_playlist_selector();
     ui.refresh_favorites_list();
     ui.refresh_stats_text();
     ui.refresh_player_flags();
+    ui.refresh_favorite_button();
     ui
 }
 
@@ -1734,9 +1976,19 @@ impl MainUi {
             } else if key == "history" {
                 self.refresh_history_list();
             } else if key == "favorites" {
+                self.refresh_playlist_selector();
                 self.refresh_favorites_list();
             } else if key == "settings" {
                 self.sync_settings_to_ui();
+            } else if key == "discovery" && !self.discovery_loaded.get() {
+                self.discovery_loaded.set(true);
+                self.load_discovery_combined();
+            } else if key == "radar" && !self.radar_loaded.get() {
+                let has_history = !self.state.lock().unwrap().settings.play_history.is_empty();
+                if has_history {
+                    self.radar_loaded.set(true);
+                    self.refresh_radar();
+                }
             }
             if move_focus {
                 let target = self.primary_control_for_tab(key);
@@ -1831,6 +2083,7 @@ impl MainUi {
             combobox_set_sel(self.set_playback_rate, i);
         }
         checkbox_set(self.set_autoplay, s.autoplay_enabled);
+        checkbox_set(self.pl_autoplay, s.autoplay_enabled);
         checkbox_set(self.set_auto_lyrics, s.auto_fetch_lyrics);
         checkbox_set(self.lyr_auto_fetch, s.auto_fetch_lyrics);
         checkbox_set(self.set_remember_pos, s.remember_playback_position);
@@ -1867,7 +2120,392 @@ impl MainUi {
         if let Some(i) = fmts.iter().position(|&f| f == s.download_audio_format) {
             combobox_set_sel(self.set_dl_fmt, i);
         }
-        set_text(self.set_cookies_path, &s.cookies_file_path);
+        let cookies_display = if !s.cookies_file_path.trim().is_empty() {
+            s.cookies_file_path.clone()
+        } else {
+            s.effective_cookies_path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        set_text(self.set_cookies_path, &cookies_display);
+    }
+
+    fn update_window_title(&self) {
+        let desired = {
+            let st = self.state.lock().unwrap();
+            if let Some(track) = &st.current_track {
+                let pstate = st
+                    .vlc
+                    .as_ref()
+                    .map(|v| v.state())
+                    .unwrap_or(PlayerState::NothingSpecial);
+                match pstate {
+                    PlayerState::Playing | PlayerState::Buffering | PlayerState::Opening => {
+                        format!("{} - [Playing] {}", APP_NAME, track.title)
+                    }
+                    PlayerState::Paused => {
+                        format!("{} - [Paused] {}", APP_NAME, track.title)
+                    }
+                    _ => format!("{} v{} - {}", APP_NAME, APP_VERSION, APP_AUTHOR),
+                }
+            } else {
+                format!("{} v{} - {}", APP_NAME, APP_VERSION, APP_AUTHOR)
+            }
+        };
+        let changed = {
+            let mut last = self.last_window_title.borrow_mut();
+            if *last != desired {
+                *last = desired.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            set_text(self.hwnd, &desired);
+        }
+    }
+
+    fn refresh_favorite_button(&self) {
+        if self.pl_favorite.0.is_null() {
+            return;
+        }
+        let is_fav = {
+            let st = self.state.lock().unwrap();
+            st.current_track
+                .as_ref()
+                .map(|cur| st.settings.favorites.iter().any(|f| f.url == cur.url))
+                .unwrap_or(false)
+        };
+        set_text(
+            self.pl_favorite,
+            if is_fav { &t("Favorited") } else { &t("Favorite") },
+        );
+    }
+
+    fn close_video_window(&self, vhwnd: HWND) {
+        let was_active = self.video_hwnd.get() == Some(vhwnd);
+        if was_active {
+            self.video_hwnd.set(None);
+        }
+        let resume_info = {
+            let mut st = self.state.lock().unwrap();
+            let pos_ms = st
+                .vlc
+                .as_ref()
+                .map(|v| v.get_time_ms())
+                .filter(|&p| p > 0)
+                .unwrap_or(st.last_known_pos_ms)
+                .max(0);
+            if let Some(vlc) = &st.vlc {
+                vlc.set_hwnd(std::ptr::null_mut());
+            }
+            if was_active {
+                if let Some(tr) = st.current_track.clone() {
+                    if !st.is_local_track {
+                        st.settings.playback_positions.insert(tr.url.clone(), pos_ms);
+                    }
+                    Some((tr, pos_ms, st.is_local_track))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        unsafe {
+            if IsWindow(vhwnd).as_bool() {
+                let _ = DestroyWindow(vhwnd);
+            }
+        }
+        if let Some((track, pos_ms, is_local)) = resume_info {
+            if is_local {
+                let mut st = self.state.lock().unwrap();
+                let lossless = st.settings.lossless_mode;
+                let use_dsp = !lossless;
+                if let Some(vlc) = st.vlc.as_mut() {
+                    if vlc.load_and_play(&track.url, true, use_dsp, lossless, false).is_ok()
+                        && pos_ms > 0
+                    {
+                        vlc.set_time_ms(pos_ms);
+                    }
+                }
+            } else {
+                let (cookies, prefer_hi, preferred_lang) = {
+                    let st = self.state.lock().unwrap();
+                    (
+                        st.settings.effective_cookies_path(),
+                        st.settings.prefer_high_bitrate_audio,
+                        st.settings.preferred_audio_language.clone(),
+                    )
+                };
+                self.url_refresh_in_flight.set(true);
+                let tx = self.tx.clone();
+                let hwnd_raw = self.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    match ytdlp::resolve_stream_with_lang(
+                        &track.url,
+                        cookies.as_deref(),
+                        prefer_hi,
+                        false,
+                        &preferred_lang,
+                    ) {
+                        Ok(resolved) => {
+                            Self::post_event_from_bg(
+                                hwnd_raw,
+                                &tx,
+                                UiEvent::StreamResolved {
+                                    track,
+                                    stream_url: resolved.stream_url,
+                                    chapters: resolved.chapters,
+                                    audio_tracks: resolved.audio_tracks,
+                                    active_audio_track_id: resolved.active_audio_track_id,
+                                    user_agent: resolved.user_agent,
+                                    video_mode: false,
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError(e));
+                        }
+                    }
+                });
+            }
+            self.set_status(&t("Video window closed. Switched back to audio."));
+            nvda::speak(&t("Video window closed. Switched back to audio."));
+        }
+    }
+
+    fn trigger_suggestions_debounce(&self) {
+        let enabled = {
+            let st = self.state.lock().unwrap();
+            st.settings.enable_search_suggestions
+                && features::is_feature_enabled(&st.settings, features::FEATURE_SEARCH_SUGGESTIONS)
+        };
+        if !enabled {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_SUGGESTIONS_ID);
+            SetTimer(self.hwnd, TIMER_SUGGESTIONS_ID, 300, None);
+        }
+    }
+
+    fn fetch_suggestions_now(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_SUGGESTIONS_ID);
+        }
+        let q = get_text(self.yt_query).trim().to_string();
+        if q.len() < 2 || is_youtube_url(&q) || q.starts_with('@') {
+            self.state.lock().unwrap().search_suggestions.clear();
+            if !self.yt_suggest_btn.0.is_null() {
+                set_text(self.yt_suggest_btn, &t("Suggestions"));
+            }
+            return;
+        }
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let list = innertube::search_suggestions(&q);
+            Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::SuggestionsDone(list));
+        });
+    }
+
+    fn open_suggestions_picker(&self) {
+        let suggestions = self.state.lock().unwrap().search_suggestions.clone();
+        if suggestions.is_empty() {
+            let q = get_text(self.yt_query).trim().to_string();
+            if q.len() >= 2 && !is_youtube_url(&q) {
+                self.fetch_suggestions_now();
+                nvda::speak(&t("Fetching search suggestions..."));
+            } else {
+                nvda::speak(&t("No search suggestions available."));
+            }
+            return;
+        }
+        if let Some(sel) = show_list_picker(
+            self.hwnd,
+            self.font,
+            &t("Search Suggestions"),
+            &t("Select a suggestion to search:"),
+            &suggestions,
+        ) {
+            if let Some(chosen) = suggestions.get(sel) {
+                set_text(self.yt_query, chosen);
+                self.start_search(false);
+            }
+        }
+    }
+
+    fn load_discovery_combined(&self) {
+        set_text(self.disc_status, &t("Loading Discovery charts and new releases..."));
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let mut merged = innertube::fetch_playlist_items(DISCOVERY_CHARTS_URL).unwrap_or_default();
+            let mut seen: HashSet<String> = merged.iter().map(|t| t.url.clone()).collect();
+            for item in innertube::fetch_playlist_items(DISCOVERY_NEW_RELEASES_URL).unwrap_or_default() {
+                if seen.insert(item.url.clone()) {
+                    merged.push(item);
+                }
+            }
+            Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::DiscoveryDone(merged));
+        });
+    }
+
+    fn refresh_radar(&self) {
+        let (seeds, played_urls, played_ids) = {
+            let st = self.state.lock().unwrap();
+            let history = &st.settings.play_history;
+            let mut played_urls = HashSet::new();
+            let mut played_ids = HashSet::new();
+            for item in history {
+                if !item.url.is_empty() {
+                    played_urls.insert(item.url.clone());
+                }
+                if let Some(vid) = get_youtube_video_id(&item.url) {
+                    played_ids.insert(vid);
+                }
+            }
+            let mut seeds: Vec<String> = Vec::new();
+            let mut seen_artists: HashSet<String> = HashSet::new();
+            for item in history.iter().rev().take(20) {
+                if let Some(vid) = get_youtube_video_id(&item.url) {
+                    let artist_key = item.uploader.trim().to_ascii_lowercase();
+                    if (artist_key.is_empty() || seen_artists.insert(artist_key))
+                        && !seeds.contains(&vid)
+                    {
+                        seeds.push(vid);
+                        if seeds.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if seeds.is_empty() {
+                for item in history.iter().rev().take(20) {
+                    if let Some(vid) = get_youtube_video_id(&item.url) {
+                        if !seeds.contains(&vid) {
+                            seeds.push(vid);
+                            if seeds.len() >= 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            (seeds, played_urls, played_ids)
+        };
+        if seeds.is_empty() {
+            set_text(
+                self.radar_status,
+                &t("Play at least one YouTube track first to build Radar recommendations."),
+            );
+            return;
+        }
+        set_text(self.radar_status, &t("Refreshing Radar recommendations..."));
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let mut merged: Vec<TrackItem> = Vec::new();
+            let mut seen_new: HashSet<String> = HashSet::new();
+            for vid in seeds {
+                if let Ok(items) = innertube::fetch_related(&vid) {
+                    for it in items {
+                        let it_vid = get_youtube_video_id(&it.url).unwrap_or_default();
+                        if played_urls.contains(&it.url)
+                            || (!it_vid.is_empty() && played_ids.contains(&it_vid))
+                        {
+                            continue;
+                        }
+                        let dedup_key = if !it_vid.is_empty() { it_vid } else { it.url.clone() };
+                        if seen_new.insert(dedup_key) {
+                            merged.push(it);
+                        }
+                    }
+                }
+            }
+            Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::RadarDone(merged));
+        });
+    }
+
+    fn copy_selected_track_link(&self, src: HWND) -> bool {
+        if !self.is_track_listbox(src) {
+            return false;
+        }
+        let Some(idx) = listbox_get_sel(src) else {
+            return false;
+        };
+        let Some(track) = self.resolve_track_for_listbox(src, idx) else {
+            return false;
+        };
+        if copy_text_to_clipboard(&track.url) {
+            nvda::speak(&t("Link copied to clipboard"));
+            return true;
+        }
+        false
+    }
+
+    fn is_playlist_url(query: &str) -> bool {
+        let low = query.trim().to_ascii_lowercase();
+        is_youtube_url(query) && (low.contains("/playlist") || low.contains("list="))
+    }
+
+    fn is_channel_query(query: &str) -> bool {
+        let q = query.trim();
+        if q.starts_with('@') && q.len() > 1 && !q.contains(' ') {
+            return true;
+        }
+        if q.starts_with("UC")
+            && q.len() == 24
+            && q.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return true;
+        }
+        if is_youtube_url(q) {
+            let low = q.to_ascii_lowercase();
+            return low.contains("/@")
+                || low.contains("/channel/")
+                || low.contains("/c/")
+                || low.contains("/user/");
+        }
+        false
+    }
+
+    fn load_channel_videos(&self, channel_id: String, continuation: Option<String>, append: bool) {
+        if !append {
+            let mut st = self.state.lock().unwrap();
+            st.channel_active_id = Some(channel_id.clone());
+            st.channel_continuation = None;
+            st.search_continuation = None;
+        }
+        set_text(
+            self.yt_status,
+            if append {
+                &t("Loading more channel videos...")
+            } else {
+                &t("Loading channel videos...")
+            },
+        );
+        self.set_status(&t("Loading channel videos..."));
+        nvda::speak(&t("Loading channel videos"));
+
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            match innertube::fetch_channel_videos_paged(&channel_id, continuation.as_deref()) {
+                Ok((items, next_cont)) => Self::post_event_from_bg(
+                    hwnd_raw,
+                    &tx,
+                    UiEvent::ChannelDone {
+                        items,
+                        continuation: next_cont,
+                        append,
+                    },
+                ),
+                Err(e) => Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::SearchError(e)),
+            }
+        });
     }
 
     fn post_event_from_bg(hwnd_raw: isize, tx: &mpsc::Sender<UiEvent>, ev: UiEvent) {
@@ -1878,29 +2516,79 @@ impl MainUi {
     }
 
     fn start_search(&self, append: bool) {
+        if append {
+            let channel_page = {
+                let st = self.state.lock().unwrap();
+                match (&st.channel_active_id, &st.channel_continuation) {
+                    (Some(cid), Some(cont)) => Some((cid.clone(), cont.clone())),
+                    _ => None,
+                }
+            };
+            if let Some((cid, cont)) = channel_page {
+                self.load_channel_videos(cid, Some(cont), true);
+                return;
+            }
+        }
+
         let query = get_text(self.yt_query).trim().to_string();
         if query.is_empty() {
             show_error(self.hwnd, &t("Search"), &t("Please enter a search query or YouTube URL."));
             return;
         }
 
-        // Direct YouTube URL playback shortcut!
-        if !append && is_youtube_url(&query) {
-            let vid = get_youtube_video_id(&query).unwrap_or_default();
-            let track = TrackItem {
-                id: vid,
-                title: query.clone(),
-                uploader: "YouTube".to_string(),
-                url: query,
-                duration: 0,
-                duration_string: String::new(),
-                channel_id: String::new(),
-                channel_url: String::new(),
-                timestamp: String::new(),
-                source: "youtube".to_string(),
-            };
-            self.play_track(track, false);
-            return;
+        if !append {
+            // 1. Playlist URL detection (list= / /playlist)
+            if Self::is_playlist_url(&query) {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.channel_active_id = None;
+                    st.channel_continuation = None;
+                    st.search_continuation = None;
+                }
+                set_text(self.yt_status, &t("Loading YouTube playlist, please wait..."));
+                self.set_status(&t("Loading playlist..."));
+                nvda::speak(&t("Loading playlist"));
+                let tx = self.tx.clone();
+                let hwnd_raw = self.hwnd.0 as isize;
+                std::thread::spawn(move || match innertube::fetch_playlist_items(&query) {
+                    Ok(items) => Self::post_event_from_bg(
+                        hwnd_raw,
+                        &tx,
+                        UiEvent::SearchDone {
+                            items,
+                            continuation: None,
+                            append: false,
+                        },
+                    ),
+                    Err(err) => Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::SearchError(err)),
+                });
+                return;
+            }
+
+            // 2. Channel handle / UC... / channel URL detection
+            if Self::is_channel_query(&query) {
+                self.load_channel_videos(query, None, false);
+                return;
+            }
+
+            // 3. Direct single YouTube video URL playback shortcut
+            if is_youtube_url(&query) {
+                let vid = get_youtube_video_id(&query).unwrap_or_default();
+                let track = TrackItem {
+                    id: vid,
+                    title: query.clone(),
+                    uploader: "YouTube".to_string(),
+                    url: query,
+                    duration: 0,
+                    duration_string: String::new(),
+                    channel_id: String::new(),
+                    channel_url: String::new(),
+                    timestamp: String::new(),
+                    source: "youtube".to_string(),
+                };
+                self.play_track(track, false);
+                return;
+            }
         }
 
         let mode_idx = unsafe { SendMessageW(self.yt_mode, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
@@ -1919,6 +2607,8 @@ impl MainUi {
             let mut st = self.state.lock().unwrap();
             st.settings.search_mode = if use_ytmusic { "ytmusic".into() } else { "youtube".into() };
             if !append {
+                st.channel_active_id = None;
+                st.channel_continuation = None;
                 st.settings.youtube_search_history.retain(|h| h != &query);
                 st.settings.youtube_search_history.push(query.clone());
                 if st.settings.youtube_search_history.len() > MAX_YT_SEARCH_HISTORY_ITEMS {
@@ -1956,9 +2646,12 @@ impl MainUi {
         if track.timestamp.is_empty() {
             track.timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         }
+        self.url_refresh_in_flight.set(false);
         let (cookies, prefer_hi, auto_lyrics, enable_sb, preferred_lang) = {
             let mut st = self.state.lock().unwrap();
             st.current_track = Some(track.clone());
+            st.is_track_ended = false;
+            st.active_stream_raw_url = None;
             st.chapters.clear();
             st.sponsor_segments.clear();
             st.audio_tracks.clear();
@@ -1968,6 +2661,9 @@ impl MainUi {
             st.loop_b_ms = None;
             st.streamguard_retries = 0;
 
+            if !track.url.is_empty() {
+                *st.settings.play_counts.entry(track.url.clone()).or_insert(0) += 1;
+            }
             st.settings.play_history.retain(|h| h.url != track.url);
             st.settings.play_history.push(track.clone());
             save_settings(&st.settings);
@@ -1981,8 +2677,13 @@ impl MainUi {
             )
         };
 
+        if !self.pl_play_pause.0.is_null() {
+            set_text(self.pl_play_pause, &t("Play / Pause"));
+        }
+        self.refresh_favorite_button();
         self.refresh_history_list();
         self.refresh_audio_tracks_ui();
+        self.update_window_title();
 
         // Local file path playback
         if PathBuf::from(&track.url).is_file() {
@@ -1991,6 +2692,11 @@ impl MainUi {
                 st.is_local_track = true;
                 st.current_stream_url = Some(track.url.clone());
                 let lossless = st.settings.lossless_mode;
+                st.active_stream_source_label = if lossless {
+                    "Local Lossless File".to_string()
+                } else {
+                    "Local Audio File".to_string()
+                };
                 let use_dsp = !video_mode && !lossless;
                 if let Some(vlc) = st.vlc.as_mut() {
                     vlc.load_and_play(&track.url, true, use_dsp, lossless, video_mode)
@@ -2003,6 +2709,7 @@ impl MainUi {
                     set_text(self.pl_title, &format!("{} - {}", track.title, track.uploader));
                     self.set_status(&format!("Playing local file: {}", track.title));
                     nvda::speak(&format!("Playing {}", track.title));
+                    self.update_window_title();
                     if let Ok(st) = self.state.lock() {
                         sound_fx::play(&st.settings, "load_complete");
                     }
@@ -2231,6 +2938,7 @@ impl MainUi {
             if r.is_ok() {
                 st.active_audio_track_id = track.id.clone();
                 st.current_stream_url = Some(new_url);
+                st.active_stream_raw_url = Some(track.url.clone());
                 st.last_known_pos_ms = pos_ms;
             }
             r
@@ -2250,26 +2958,77 @@ impl MainUi {
         }
     }
 
-    fn play_next_in_queue(&self) {
+    fn play_next_in_queue(&self, auto_ended: bool) {
         let next = {
             let mut st = self.state.lock().unwrap();
             if st.settings.repeat_mode == REPEAT_MODE_ONE {
                 st.current_track.clone()
             } else if !st.queue.is_empty() {
-                if st.settings.shuffle_mode {
+                let chosen = if st.settings.shuffle_mode {
                     let idx = rand::thread_rng().gen_range(0..st.queue.len());
                     st.queue.remove(idx)
                 } else {
                     st.queue.pop_front()
+                };
+                if st.settings.repeat_mode == REPEAT_MODE_ALL {
+                    if let Some(cur) = st.current_track.clone() {
+                        st.queue.push_back(cur);
+                    }
                 }
+                chosen
             } else if st.radio_mode && !st.related_videos.is_empty() {
                 Some(st.related_videos.remove(0))
+            } else if st.settings.autoplay_enabled || st.settings.repeat_mode == REPEAT_MODE_ALL {
+                let cur_url = st.current_track.as_ref().map(|t| t.url.clone());
+                let from_results = if let Some(ref u) = cur_url {
+                    st.search_results
+                        .iter()
+                        .position(|t| &t.url == u)
+                        .and_then(|pos| {
+                            let len = st.search_results.len();
+                            if st.settings.shuffle_mode && len > 1 {
+                                let mut idx = rand::thread_rng().gen_range(0..len);
+                                if idx == pos {
+                                    idx = (pos + 1) % len;
+                                }
+                                st.search_results.get(idx).cloned()
+                            } else if pos + 1 < len {
+                                st.search_results.get(pos + 1).cloned()
+                            } else if st.settings.repeat_mode == REPEAT_MODE_ALL && len > 0 {
+                                st.search_results.first().cloned()
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    None
+                };
+                if from_results.is_some() {
+                    from_results
+                } else if st.settings.autoplay_enabled && !st.related_videos.is_empty() {
+                    Some(st.related_videos.remove(0))
+                } else if st.settings.repeat_mode == REPEAT_MODE_ALL {
+                    st.current_track.clone()
+                } else {
+                    None
+                }
             } else {
                 None
             }
         };
         if let Some(track) = next {
             self.play_track(track, false);
+        } else if auto_ended {
+            {
+                let mut st = self.state.lock().unwrap();
+                st.is_track_ended = true;
+            }
+            if !self.pl_play_pause.0.is_null() {
+                set_text(self.pl_play_pause, &t("Replay"));
+            }
+            self.update_window_title();
+            self.set_status(&t("Playback finished. Press Play / Pause to replay."));
+            nvda::speak(&t("Playback finished"));
         } else {
             nvda::speak(&t("Queue is empty"));
         }
@@ -2279,15 +3038,69 @@ impl MainUi {
         if self.hist_list.0.is_null() {
             return;
         }
+        let filter = if !self.hist_filter.0.is_null() {
+            get_text(self.hist_filter).trim().to_ascii_lowercase()
+        } else {
+            String::new()
+        };
         listbox_clear(self.hist_list);
-        let st = self.state.lock().unwrap();
-        if st.settings.play_history.is_empty() {
-            listbox_add(self.hist_list, &t("No playback history yet."));
+        let mut indices = Vec::new();
+        let rows: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            let mut out = Vec::new();
+            for (orig_idx, item) in st.settings.play_history.iter().enumerate().rev() {
+                if !filter.is_empty()
+                    && !item.title.to_ascii_lowercase().contains(&filter)
+                    && !item.uploader.to_ascii_lowercase().contains(&filter)
+                {
+                    continue;
+                }
+                indices.push(orig_idx);
+                out.push(format!("{} - {} ({})", item.title, item.uploader, item.timestamp));
+            }
+            out
+        };
+        *self.hist_filtered_indices.borrow_mut() = indices;
+        if rows.is_empty() {
+            listbox_add(
+                self.hist_list,
+                if filter.is_empty() {
+                    &t("No playback history yet.")
+                } else {
+                    &t("No matching history entries.")
+                },
+            );
             return;
         }
-        for item in st.settings.play_history.iter().rev() {
-            listbox_add(self.hist_list, &format!("{} - {} ({})", item.title, item.uploader, item.timestamp));
+        for row in &rows {
+            listbox_add(self.hist_list, row);
         }
+    }
+
+    fn refresh_playlist_selector(&self) {
+        if self.fav_pl_combo.0.is_null() {
+            return;
+        }
+        let (names, active_name) = {
+            let mut st = self.state.lock().unwrap();
+            let names = st.playlists.names();
+            if let Some(ref active) = st.active_playlist_name {
+                if !names.iter().any(|n| n == active) {
+                    st.active_playlist_name = None;
+                }
+            }
+            (names, st.active_playlist_name.clone())
+        };
+        combobox_clear(self.fav_pl_combo);
+        combobox_add(self.fav_pl_combo, &t("Favorites"));
+        let mut sel = 0usize;
+        for (i, name) in names.iter().enumerate() {
+            combobox_add(self.fav_pl_combo, name);
+            if active_name.as_deref() == Some(name.as_str()) {
+                sel = i + 1;
+            }
+        }
+        combobox_set_sel(self.fav_pl_combo, sel);
     }
 
     fn refresh_favorites_list(&self) {
@@ -2295,12 +3108,26 @@ impl MainUi {
             return;
         }
         listbox_clear(self.fav_list);
-        let st = self.state.lock().unwrap();
-        if st.settings.favorites.is_empty() {
-            listbox_add(self.fav_list, &t("No favorites saved yet."));
+        let (items, is_playlist) = {
+            let st = self.state.lock().unwrap();
+            if let Some(ref pl_name) = st.active_playlist_name {
+                (st.playlists.tracks(pl_name), true)
+            } else {
+                (st.settings.favorites.clone(), false)
+            }
+        };
+        if items.is_empty() {
+            listbox_add(
+                self.fav_list,
+                if is_playlist {
+                    &t("This playlist is empty. Right-click any track to add it.")
+                } else {
+                    &t("No favorites saved yet.")
+                },
+            );
             return;
         }
-        for item in &st.settings.favorites {
+        for item in &items {
             listbox_add(self.fav_list, &format!("{} - {}", item.title, item.uploader));
         }
     }
@@ -2313,17 +3140,106 @@ impl MainUi {
         let total = st.settings.play_history.len();
         let favs = st.settings.favorites.len();
         let pls = st.playlists.names().len();
-        let top = top_played_from_history(&st.settings.play_history, 10);
 
+        let total_secs = st.settings.total_listening_seconds;
+        let video_secs = st.settings.video_listening_seconds;
+        let fmt_hm = |secs: u64| -> String {
+            let h = secs / 3600;
+            let m = (secs % 3600) / 60;
+            let s = secs % 60;
+            if h > 0 {
+                format!("{}h {}m", h, m)
+            } else if m > 0 {
+                format!("{}m {}s", m, s)
+            } else {
+                format!("{}s", s)
+            }
+        };
+
+        // Build lookup map for track metadata from history and favorites.
+        let mut meta_by_url: HashMap<String, &TrackItem> = HashMap::new();
+        for item in &st.settings.favorites {
+            meta_by_url.insert(item.url.clone(), item);
+        }
+        for item in &st.settings.play_history {
+            meta_by_url.insert(item.url.clone(), item);
+        }
+
+        // Top Played Tracks using persisted play_counts (fallback to history counts).
+        let mut top_tracks: Vec<(String, String, usize)> = if !st.settings.play_counts.is_empty() {
+            let mut rows: Vec<(String, String, usize)> = st
+                .settings
+                .play_counts
+                .iter()
+                .filter(|(_, &c)| c > 0)
+                .map(|(url, &count)| {
+                    if let Some(tr) = meta_by_url.get(url) {
+                        (tr.title.clone(), tr.uploader.clone(), count)
+                    } else {
+                        (url.clone(), "Unknown Artist".to_string(), count)
+                    }
+                })
+                .collect();
+            rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            rows.truncate(10);
+            rows
+        } else {
+            top_played_from_history(&st.settings.play_history, 10)
+                .into_iter()
+                .map(|(tr, c)| (tr.title, tr.uploader, c))
+                .collect()
+        };
+
+        // Top 5 Artists aggregated across play_counts (or history fallback).
+        let mut artist_counts: HashMap<String, usize> = HashMap::new();
+        if !st.settings.play_counts.is_empty() {
+            for (url, &count) in &st.settings.play_counts {
+                if count == 0 {
+                    continue;
+                }
+                if let Some(tr) = meta_by_url.get(url) {
+                    let artist = tr.uploader.trim();
+                    if !artist.is_empty() {
+                        *artist_counts.entry(artist.to_string()).or_insert(0) += count;
+                    }
+                }
+            }
+        }
+        if artist_counts.is_empty() {
+            for tr in &st.settings.play_history {
+                let artist = tr.uploader.trim();
+                if !artist.is_empty() {
+                    *artist_counts.entry(artist.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut top_artists: Vec<(String, usize)> = artist_counts.into_iter().collect();
+        top_artists.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_artists.truncate(5);
+
+        let total_plays: usize = st.settings.play_counts.values().copied().sum::<usize>().max(total);
         let mut out = format!(
-            "Total tracks in history: {}\r\nSaved favorites: {}\r\nLocal playlists: {}\r\n\r\nTop Played Tracks:\r\n",
-            total, favs, pls
+            "Time Spent Listening: {}\r\nVideo Playback Time: {}\r\nTotal Plays Recorded: {}\r\nUnique Tracks in History: {}\r\nSaved Favorites: {}\r\nLocal Playlists: {}\r\n\r\nTop 5 Artists:\r\n",
+            fmt_hm(total_secs),
+            fmt_hm(video_secs),
+            total_plays,
+            total,
+            favs,
+            pls
         );
-        if top.is_empty() {
+        if top_artists.is_empty() {
+            out.push_str("No artist data yet.\r\n");
+        } else {
+            for (i, (artist, count)) in top_artists.iter().enumerate() {
+                out.push_str(&format!("{}. {} ({} plays)\r\n", i + 1, artist, count));
+            }
+        }
+        out.push_str("\r\nTop Played Tracks:\r\n");
+        if top_tracks.is_empty() {
             out.push_str("No listening data yet.\r\n");
         } else {
-            for (i, (track, count)) in top.iter().enumerate() {
-                out.push_str(&format!("{}. {} - {} ({} plays)\r\n", i + 1, track.title, track.uploader, count));
+            for (i, (title, artist, count)) in top_tracks.drain(..).enumerate() {
+                out.push_str(&format!("{}. {} - {} ({} plays)\r\n", i + 1, title, artist, count));
             }
         }
         set_text(self.stats_text, &out);
@@ -2373,18 +3289,32 @@ impl MainUi {
                 UiEvent::VlcReady(res) => match res {
                     Ok(vlc) => {
                         let devices = vlc.list_audio_devices();
-                        {
+                        let selected_idx = {
                             let mut st = self.state.lock().unwrap();
                             st.vlc = Some(vlc);
                             st.audio_devices = devices.clone();
                             st.sync_dsp_from_settings();
-                            if !st.settings.audio_output_device.is_empty() {
-                                let dev = st.settings.audio_output_device.clone();
-                                if let Some(v) = &st.vlc {
-                                    v.set_audio_device(&dev);
+                            let saved = st.settings.audio_output_device.clone();
+                            if !saved.is_empty() {
+                                if let Some(idx) = devices
+                                    .iter()
+                                    .position(|d| d.id == saved || d.description == saved)
+                                {
+                                    let dev = &devices[idx];
+                                    if let Some(v) = &st.vlc {
+                                        v.set_audio_device_with_name(&dev.id, &dev.description);
+                                    }
+                                    idx + 1
+                                } else {
+                                    if let Some(v) = &st.vlc {
+                                        v.set_audio_device_with_name(&saved, &saved);
+                                    }
+                                    0
                                 }
+                            } else {
+                                0
                             }
-                        }
+                        };
                         if !self.pl_device.0.is_null() {
                             unsafe {
                                 SendMessageW(self.pl_device, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
@@ -2392,7 +3322,7 @@ impl MainUi {
                                 for d in &devices {
                                     SendMessageW(self.pl_device, CB_ADDSTRING, WPARAM(0), LPARAM(wide(&d.description).as_ptr() as isize));
                                 }
-                                SendMessageW(self.pl_device, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+                                SendMessageW(self.pl_device, CB_SETCURSEL, WPARAM(selected_idx), LPARAM(0));
                             }
                         }
                         self.set_status(&t("Audio engine ready."));
@@ -2402,6 +3332,61 @@ impl MainUi {
                         self.set_status(&format!("Degraded mode: {}", e));
                     }
                 },
+                UiEvent::SuggestionsDone(list) => {
+                    let count = list.len();
+                    self.state.lock().unwrap().search_suggestions = list;
+                    if !self.yt_suggest_btn.0.is_null() {
+                        if count > 0 {
+                            set_text(
+                                self.yt_suggest_btn,
+                                &format!("{} ({})", t("Suggestions"), count),
+                            );
+                        } else {
+                            set_text(self.yt_suggest_btn, &t("Suggestions"));
+                        }
+                    }
+                }
+                UiEvent::ChannelDone { items, continuation, append } => {
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        if !append {
+                            st.search_results.clear();
+                            listbox_clear(self.yt_results);
+                        }
+                        for item in &items {
+                            listbox_add(
+                                self.yt_results,
+                                &format!(
+                                    "{} - {} [{}]",
+                                    item.title,
+                                    item.uploader,
+                                    if item.duration_string.is_empty() {
+                                        format_duration(Some(item.duration))
+                                    } else {
+                                        item.duration_string.clone()
+                                    }
+                                ),
+                            );
+                        }
+                        st.search_results.extend(items);
+                        st.channel_continuation = continuation;
+                    }
+                    let count = self.state.lock().unwrap().search_results.len();
+                    let msg = if count == 0 {
+                        t("No channel videos found.")
+                    } else {
+                        format!("Loaded {} channel videos.", count)
+                    };
+                    set_text(self.yt_status, &msg);
+                    self.set_status(&msg);
+                    nvda::speak(&msg);
+                    if count > 0 && !append {
+                        listbox_set_sel(self.yt_results, 0);
+                        unsafe {
+                            let _ = SetFocus(self.yt_results);
+                        }
+                    }
+                }
                 UiEvent::SearchDone { items, continuation, append } => {
                     {
                         let mut st = self.state.lock().unwrap();
@@ -2498,32 +3483,66 @@ impl MainUi {
                     user_agent,
                     video_mode,
                 } => {
+                    let is_silent_refresh = self.url_refresh_in_flight.get();
+                    if is_silent_refresh {
+                        self.url_refresh_in_flight.set(false);
+                    }
+                    let raw_url = audio_tracks
+                        .iter()
+                        .find(|tr| tr.id == active_audio_track_id && !tr.url.is_empty())
+                        .or_else(|| audio_tracks.iter().find(|tr| !tr.url.is_empty()))
+                        .map(|tr| tr.url.clone())
+                        .unwrap_or_else(|| stream_url.clone());
+                    let source_label = if video_mode {
+                        "YouTube Video".to_string()
+                    } else if stream_proxy::extract_token_from_proxy_url(&stream_url).is_some() {
+                        "YouTube Audio (Proxy)".to_string()
+                    } else {
+                        "YouTube Audio".to_string()
+                    };
                     let res = {
                         let mut st = self.state.lock().unwrap();
+                        let hot_swap_pos = if is_silent_refresh {
+                            st.vlc
+                                .as_ref()
+                                .map(|v| v.get_time_ms())
+                                .filter(|&p| p > 0)
+                                .or(Some(st.last_known_pos_ms))
+                                .filter(|&p| p > 0)
+                        } else {
+                            None
+                        };
                         st.current_track = Some(track.clone());
                         st.current_stream_url = Some(stream_url.clone());
+                        st.active_stream_raw_url = Some(raw_url);
+                        st.active_stream_source_label = source_label;
                         st.is_local_track = false;
+                        st.is_track_ended = false;
                         st.chapters = chapters;
                         st.audio_tracks = audio_tracks;
                         st.active_audio_track_id = active_audio_track_id;
                         st.current_stream_user_agent = user_agent;
                         let lossless = st.settings.lossless_mode;
                         let use_dsp = !video_mode && !lossless;
-                        let saved_pos = if st.settings.remember_playback_position {
-                            st.settings.playback_positions.get(&track.url).copied()
-                        } else {
-                            None
-                        };
+                        let saved_pos = hot_swap_pos.or_else(|| {
+                            if st.settings.remember_playback_position {
+                                st.settings.playback_positions.get(&track.url).copied()
+                            } else {
+                                None
+                            }
+                        });
                         if let Some(vlc) = st.vlc.as_mut() {
                             if video_mode {
                                 if let Some(vh) = self.video_hwnd.get() {
                                     vlc.set_hwnd(vh.0);
                                 }
+                            } else {
+                                vlc.set_hwnd(std::ptr::null_mut());
                             }
                             let r = vlc.load_and_play(&stream_url, false, use_dsp, lossless, video_mode);
                             if r.is_ok() {
                                 if let Some(pos) = saved_pos {
-                                    if pos > 3000 {
+                                    if pos > 3000 || is_silent_refresh {
                                         vlc.set_time_ms(pos);
                                     }
                                 }
@@ -2533,31 +3552,47 @@ impl MainUi {
                             Err("Audio engine is not ready.".to_string())
                         }
                     };
+                    if !self.pl_play_pause.0.is_null() {
+                        set_text(self.pl_play_pause, &t("Play / Pause"));
+                    }
                     self.refresh_audio_tracks_ui();
+                    self.refresh_favorite_button();
                     match res {
                         Ok(()) => {
                             set_text(self.pl_title, &format!("{} - {}", track.title, track.uploader));
-                            self.set_status(&format!("Playing: {}", track.title));
-                            nvda::speak(&format!("Now playing {}", track.title));
-                            if let Ok(st) = self.state.lock() {
-                                sound_fx::play(&st.settings, "load_complete");
-                                if st.tray_active {
-                                    add_or_update_tray(self.hwnd, &format!("Tunevia - {}", track.title), false);
+                            self.update_window_title();
+                            if is_silent_refresh {
+                                self.set_status(&t("Stream refreshed seamlessly."));
+                            } else {
+                                self.set_status(&format!("Playing: {}", track.title));
+                                nvda::speak(&format!("Now playing {}", track.title));
+                                if let Ok(st) = self.state.lock() {
+                                    sound_fx::play(&st.settings, "load_complete");
+                                    if st.tray_active {
+                                        add_or_update_tray(self.hwnd, &format!("Tunevia - {}", track.title), false);
+                                    }
                                 }
                             }
                         }
                         Err(e) => {
                             self.set_status(&e);
-                            show_error(self.hwnd, &t("Playback Error"), &e);
+                            if !is_silent_refresh {
+                                show_error(self.hwnd, &t("Playback Error"), &e);
+                            }
                         }
                     }
                 }
                 UiEvent::StreamError(err) => {
-                    set_text(self.pl_title, &err);
-                    self.set_status(&err);
-                    nvda::speak(&err);
-                    if let Ok(st) = self.state.lock() {
-                        sound_fx::play(&st.settings, "error");
+                    if self.url_refresh_in_flight.get() {
+                        self.url_refresh_in_flight.set(false);
+                        self.set_status(&format!("Stream refresh failed: {}", err));
+                    } else {
+                        set_text(self.pl_title, &err);
+                        self.set_status(&err);
+                        nvda::speak(&err);
+                        if let Ok(st) = self.state.lock() {
+                            sound_fx::play(&st.settings, "error");
+                        }
                     }
                 }
                 UiEvent::SponsorSegments(segs) => {
@@ -2631,16 +3666,11 @@ impl MainUi {
                 },
                 UiEvent::CommentsDone(res) => match res {
                     Ok(items) => {
-                        let body = if items.is_empty() {
-                            t("No comments found for this video.")
+                        if items.is_empty() {
+                            show_info(self.hwnd, &t("Video Comments"), &t("No comments found for this video."));
                         } else {
-                            items
-                                .iter()
-                                .map(|c| format!("{} ({} likes):\n{}\n", c.author, c.likes, c.text))
-                                .collect::<Vec<_>>()
-                                .join("\n---\n")
-                        };
-                        show_text_viewer(self.hwnd, self.font, &t("Video Comments"), &body);
+                            show_comments_dialog(self.hwnd, self.font, &items);
+                        }
                     }
                     Err(e) => show_error(self.hwnd, &t("Comments"), &e),
                 },
@@ -2700,18 +3730,90 @@ impl MainUi {
                 }
                 UiEvent::UpdateChecked { result, silent } => match result.status {
                     UpdateStatus::Available => {
-                        let body = format!(
-                            "{}\n\nRelease notes:\n{}\n\nDownload URL: {}",
-                            result.user_message, result.notes, result.download_url
+                        let prompt = format!(
+                            "{}\n\nRelease notes:\n{}\n\nDownload and install this update now?",
+                            result.user_message, result.notes
                         );
                         nvda::speak(&result.user_message);
-                        show_info(self.hwnd, &t("Tunevia Update Available"), &body);
+                        if ask_yes_no(self.hwnd, &t("Tunevia Update Available"), &prompt) {
+                            if result.download_url.is_empty() || result.asset_name.is_empty() {
+                                open_url_in_browser(UPDATE_RELEASES_PAGE_URL);
+                            } else {
+                                self.update_last_milestone.set(0);
+                                self.set_status(&t("Downloading Tunevia update..."));
+                                nvda::speak(&t("Downloading update"));
+                                let dl_url = result.download_url.clone();
+                                let asset = result.asset_name.clone();
+                                let sha_url = result.sha256_url.clone();
+                                let dest_dir = paths::get_app_data_dir().join("updates");
+                                let tx = self.tx.clone();
+                                let hwnd_raw = self.hwnd.0 as isize;
+                                std::thread::spawn(move || {
+                                    let cancel = AtomicBool::new(false);
+                                    let tx_prog = tx.clone();
+                                    let res = updater::download_and_verify_update(
+                                        &dl_url,
+                                        &asset,
+                                        sha_url.as_deref(),
+                                        &dest_dir,
+                                        &cancel,
+                                        |pct| {
+                                            Self::post_event_from_bg(
+                                                hwnd_raw,
+                                                &tx_prog,
+                                                UiEvent::UpdateDownloadProgress(pct),
+                                            );
+                                        },
+                                    );
+                                    Self::post_event_from_bg(
+                                        hwnd_raw,
+                                        &tx,
+                                        UiEvent::UpdateDownloadDone(res),
+                                    );
+                                });
+                            }
+                        }
                     }
                     UpdateStatus::UpToDate | UpdateStatus::Error if !silent => {
                         nvda::speak(&result.user_message);
                         show_info(self.hwnd, &t("Check for Updates"), &result.user_message);
                     }
                     _ => {}
+                },
+                UiEvent::UpdateDownloadProgress(pct) => {
+                    self.set_status(&format!("Downloading update... {}%", pct));
+                    let last = self.update_last_milestone.get();
+                    let mut crossed = None;
+                    for m in [25u8, 50, 75, 100] {
+                        if pct >= m && m > last {
+                            crossed = Some(m);
+                        }
+                    }
+                    if let Some(m) = crossed {
+                        self.update_last_milestone.set(m);
+                        nvda::speak(&format!("Update download {}% complete", m));
+                    }
+                }
+                UiEvent::UpdateDownloadDone(res) => match res {
+                    Ok(pkg_path) => {
+                        nvda::speak(&t("Update downloaded and verified. Launching installer."));
+                        self.set_status(&t("Launching update installer..."));
+                        let app_dir = paths::exe_dir();
+                        match updater::launch_staged_update_installer(&pkg_path, &app_dir) {
+                            Ok(()) => unsafe {
+                                let _ = DestroyWindow(self.hwnd);
+                            },
+                            Err(e) => {
+                                self.set_status(&e);
+                                show_error(self.hwnd, &t("Update Install Error"), &e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.set_status(&e);
+                        nvda::speak(&e);
+                        show_error(self.hwnd, &t("Update Download Error"), &e);
+                    }
                 },
             }
         }
@@ -2720,7 +3822,9 @@ impl MainUi {
     fn on_timer_tick(&self) {
         let mut trigger_next = false;
         let mut streamguard_recover = false;
+        let mut proactive_refresh: Option<(TrackItem, Option<PathBuf>, bool, String)> = None;
         let mut speak_msgs: Vec<String> = Vec::new();
+        let video_open = self.video_hwnd.get().is_some();
 
         {
             let mut st = self.state.lock().unwrap();
@@ -2728,6 +3832,23 @@ impl MainUi {
                 Some(vlc) => (vlc.get_time_ms(), vlc.get_length_ms(), vlc.state()),
                 None => return,
             };
+
+            // Accumulate real listening statistics while playing (500ms tick -> 1s every 2 ticks).
+            if pstate == PlayerState::Playing {
+                let half = self.listening_half_secs.get().wrapping_add(1);
+                self.listening_half_secs.set(half);
+                if half % 2 == 0 {
+                    st.settings.total_listening_seconds =
+                        st.settings.total_listening_seconds.saturating_add(1);
+                    if video_open {
+                        st.settings.video_listening_seconds =
+                            st.settings.video_listening_seconds.saturating_add(1);
+                    }
+                    if st.settings.total_listening_seconds % 30 == 0 {
+                        save_settings(&st.settings);
+                    }
+                }
+            }
 
             if pos >= 0 && len > 0 {
                 st.last_known_pos_ms = pos;
@@ -2765,6 +3886,29 @@ impl MainUi {
                 }
             }
 
+            // Proactive Signed-URL Refresh check every ~10 seconds (20 ticks)
+            let url_tick = self.url_check_tick.get().wrapping_add(1);
+            self.url_check_tick.set(url_tick);
+            if url_tick % 20 == 0
+                && pstate == PlayerState::Playing
+                && !st.is_local_track
+                && !video_open
+                && !self.url_refresh_in_flight.get()
+            {
+                if let Some(ref raw_url) = st.active_stream_raw_url {
+                    if ytdlp::url_expires_within_secs(raw_url, 600) {
+                        if let Some(tr) = st.current_track.clone() {
+                            proactive_refresh = Some((
+                                tr,
+                                st.settings.effective_cookies_path(),
+                                st.settings.prefer_high_bitrate_audio,
+                                st.settings.preferred_audio_language.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+
             // Sleep timer with smooth 2-minute fade-out
             if let Some(deadline) = st.sleep_deadline {
                 let now = Instant::now();
@@ -2788,7 +3932,7 @@ impl MainUi {
             }
 
             // StreamGuard Watchdog + End-of-track handling
-            if pstate == PlayerState::Ended {
+            if pstate == PlayerState::Ended && !st.is_track_ended {
                 let is_premature = !st.is_local_track
                     && st.last_known_len_ms > 30_000
                     && (st.last_known_pos_ms as f64 / st.last_known_len_ms as f64) < 0.98
@@ -2799,6 +3943,7 @@ impl MainUi {
                     streamguard_recover = true;
                 } else if st.sleep_end_of_track {
                     st.sleep_end_of_track = false;
+                    st.is_track_ended = true;
                     speak_msgs.push(t("Sleep timer stopped playback at end of track."));
                 } else {
                     trigger_next = true;
@@ -2806,8 +3951,45 @@ impl MainUi {
             }
         }
 
+        self.update_window_title();
+
         for msg in speak_msgs {
             nvda::speak(&msg);
+        }
+
+        if let Some((tr, cookies, prefer_hi, preferred_lang)) = proactive_refresh {
+            self.url_refresh_in_flight.set(true);
+            ytdlp::invalidate_cached_stream(&tr.url);
+            let tx = self.tx.clone();
+            let hwnd_raw = self.hwnd.0 as isize;
+            std::thread::spawn(move || {
+                match ytdlp::resolve_stream_with_lang(
+                    &tr.url,
+                    cookies.as_deref(),
+                    prefer_hi,
+                    false,
+                    &preferred_lang,
+                ) {
+                    Ok(resolved) => {
+                        Self::post_event_from_bg(
+                            hwnd_raw,
+                            &tx,
+                            UiEvent::StreamResolved {
+                                track: tr,
+                                stream_url: resolved.stream_url,
+                                chapters: resolved.chapters,
+                                audio_tracks: resolved.audio_tracks,
+                                active_audio_track_id: resolved.active_audio_track_id,
+                                user_agent: resolved.user_agent,
+                                video_mode: false,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError(e));
+                    }
+                }
+            });
         }
 
         if streamguard_recover {
@@ -2868,11 +4050,14 @@ impl MainUi {
                 }
             }
         } else if trigger_next {
-            self.play_next_in_queue();
+            self.play_next_in_queue(true);
         }
     }
 
     fn on_clipboard_tick(&self) {
+        if self.clipboard_prompt_open.get() {
+            return;
+        }
         let enabled = {
             let st = self.state.lock().unwrap();
             st.settings.monitor_clipboard_for_urls
@@ -2884,13 +4069,57 @@ impl MainUi {
         if let Some(txt) = read_clipboard_text() {
             let trimmed = txt.trim().to_string();
             if is_youtube_url(&trimmed) {
-                let mut st = self.state.lock().unwrap();
-                if st.last_clipboard_url != trimmed {
-                    st.last_clipboard_url = trimmed.clone();
-                    drop(st);
+                let is_new = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.last_clipboard_url != trimmed {
+                        st.last_clipboard_url = trimmed.clone();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if is_new {
+                    self.clipboard_prompt_open.set(true);
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(self.hwnd);
+                    }
                     set_text(self.yt_query, &trimmed);
-                    self.set_status("Detected YouTube URL in clipboard. Press Enter in Search to play.");
-                    nvda::speak("YouTube link detected in clipboard");
+                    self.set_status(&t("YouTube link detected in clipboard."));
+                    nvda::speak(&t("YouTube link detected in clipboard"));
+                    let choices = vec![
+                        t("Play Now"),
+                        t("Add to Downloader"),
+                        t("Ignore"),
+                    ];
+                    let chosen = show_list_picker(
+                        self.hwnd,
+                        self.font,
+                        &t("YouTube URL Detected"),
+                        &format!("Choose an action for {}:", trimmed),
+                        &choices,
+                    );
+                    self.clipboard_prompt_open.set(false);
+                    match chosen {
+                        Some(0) => {
+                            if let Some(yt_idx) = self.tab_keys.iter().position(|k| k == "youtube") {
+                                self.switch_tab(yt_idx, false);
+                            }
+                            self.start_search(false);
+                        }
+                        Some(1) => {
+                            show_downloader_dialog(
+                                self.hwnd,
+                                self.font,
+                                self.state.clone(),
+                                self.tx.clone(),
+                                Some(&trimmed),
+                                None,
+                            );
+                            self.sync_settings_to_ui();
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -2906,13 +4135,17 @@ impl MainUi {
             CMD_EXIT => unsafe { let _ = DestroyWindow(self.hwnd); },
             CMD_OPEN_LOCAL => {
                 let filter = "Audio Files (*.flac;*.wav;*.mp3;*.m4a;*.opus;*.ogg;*.aiff;*.wv;*.ape)\0*.flac;*.wav;*.mp3;*.m4a;*.opus;*.ogg;*.aiff;*.wv;*.ape\0All Files (*.*)\0*.*\0";
-                if let Some(path) = open_file_dialog(self.hwnd, &t("Open Local Audio File"), filter) {
-                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Local Audio").to_string();
-                    let track = TrackItem {
+                let paths = open_files_dialog(self.hwnd, &t("Open Local Audio Files"), filter);
+                if !paths.is_empty() {
+                    let make_local_track = |p: &PathBuf| TrackItem {
                         id: String::new(),
-                        title: name,
+                        title: p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Local Audio")
+                            .to_string(),
                         uploader: "Local Audio".to_string(),
-                        url: path.to_string_lossy().into_owned(),
+                        url: p.to_string_lossy().into_owned(),
                         duration: 0,
                         duration_string: String::new(),
                         channel_id: String::new(),
@@ -2920,7 +4153,18 @@ impl MainUi {
                         timestamp: String::new(),
                         source: "local".to_string(),
                     };
-                    self.play_track(track, false);
+                    let first = make_local_track(&paths[0]);
+                    if paths.len() > 1 {
+                        let mut st = self.state.lock().unwrap();
+                        for extra in &paths[1..] {
+                            st.queue.push_back(make_local_track(extra));
+                        }
+                    }
+                    let extra_cnt = paths.len().saturating_sub(1);
+                    self.play_track(first, false);
+                    if extra_cnt > 0 {
+                        nvda::speak(&format!("Queued {} additional files", extra_cnt));
+                    }
                 }
             }
             CMD_COMMAND_PALETTE => {
@@ -2974,6 +4218,22 @@ impl MainUi {
                 self.sync_settings_to_ui();
             }
             CMD_PLAY_PAUSE => {
+                let replay_track = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.is_track_ended {
+                        st.is_track_ended = false;
+                        st.current_track.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(track) = replay_track {
+                    if !self.pl_play_pause.0.is_null() {
+                        set_text(self.pl_play_pause, &t("Play / Pause"));
+                    }
+                    self.play_track(track, false);
+                    return;
+                }
                 let msg = {
                     let st = self.state.lock().unwrap();
                     st.vlc.as_ref().map(|vlc| {
@@ -2986,13 +4246,15 @@ impl MainUi {
                         }
                     })
                 };
+                self.update_window_title();
                 if let Some(m) = msg {
                     nvda::speak(&m);
                 }
             }
             CMD_STOP => {
                 let stopped = {
-                    let st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap();
+                    st.is_track_ended = false;
                     if let Some(vlc) = &st.vlc {
                         vlc.stop();
                         true
@@ -3000,6 +4262,10 @@ impl MainUi {
                         false
                     }
                 };
+                if !self.pl_play_pause.0.is_null() {
+                    set_text(self.pl_play_pause, &t("Play / Pause"));
+                }
+                self.update_window_title();
                 if stopped {
                     nvda::speak(&t("Stopped"));
                 }
@@ -3057,7 +4323,7 @@ impl MainUi {
                 unsafe { SendMessageW(self.pl_vol, TBM_SETPOS, WPARAM(1), LPARAM(v as isize)); }
                 nvda::speak(&format!("Volume {}%", v));
             }
-            CMD_NEXT_TRACK => self.play_next_in_queue(),
+            CMD_NEXT_TRACK => self.play_next_in_queue(false),
             CMD_PREV_TRACK => {
                 let prev = {
                     let st = self.state.lock().unwrap();
@@ -3153,33 +4419,8 @@ impl MainUi {
                 self.refresh_player_flags();
             }
             CMD_TOGGLE_LOSSLESS => {
-                let on = {
-                    let mut st = self.state.lock().unwrap();
-                    st.settings.lossless_mode = !st.settings.lossless_mode;
-                    save_settings(&st.settings);
-                    let lossless = st.settings.lossless_mode;
-                    let is_local = st.is_local_track;
-                    if let Some(stream_url) = st.current_stream_url.clone() {
-                        let pos_ms = st
-                            .vlc
-                            .as_ref()
-                            .map(|v| v.get_time_ms())
-                            .filter(|&p| p > 0)
-                            .unwrap_or(st.last_known_pos_ms)
-                            .max(0);
-                        if let Some(vlc) = st.vlc.as_mut() {
-                            if vlc.load_and_play(&stream_url, is_local, !lossless, lossless, false).is_ok()
-                                && pos_ms > 0
-                            {
-                                vlc.set_time_ms(pos_ms);
-                            }
-                        }
-                    }
-                    lossless
-                };
-                checkbox_set(self.set_lossless, on);
-                self.refresh_player_flags();
-                nvda::speak(if on { "Lossless Bit-Perfect Mode On" } else { "Lossless Mode Off" });
+                let target = !self.state.lock().unwrap().settings.lossless_mode;
+                self.apply_lossless_mode(target);
             }
             CMD_CYCLE_BASS => {
                 let val = {
@@ -3284,19 +4525,8 @@ impl MainUi {
                 }
             }
             CMD_OPEN_QUEUE => {
-                let items: Vec<String> = {
-                    let st = self.state.lock().unwrap();
-                    st.queue.iter().map(|t| format!("{} - {}", t.title, t.uploader)).collect()
-                };
-                if items.is_empty() {
-                    show_info(self.hwnd, &t("Up-Next Queue"), &t("The queue is currently empty."));
-                    return;
-                }
-                if let Some(sel) = show_list_picker(self.hwnd, self.font, &t("Up-Next Queue"), &t("Select a track to play now:"), &items) {
-                    let chosen = self.state.lock().unwrap().queue.remove(sel);
-                    if let Some(track) = chosen {
-                        self.play_track(track, false);
-                    }
+                if let Some(track) = show_queue_manager_dialog(self.hwnd, self.font, self.state.clone()) {
+                    self.play_track(track, false);
                 }
             }
             CMD_ADD_BOOKMARK => {
@@ -3330,31 +4560,27 @@ impl MainUi {
                 }
             }
             CMD_OPEN_BOOKMARKS => {
-                let maybe_data: Option<(Vec<String>, Vec<i64>)> = {
+                let (url, pos) = {
                     let st = self.state.lock().unwrap();
-                    st.current_track.as_ref().map(|tr| {
-                        let list = st.settings.playback_bookmarks.get(tr.url.as_str()).cloned().unwrap_or_default();
-                        (
-                            list.iter().map(|b| format_bookmark_row(b.time, &b.desc)).collect(),
-                            list.iter().map(|b| b.time).collect(),
-                        )
-                    })
+                    let url = st.current_track.as_ref().map(|t| t.url.clone());
+                    let pos = st.vlc.as_ref().map(|v| v.get_time_ms()).unwrap_or(0);
+                    (url, pos)
                 };
-                let Some((rows, times)) = maybe_data else {
+                let Some(url) = url else {
                     nvda::speak(&t("No track currently playing"));
                     return;
                 };
-                if rows.is_empty() {
-                    show_info(self.hwnd, &t("Bookmarks"), &t("No bookmarks saved for this track."));
-                    return;
-                }
-                if let Some(sel) = show_list_picker(self.hwnd, self.font, &t("Bookmarks"), &t("Select a bookmark to jump to:"), &rows) {
-                    if let Some(&ms) = times.get(sel) {
-                        if let Some(vlc) = &self.state.lock().unwrap().vlc {
-                            vlc.set_time_ms(ms);
-                        }
-                        nvda::speak(&format!("Jumped to {}", format_time_ms(ms)));
+                if let Some(ms) = show_bookmarks_manager_dialog(
+                    self.hwnd,
+                    self.font,
+                    self.state.clone(),
+                    &url,
+                    pos,
+                ) {
+                    if let Some(vlc) = &self.state.lock().unwrap().vlc {
+                        vlc.set_time_ms(ms);
                     }
+                    nvda::speak(&format!("Jumped to {}", format_time_ms(ms)));
                 }
             }
             CMD_OPEN_CHAPTERS => {
@@ -3419,36 +4645,97 @@ impl MainUi {
                     let st = self.state.lock().unwrap();
                     if let Some(track) = &st.current_track {
                         let s = &st.settings;
+                        let (pos_ms, len_ms, pstate) = st
+                            .vlc
+                            .as_ref()
+                            .map(|v| (v.get_time_ms(), v.get_length_ms(), v.state()))
+                            .unwrap_or((st.last_known_pos_ms, st.last_known_len_ms, PlayerState::NothingSpecial));
+                        let state_word = match pstate {
+                            PlayerState::Playing => "Playing",
+                            PlayerState::Paused => "Paused",
+                            PlayerState::Buffering | PlayerState::Opening => "Buffering",
+                            PlayerState::Ended => "Ended",
+                            PlayerState::Stopped => "Stopped",
+                            _ => "Idle",
+                        };
+                        let time_info = if len_ms > 0 && pos_ms >= 0 {
+                            let pct = ((pos_ms as f64 / len_ms as f64) * 100.0).clamp(0.0, 100.0).round() as i32;
+                            let rem = (len_ms - pos_ms).max(0);
+                            format!(
+                                "{} of {} ({}%, {} remaining)",
+                                format_time_ms(pos_ms),
+                                format_time_ms(len_ms),
+                                pct,
+                                format_time_ms(rem)
+                            )
+                        } else if pos_ms >= 0 {
+                            format_time_ms(pos_ms)
+                        } else {
+                            "Time unavailable".to_string()
+                        };
                         let mut active = Vec::new();
                         if s.spatial_audio_enabled {
-                            active.push("Spatial");
+                            active.push(format!("Spatial ({})", s.spatial_audio_preset));
                         }
                         if s.equalizer_enabled {
-                            active.push("EQ");
+                            active.push(format!("EQ ({})", s.equalizer_preset_name));
                         }
                         if s.bass_boost > 0 {
-                            active.push("Bass Boost");
+                            active.push(format!("Bass {}%", s.bass_boost));
                         }
                         if s.vocal_clarity_enabled {
-                            active.push("Vocal Clarity");
+                            active.push("Vocal Clarity".to_string());
                         }
                         if s.night_mode_enabled {
-                            active.push("Night Mode");
+                            active.push("Night Mode".to_string());
+                        }
+                        if s.audio_normalization {
+                            active.push("Normalization".to_string());
                         }
                         if s.mono_audio {
-                            active.push("Mono");
+                            active.push("Mono".to_string());
                         }
                         if s.lossless_mode {
-                            active.push("Lossless");
+                            active.push("Lossless".to_string());
                         }
                         let dsp_summary = if active.is_empty() {
                             "DSP Off".to_string()
                         } else {
                             format!("Active: {}", active.join(", "))
                         };
+                        let source = if !st.active_stream_source_label.is_empty() {
+                            st.active_stream_source_label.clone()
+                        } else if st.is_local_track {
+                            "Local Audio".to_string()
+                        } else {
+                            "YouTube".to_string()
+                        };
+                        let track_lang = st
+                            .audio_tracks
+                            .iter()
+                            .find(|tr| tr.id == st.active_audio_track_id)
+                            .map(|tr| format!(", Track: {}", tr.display_name))
+                            .unwrap_or_default();
+                        let sleep_part = if let Some(deadline) = st.sleep_deadline {
+                            let rem_secs = deadline.saturating_duration_since(Instant::now()).as_secs();
+                            format!(". Sleep timer: {} remaining", format_duration(Some(rem_secs)))
+                        } else if st.sleep_end_of_track {
+                            ". Sleep timer: End of track".to_string()
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "{} by {}. Speed {:.2}x, Volume {}%. {}",
-                            track.title, track.uploader, s.playback_rate, s.volume, dsp_summary
+                            "{}: {} by {}. {}. Speed {:.2}x, Volume {}%. {}. Source: {}{}{}",
+                            state_word,
+                            track.title,
+                            track.uploader,
+                            time_info,
+                            s.playback_rate,
+                            s.volume,
+                            dsp_summary,
+                            source,
+                            track_lang,
+                            sleep_part
                         )
                     } else {
                         t("Nothing playing")
@@ -3457,13 +4744,24 @@ impl MainUi {
                 nvda::speak(&msg);
             }
             CMD_VIDEO_WINDOW => {
+                if let Some(existing) = self.video_hwnd.get() {
+                    if unsafe { IsWindow(existing).as_bool() } {
+                        unsafe {
+                            let _ = ShowWindow(existing, SW_RESTORE);
+                            let _ = SetForegroundWindow(existing);
+                        }
+                        return;
+                    } else {
+                        self.video_hwnd.set(None);
+                    }
+                }
                 let track = self.state.lock().unwrap().current_track.clone();
                 let Some(track) = track else {
                     show_info(self.hwnd, &t("Video Player"), &t("Play a YouTube track first."));
                     return;
                 };
                 let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-                let cls = wide(TAB_PANEL_CLASS);
+                let cls = wide(VIDEO_WINDOW_CLASS);
                 let ttl = wide(&format!("Tunevia Video - {}", track.title));
                 let vhwnd = unsafe {
                     CreateWindowExW(
@@ -3609,6 +4907,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
 
     fn handle_control_click(&self, id: isize, code: u32) {
         match id {
+            IDC_YT_QUERY if code == EN_CHANGE_CODE => self.trigger_suggestions_debounce(),
             IDC_YT_SEARCH_BTN => self.start_search(false),
             IDC_YT_MORE_BTN => self.start_search(true),
             IDC_YT_RESULTS if code == 2 => self.play_selected_yt(), // LBN_DBLCLK
@@ -3622,7 +4921,9 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             }
             IDC_YT_DOWNLOADER_BTN => self.handle_command(CMD_OPEN_DOWNLOADER),
             IDC_YT_HISTORY_BTN => self.handle_command(CMD_SEARCH_HISTORY),
+            IDC_YT_SUGGEST_BTN => self.open_suggestions_picker(),
             IDC_DISC_CHARTS_BTN | IDC_DISC_NEW_BTN => {
+                self.discovery_loaded.set(true);
                 let url = if id == IDC_DISC_CHARTS_BTN {
                     DISCOVERY_CHARTS_URL
                 } else {
@@ -3660,25 +4961,8 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 }
             }
             IDC_RADAR_REFRESH_BTN => {
-                let seed = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .settings
-                    .play_history
-                    .last()
-                    .and_then(|t| get_youtube_video_id(&t.url));
-                let Some(vid) = seed else {
-                    set_text(self.radar_status, &t("Play at least one YouTube track first to build Radar recommendations."));
-                    return;
-                };
-                set_text(self.radar_status, &t("Refreshing Radar recommendations..."));
-                let tx = self.tx.clone();
-                let hwnd_raw = self.hwnd.0 as isize;
-                std::thread::spawn(move || {
-                    let items = innertube::fetch_related(&vid).unwrap_or_default();
-                    Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::RadarDone(items));
-                });
+                self.radar_loaded.set(true);
+                self.refresh_radar();
             }
             IDC_RADAR_PLAY_BTN | IDC_RADAR_LIST if id == IDC_RADAR_PLAY_BTN || code == 2 => {
                 if let Some(idx) = listbox_get_sel(self.radar_list) {
@@ -3717,6 +5001,63 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             IDC_PL_LOCAL => self.handle_command(CMD_OPEN_LOCAL),
             IDC_PL_VIDEO => self.handle_command(CMD_VIDEO_WINDOW),
             IDC_PL_CHANGE_TRACK => self.handle_command(CMD_CHANGE_AUDIO_TRACK),
+            IDC_PL_FAVORITE => {
+                let msg = {
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(cur) = st.current_track.clone() {
+                        if let Some(pos) = st.settings.favorites.iter().position(|f| f.url == cur.url) {
+                            st.settings.favorites.remove(pos);
+                            save_settings(&st.settings);
+                            Some(format!("Removed {} from favorites", cur.title))
+                        } else {
+                            st.settings.favorites.push(cur.clone());
+                            save_settings(&st.settings);
+                            Some(format!("Added {} to favorites", cur.title))
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(m) = msg {
+                    self.refresh_favorite_button();
+                    self.refresh_favorites_list();
+                    nvda::speak(&m);
+                } else {
+                    nvda::speak(&t("No track currently playing"));
+                }
+            }
+            IDC_PL_SHARE => {
+                let share = {
+                    let st = self.state.lock().unwrap();
+                    st.current_track.as_ref().map(|tr| {
+                        format!(
+                            "Listening to: {} - {} via Tunevia {}",
+                            tr.title, tr.uploader, tr.url
+                        )
+                    })
+                };
+                if let Some(text) = share {
+                    if copy_text_to_clipboard(&text) {
+                        nvda::speak(&t("Share text copied to clipboard"));
+                    }
+                } else {
+                    nvda::speak(&t("No track currently playing"));
+                }
+            }
+            IDC_PL_AUTOPLAY => {
+                let checked = checkbox_get(self.pl_autoplay);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.settings.autoplay_enabled = checked;
+                    save_settings(&st.settings);
+                }
+                checkbox_set(self.set_autoplay, checked);
+                nvda::speak(if checked {
+                    "Autoplay Next Track On"
+                } else {
+                    "Autoplay Next Track Off"
+                });
+            }
             IDC_PL_AUDIO_TRACK if code == 1 => {
                 if let Some(sel) = combobox_get_sel(self.pl_audio_track) {
                     self.switch_audio_track_by_index(sel);
@@ -3737,12 +5078,20 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             }
             IDC_PL_DEVICE if code == 1 => {
                 let sel = unsafe { SendMessageW(self.pl_device, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
-                let chosen_desc = if sel > 0 {
+                let chosen_desc = if sel == 0 {
+                    let mut st = self.state.lock().unwrap();
+                    st.settings.audio_output_device.clear();
+                    if let Some(vlc) = &st.vlc {
+                        vlc.set_audio_device_with_name("", "");
+                    }
+                    save_settings(&st.settings);
+                    Some("System Default".to_string())
+                } else if sel > 0 {
                     let mut st = self.state.lock().unwrap();
                     if let Some(dev) = st.audio_devices.get((sel - 1) as usize).cloned() {
                         st.settings.audio_output_device = dev.id.clone();
                         if let Some(vlc) = &st.vlc {
-                            vlc.set_audio_device(&dev.id);
+                            vlc.set_audio_device_with_name(&dev.id, &dev.description);
                         }
                         save_settings(&st.settings);
                         Some(dev.description)
@@ -3756,41 +5105,70 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                     nvda::speak(&format!("Audio output: {}", desc));
                 }
             }
+            IDC_HIST_FILTER if code == EN_CHANGE_CODE => {
+                self.refresh_history_list();
+            }
             IDC_HIST_PLAY | IDC_HIST_LIST if id == IDC_HIST_PLAY || code == 2 => {
                 if let Some(idx) = listbox_get_sel(self.hist_list) {
-                    let item = {
-                        let st = self.state.lock().unwrap();
-                        let len = st.settings.play_history.len();
-                        if idx < len {
-                            Some(st.settings.play_history[len - 1 - idx].clone())
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(track) = item {
+                    if let Some(track) = self.resolve_track_for_listbox(self.hist_list, idx) {
                         self.play_track(track, false);
+                    }
+                }
+            }
+            IDC_HIST_REMOVE => {
+                if let Some(idx) = listbox_get_sel(self.hist_list) {
+                    let orig_idx = self.hist_filtered_indices.borrow().get(idx).copied();
+                    if let Some(orig) = orig_idx {
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            if orig < st.settings.play_history.len() {
+                                st.settings.play_history.remove(orig);
+                                save_settings(&st.settings);
+                            }
+                        }
+                        self.refresh_history_list();
+                        nvda::speak(&t("Removed from history"));
                     }
                 }
             }
             IDC_HIST_COPY => {
                 if let Some(idx) = listbox_get_sel(self.hist_list) {
-                    let url = {
-                        let st = self.state.lock().unwrap();
-                        let len = st.settings.play_history.len();
-                        if idx < len {
-                            Some(st.settings.play_history[len - 1 - idx].url.clone())
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(u) = url {
-                        if copy_text_to_clipboard(&u) {
+                    if let Some(track) = self.resolve_track_for_listbox(self.hist_list, idx) {
+                        if copy_text_to_clipboard(&track.url) {
                             nvda::speak(&t("Link copied to clipboard"));
                         }
                     }
                 }
             }
+            IDC_HIST_EXPORT => {
+                let filter = "M3U8 Playlist (*.m3u8)\0*.m3u8\0PLS Playlist (*.pls)\0*.pls\0";
+                if let Some(path) = save_file_dialog(self.hwnd, &t("Export History"), "tunevia_history.m3u8", filter) {
+                    let entries: Vec<ParsedPlaylistEntry> = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .settings
+                        .play_history
+                        .iter()
+                        .rev()
+                        .map(|h| ParsedPlaylistEntry {
+                            title: h.title.clone(),
+                            url: h.url.clone(),
+                        })
+                        .collect();
+                    if save_playlist_file(&path, &entries).is_ok() {
+                        nvda::speak(&t("History exported"));
+                    }
+                }
+            }
             IDC_HIST_CLEAR => {
+                if !ask_yes_no(
+                    self.hwnd,
+                    &t("Clear History"),
+                    &t("Are you sure you want to clear all playback history?"),
+                ) {
+                    return;
+                }
                 {
                     let mut st = self.state.lock().unwrap();
                     st.settings.play_history.clear();
@@ -3799,75 +5177,279 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 self.refresh_history_list();
                 nvda::speak(&t("Playback history cleared"));
             }
+            IDC_FAV_PL_COMBO if code == 1 => {
+                if let Some(sel) = combobox_get_sel(self.fav_pl_combo) {
+                    let label = {
+                        let mut st = self.state.lock().unwrap();
+                        if sel == 0 {
+                            st.active_playlist_name = None;
+                            t("Favorites")
+                        } else {
+                            let names = st.playlists.names();
+                            if let Some(name) = names.get(sel - 1).cloned() {
+                                st.active_playlist_name = Some(name.clone());
+                                name
+                            } else {
+                                st.active_playlist_name = None;
+                                t("Favorites")
+                            }
+                        }
+                    };
+                    self.refresh_favorites_list();
+                    nvda::speak(&format!("Viewing {}", label));
+                }
+            }
             IDC_FAV_PLAY | IDC_FAV_LIST if id == IDC_FAV_PLAY || code == 2 => {
                 if let Some(idx) = listbox_get_sel(self.fav_list) {
-                    let item = self.state.lock().unwrap().settings.favorites.get(idx).cloned();
-                    if let Some(track) = item {
+                    if let Some(track) = self.resolve_track_for_listbox(self.fav_list, idx) {
                         self.play_track(track, false);
                     }
                 }
             }
-            IDC_FAV_REMOVE => {
-                if let Some(idx) = listbox_get_sel(self.fav_list) {
-                    {
-                        let mut st = self.state.lock().unwrap();
-                        if idx < st.settings.favorites.len() {
-                            st.settings.favorites.remove(idx);
-                            save_settings(&st.settings);
+            IDC_FAV_PLAY_ALL => {
+                let items: Vec<TrackItem> = {
+                    let st = self.state.lock().unwrap();
+                    if let Some(ref pl_name) = st.active_playlist_name {
+                        st.playlists.tracks(pl_name)
+                    } else {
+                        st.settings.favorites.clone()
+                    }
+                };
+                if items.is_empty() {
+                    nvda::speak(&t("No tracks to play"));
+                    return;
+                }
+                let first = items[0].clone();
+                if items.len() > 1 {
+                    let mut st = self.state.lock().unwrap();
+                    for tr in items.iter().skip(1) {
+                        st.queue.push_back(tr.clone());
+                    }
+                }
+                self.play_track(first, false);
+                if items.len() > 1 {
+                    nvda::speak(&format!("Queued {} tracks", items.len() - 1));
+                }
+            }
+            IDC_FAV_MOVE_UP | IDC_FAV_MOVE_DOWN => {
+                let Some(idx) = listbox_get_sel(self.fav_list) else {
+                    return;
+                };
+                let moved_to = {
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(pl_name) = st.active_playlist_name.clone() {
+                        let len = st.playlists.tracks(&pl_name).len();
+                        let target = if id == IDC_FAV_MOVE_UP {
+                            idx.checked_sub(1)
+                        } else if idx + 1 < len {
+                            Some(idx + 1)
+                        } else {
+                            None
+                        };
+                        if let Some(to) = target {
+                            if st.playlists.move_track(&pl_name, idx, to) {
+                                Some(to)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        let len = st.settings.favorites.len();
+                        let target = if id == IDC_FAV_MOVE_UP {
+                            idx.checked_sub(1)
+                        } else if idx + 1 < len {
+                            Some(idx + 1)
+                        } else {
+                            None
+                        };
+                        if let Some(to) = target {
+                            if idx < len && to < len {
+                                let item = st.settings.favorites.remove(idx);
+                                st.settings.favorites.insert(to, item);
+                                save_settings(&st.settings);
+                                Some(to)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
                         }
                     }
+                };
+                if let Some(new_idx) = moved_to {
                     self.refresh_favorites_list();
-                    nvda::speak(&t("Removed from favorites"));
+                    listbox_set_sel(self.fav_list, new_idx);
+                    nvda::speak(if id == IDC_FAV_MOVE_UP {
+                        &t("Moved up")
+                    } else {
+                        &t("Moved down")
+                    });
+                }
+            }
+            IDC_FAV_REMOVE => {
+                if let Some(idx) = listbox_get_sel(self.fav_list) {
+                    let removed_msg = {
+                        let mut st = self.state.lock().unwrap();
+                        if let Some(pl_name) = st.active_playlist_name.clone() {
+                            if st.playlists.remove_track(&pl_name, idx) {
+                                Some(t("Removed from playlist"))
+                            } else {
+                                None
+                            }
+                        } else if idx < st.settings.favorites.len() {
+                            st.settings.favorites.remove(idx);
+                            save_settings(&st.settings);
+                            Some(t("Removed from favorites"))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(msg) = removed_msg {
+                        self.refresh_favorites_list();
+                        self.refresh_favorite_button();
+                        nvda::speak(&msg);
+                    }
                 }
             }
             IDC_FAV_NEW_PL => {
                 if let Some(name) = show_input_dialog(self.hwnd, self.font, &t("New Playlist"), &t("Enter playlist name:"), "") {
-                    let ok = self.state.lock().unwrap().playlists.create(&name);
-                    nvda::speak(if ok { "Playlist created" } else { "Playlist already exists" });
+                    let clean = name.trim().to_string();
+                    let ok = {
+                        let mut st = self.state.lock().unwrap();
+                        if st.playlists.create(&clean) {
+                            st.active_playlist_name = Some(clean.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if ok {
+                        self.refresh_playlist_selector();
+                        self.refresh_favorites_list();
+                        nvda::speak(&format!("Playlist {} created", clean));
+                    } else {
+                        nvda::speak(&t("Playlist already exists or name is empty"));
+                    }
                 }
+            }
+            IDC_FAV_RENAME_PL => {
+                let current = self.state.lock().unwrap().active_playlist_name.clone();
+                let Some(old_name) = current else {
+                    nvda::speak(&t("Select a custom playlist to rename."));
+                    return;
+                };
+                if let Some(new_name) = show_input_dialog(
+                    self.hwnd,
+                    self.font,
+                    &t("Rename Playlist"),
+                    &t("Enter new playlist name:"),
+                    &old_name,
+                ) {
+                    let clean = new_name.trim().to_string();
+                    let ok = {
+                        let mut st = self.state.lock().unwrap();
+                        if st.playlists.rename(&old_name, &clean) {
+                            st.active_playlist_name = Some(clean.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if ok {
+                        self.refresh_playlist_selector();
+                        self.refresh_favorites_list();
+                        nvda::speak(&format!("Renamed playlist to {}", clean));
+                    } else {
+                        nvda::speak(&t("Could not rename playlist"));
+                    }
+                }
+            }
+            IDC_FAV_DELETE_PL => {
+                let current = self.state.lock().unwrap().active_playlist_name.clone();
+                let Some(pl_name) = current else {
+                    nvda::speak(&t("Select a custom playlist to delete."));
+                    return;
+                };
+                if !ask_yes_no(
+                    self.hwnd,
+                    &t("Delete Playlist"),
+                    &format!("Are you sure you want to delete playlist '{}'?", pl_name),
+                ) {
+                    return;
+                }
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.playlists.delete(&pl_name);
+                    st.active_playlist_name = None;
+                }
+                self.refresh_playlist_selector();
+                self.refresh_favorites_list();
+                nvda::speak(&format!("Deleted playlist {}", pl_name));
             }
             IDC_FAV_IMPORT_M3U => {
                 let filter = "Playlist Files (*.m3u;*.m3u8;*.pls)\0*.m3u;*.m3u8;*.pls\0All Files (*.*)\0*.*\0";
                 if let Some(path) = open_file_dialog(self.hwnd, &t("Import Playlist"), filter) {
                     let entries = parse_playlist_file(&path);
                     let mut st = self.state.lock().unwrap();
+                    let active_pl = st.active_playlist_name.clone();
                     for e in &entries {
-                        if !st.settings.favorites.iter().any(|f| f.url == e.url) {
-                            st.settings.favorites.push(TrackItem {
-                                id: get_youtube_video_id(&e.url).unwrap_or_default(),
-                                title: e.title.clone(),
-                                uploader: "Imported".to_string(),
-                                url: e.url.clone(),
-                                duration: 0,
-                                duration_string: String::new(),
-                                channel_id: String::new(),
-                                channel_url: String::new(),
-                                timestamp: String::new(),
-                                source: "playlist".to_string(),
-                            });
+                        let tr = TrackItem {
+                            id: get_youtube_video_id(&e.url).unwrap_or_default(),
+                            title: e.title.clone(),
+                            uploader: "Imported".to_string(),
+                            url: e.url.clone(),
+                            duration: 0,
+                            duration_string: String::new(),
+                            channel_id: String::new(),
+                            channel_url: String::new(),
+                            timestamp: String::new(),
+                            source: "playlist".to_string(),
+                        };
+                        if let Some(ref pl_name) = active_pl {
+                            st.playlists.add_track(pl_name, tr);
+                        } else if !st.settings.favorites.iter().any(|f| f.url == e.url) {
+                            st.settings.favorites.push(tr);
                         }
                     }
-                    save_settings(&st.settings);
+                    if active_pl.is_none() {
+                        save_settings(&st.settings);
+                    }
                     drop(st);
                     self.refresh_favorites_list();
                     nvda::speak(&format!("Imported {} tracks", entries.len()));
                 }
             }
             IDC_FAV_EXPORT_M3U => {
+                let (default_name, entries): (String, Vec<ParsedPlaylistEntry>) = {
+                    let st = self.state.lock().unwrap();
+                    if let Some(ref pl_name) = st.active_playlist_name {
+                        let rows = st
+                            .playlists
+                            .tracks(pl_name)
+                            .into_iter()
+                            .map(|f| ParsedPlaylistEntry {
+                                title: f.title,
+                                url: f.url,
+                            })
+                            .collect();
+                        (format!("{}.m3u8", sanitize_filename(pl_name)), rows)
+                    } else {
+                        let rows = st
+                            .settings
+                            .favorites
+                            .iter()
+                            .map(|f| ParsedPlaylistEntry {
+                                title: f.title.clone(),
+                                url: f.url.clone(),
+                            })
+                            .collect();
+                        ("tunevia_favorites.m3u8".to_string(), rows)
+                    }
+                };
                 let filter = "M3U8 Playlist (*.m3u8)\0*.m3u8\0PLS Playlist (*.pls)\0*.pls\0";
-                if let Some(path) = save_file_dialog(self.hwnd, &t("Export Favorites"), "tunevia_favorites.m3u8", filter) {
-                    let entries: Vec<ParsedPlaylistEntry> = self
-                        .state
-                        .lock()
-                        .unwrap()
-                        .settings
-                        .favorites
-                        .iter()
-                        .map(|f| ParsedPlaylistEntry {
-                            title: f.title.clone(),
-                            url: f.url.clone(),
-                        })
-                        .collect();
+                if let Some(path) = save_file_dialog(self.hwnd, &t("Export Playlist"), &default_name, filter) {
                     if save_playlist_file(&path, &entries).is_ok() {
                         nvda::speak(&t("Playlist exported"));
                     }
@@ -3973,7 +5555,6 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             | IDC_SET_HIGH_BITRATE
             | IDC_SET_SPATIAL
             | IDC_SET_EQ
-            | IDC_SET_LOSSLESS
             | IDC_SET_MONO
             | IDC_SET_NORMALIZE
             | IDC_SET_VOCAL
@@ -3983,9 +5564,71 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             | IDC_SET_SFX => {
                 self.save_settings_from_ui(false);
             }
-            id if (IDC_SET_FEAT_BASE..IDC_SET_FEAT_BASE + SETTINGS_FEATURE_ITEMS.len() as isize).contains(&id) => {
-                self.save_settings_from_ui(false);
-                nvda::speak(&t("Feature updated. Restart Tunevia to apply tab changes."));
+            IDC_SET_LOSSLESS => {
+                let on = checkbox_get(self.set_lossless);
+                self.apply_lossless_mode(on);
+            }
+            id if (IDC_SET_FEAT_BASE..IDC_SET_FEAT_BASE + self.set_feat_checks.len() as isize).contains(&id) => {
+                let idx = (id - IDC_SET_FEAT_BASE) as usize;
+                if let Some(&(feat_id, cb)) = self.set_feat_checks.get(idx) {
+                    let enabled = checkbox_get(cb);
+                    let global_hk_enabled = {
+                        let mut st = self.state.lock().unwrap();
+                        features::set_feature_enabled(&mut st.settings, feat_id, enabled);
+                        let hk = features::is_feature_enabled(&st.settings, features::FEATURE_GLOBAL_HOTKEYS);
+                        let tray = st.settings.minimize_to_tray
+                            && features::is_feature_enabled(&st.settings, features::FEATURE_SYSTEM_TRAY);
+                        if tray && !st.tray_active {
+                            add_or_update_tray(self.hwnd, "Tunevia", true);
+                            st.tray_active = true;
+                        } else if !tray && st.tray_active {
+                            remove_tray(self.hwnd);
+                            st.tray_active = false;
+                        }
+                        save_settings(&st.settings);
+                        hk
+                    };
+                    if global_hk_enabled {
+                        register_global_hotkeys(self.hwnd);
+                    } else {
+                        unregister_global_hotkeys(self.hwnd);
+                    }
+                    self.sync_settings_to_ui();
+                    nvda::speak(&t("Feature updated. Restart Tunevia to apply tab changes."));
+                }
+            }
+            IDC_SET_PRESET_REC
+            | IDC_SET_PRESET_MUSIC
+            | IDC_SET_PRESET_DISC
+            | IDC_SET_PRESET_POWER => {
+                let (preset_id, label) = match id {
+                    IDC_SET_PRESET_MUSIC => (features::PRESET_MUSIC_PLAYER, "Music Player"),
+                    IDC_SET_PRESET_DISC => (features::PRESET_MUSIC_DISCOVERY, "Music + Discovery"),
+                    IDC_SET_PRESET_POWER => (features::PRESET_POWER_USER, "Power User"),
+                    _ => (features::PRESET_RECOMMENDED, "Recommended"),
+                };
+                let global_hk_enabled = {
+                    let mut st = self.state.lock().unwrap();
+                    features::apply_preset(&mut st.settings, preset_id);
+                    save_settings(&st.settings);
+                    features::is_feature_enabled(&st.settings, features::FEATURE_GLOBAL_HOTKEYS)
+                };
+                if global_hk_enabled {
+                    register_global_hotkeys(self.hwnd);
+                } else {
+                    unregister_global_hotkeys(self.hwnd);
+                }
+                self.sync_settings_to_ui();
+                let msg = format!("Applied {} preset. Restart Tunevia to apply tab changes.", label);
+                self.set_status(&msg);
+                nvda::speak(&msg);
+            }
+            IDC_SET_MANAGE_TABS => {
+                if show_tab_management_dialog(self.hwnd, self.font, self.state.clone()) {
+                    let msg = t("Tab order and visibility saved. Restart Tunevia to apply changes.");
+                    self.set_status(&msg);
+                    nvda::speak(&msg);
+                }
             }
             IDC_SET_OPEN_EQ => {
                 self.handle_command(CMD_OPEN_EQ);
@@ -3998,6 +5641,10 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             IDC_SET_SFX_TEST => {
                 let st = self.state.lock().unwrap();
                 sound_fx::play(&st.settings, "load_complete");
+            }
+            IDC_SET_SFX_EVENTS => {
+                show_sound_settings_dialog(self.hwnd, self.font, self.state.clone());
+                self.sync_settings_to_ui();
             }
             IDC_SET_DL_DIR_BROWSE => {
                 if let Some(dir) = browse_folder_dialog(self.hwnd, &t("Select Download Folder")) {
@@ -4051,6 +5698,11 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
     }
 
     fn resolve_track_for_listbox(&self, src: HWND, idx: usize) -> Option<TrackItem> {
+        let hist_orig = if src == self.hist_list {
+            self.hist_filtered_indices.borrow().get(idx).copied()
+        } else {
+            None
+        };
         let st = self.state.lock().unwrap();
         if src == self.yt_results {
             st.search_results.get(idx).cloned()
@@ -4061,14 +5713,13 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
         } else if src == self.radar_list {
             st.radar_items.get(idx).cloned()
         } else if src == self.hist_list {
-            let len = st.settings.play_history.len();
-            if idx < len {
-                Some(st.settings.play_history[len - 1 - idx].clone())
-            } else {
-                None
-            }
+            hist_orig.and_then(|orig| st.settings.play_history.get(orig).cloned())
         } else if src == self.fav_list {
-            st.settings.favorites.get(idx).cloned()
+            if let Some(ref pl_name) = st.active_playlist_name {
+                st.playlists.tracks(pl_name).into_iter().nth(idx)
+            } else {
+                st.settings.favorites.get(idx).cloned()
+            }
         } else {
             None
         }
@@ -4140,20 +5791,34 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 return true;
             };
             let is_fav_list = src == self.fav_list;
-            let fav_label = if is_fav_list {
+            let is_hist_list = src == self.hist_list;
+            let in_custom_playlist = is_fav_list && self.state.lock().unwrap().active_playlist_name.is_some();
+            let fav_label = if in_custom_playlist {
+                t("Remove from Playlist")
+            } else if is_fav_list {
                 t("Remove from Favorites")
             } else {
                 t("Add to Favorites")
             };
             let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(wide(&t("Play")).as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 2, PCWSTR(wide(&t("Add to Queue")).as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(wide(&fav_label).as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 4, PCWSTR(wide(&t("Download")).as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 5, PCWSTR(wide(&t("View Channel Videos")).as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 6, PCWSTR(wide(&t("Start Radio")).as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 7, PCWSTR(wide(&t("Video Comments")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 2, PCWSTR(wide(&t("Play Next")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(wide(&t("Add to Queue")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 4, PCWSTR(wide(&fav_label).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 5, PCWSTR(wide(&t("Add to Playlist...")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 6, PCWSTR(wide(&t("Download")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 7, PCWSTR(wide(&t("View Channel Videos")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 8, PCWSTR(wide(&t("Start Radio")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 9, PCWSTR(wide(&t("Video Comments")).as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, 8, PCWSTR(wide(&t("Copy Link")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 10, PCWSTR(wide(&t("Open Video in Browser")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 11, PCWSTR(wide(&t("Open Channel in Browser")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 12, PCWSTR(wide(&t("Copy Link")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 13, PCWSTR(wide(&t("Copy Title")).as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 14, PCWSTR(wide(&t("Copy Share Text")).as_ptr()));
+            if is_hist_list {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, 15, PCWSTR(wide(&t("Remove from History")).as_ptr()));
+            }
 
             let chosen = TrackPopupMenu(
                 menu,
@@ -4173,21 +5838,36 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                     let title = track.title.clone();
                     {
                         let mut st = self.state.lock().unwrap();
+                        st.queue.push_front(track);
+                    }
+                    nvda::speak(&format!("Playing {} next", title));
+                }
+                3 => {
+                    let title = track.title.clone();
+                    {
+                        let mut st = self.state.lock().unwrap();
                         st.queue.push_back(track);
                     }
                     nvda::speak(&format!("Added {} to queue", title));
                 }
-                3 => {
+                4 => {
                     if is_fav_list {
-                        {
+                        let msg = {
                             let mut st = self.state.lock().unwrap();
-                            if idx < st.settings.favorites.len() {
-                                st.settings.favorites.remove(idx);
-                                save_settings(&st.settings);
+                            if let Some(pl_name) = st.active_playlist_name.clone() {
+                                st.playlists.remove_track(&pl_name, idx);
+                                t("Removed from playlist")
+                            } else {
+                                if idx < st.settings.favorites.len() {
+                                    st.settings.favorites.remove(idx);
+                                    save_settings(&st.settings);
+                                }
+                                t("Removed from favorites")
                             }
-                        }
+                        };
                         self.refresh_favorites_list();
-                        nvda::speak(&t("Removed from favorites"));
+                        self.refresh_favorite_button();
+                        nvda::speak(&msg);
                     } else {
                         let added = {
                             let mut st = self.state.lock().unwrap();
@@ -4201,13 +5881,77 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                         };
                         if added {
                             self.refresh_favorites_list();
+                            self.refresh_favorite_button();
                             nvda::speak(&format!("Added {} to favorites", track.title));
                         } else {
                             nvda::speak(&t("Already in favorites"));
                         }
                     }
                 }
-                4 => {
+                5 => {
+                    let mut names = self.state.lock().unwrap().playlists.names();
+                    let target_pl = if names.is_empty() {
+                        show_input_dialog(
+                            self.hwnd,
+                            self.font,
+                            &t("New Playlist"),
+                            &t("No playlists yet. Enter a name for a new playlist:"),
+                            "",
+                        )
+                        .and_then(|n| {
+                            let clean = n.trim().to_string();
+                            if clean.is_empty() {
+                                None
+                            } else {
+                                self.state.lock().unwrap().playlists.create(&clean);
+                                self.refresh_playlist_selector();
+                                Some(clean)
+                            }
+                        })
+                    } else {
+                        names.push(t("+ Create New Playlist..."));
+                        show_list_picker(
+                            self.hwnd,
+                            self.font,
+                            &t("Add to Playlist"),
+                            &t("Select a playlist:"),
+                            &names,
+                        )
+                        .and_then(|sel| {
+                            if sel + 1 == names.len() {
+                                show_input_dialog(
+                                    self.hwnd,
+                                    self.font,
+                                    &t("New Playlist"),
+                                    &t("Enter playlist name:"),
+                                    "",
+                                )
+                                .and_then(|n| {
+                                    let clean = n.trim().to_string();
+                                    if clean.is_empty() {
+                                        None
+                                    } else {
+                                        self.state.lock().unwrap().playlists.create(&clean);
+                                        self.refresh_playlist_selector();
+                                        Some(clean)
+                                    }
+                                })
+                            } else {
+                                names.get(sel).cloned()
+                            }
+                        })
+                    };
+                    if let Some(pl_name) = target_pl {
+                        let added = self.state.lock().unwrap().playlists.add_track(&pl_name, track.clone());
+                        self.refresh_favorites_list();
+                        if added {
+                            nvda::speak(&format!("Added {} to {}", track.title, pl_name));
+                        } else {
+                            nvda::speak(&format!("Already in {}", pl_name));
+                        }
+                    }
+                }
+                6 => {
                     show_downloader_dialog(
                         self.hwnd,
                         self.font,
@@ -4218,7 +5962,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                     );
                     self.sync_settings_to_ui();
                 }
-                5 => {
+                7 => {
                     let cid = if !track.channel_id.is_empty() {
                         track.channel_id.clone()
                     } else {
@@ -4228,22 +5972,12 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                         if let Some(yt_idx) = self.tab_keys.iter().position(|k| k == "youtube") {
                             self.switch_tab(yt_idx, false);
                         }
-                        set_text(self.yt_status, &t("Loading channel videos..."));
-                        let tx = self.tx.clone();
-                        let hwnd_raw = self.hwnd.0 as isize;
-                        std::thread::spawn(move || match innertube::fetch_channel_videos(&cid) {
-                            Ok(items) => Self::post_event_from_bg(
-                                hwnd_raw,
-                                &tx,
-                                UiEvent::SearchDone { items, continuation: None, append: false },
-                            ),
-                            Err(e) => Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::SearchError(e)),
-                        });
+                        self.load_channel_videos(cid, None, false);
                     } else {
                         nvda::speak(&t("No channel ID available for this item"));
                     }
                 }
-                6 => {
+                8 => {
                     {
                         let mut st = self.state.lock().unwrap();
                         st.radio_mode = true;
@@ -4252,7 +5986,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                     nvda::speak(&t("Radio mode started"));
                     self.play_track(track, false);
                 }
-                7 => {
+                9 => {
                     let (limit, cookies) = {
                         let st = self.state.lock().unwrap();
                         (st.settings.comment_fetch_limit, st.settings.effective_cookies_path())
@@ -4266,10 +6000,48 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                         Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::CommentsDone(res));
                     });
                 }
-                8 => {
+                10 => {
+                    if !track.url.is_empty() {
+                        open_url_in_browser(&track.url);
+                        nvda::speak(&t("Opened video in browser"));
+                    }
+                }
+                11 => {
+                    let ch_url = if !track.channel_url.is_empty() {
+                        track.channel_url.clone()
+                    } else if !track.channel_id.is_empty() {
+                        format!("https://www.youtube.com/channel/{}", track.channel_id)
+                    } else {
+                        String::new()
+                    };
+                    if !ch_url.is_empty() {
+                        open_url_in_browser(&ch_url);
+                        nvda::speak(&t("Opened channel in browser"));
+                    } else {
+                        nvda::speak(&t("No channel URL available for this item"));
+                    }
+                }
+                12 => {
                     if copy_text_to_clipboard(&track.url) {
                         nvda::speak(&t("Link copied to clipboard"));
                     }
+                }
+                13 => {
+                    if copy_text_to_clipboard(&track.title) {
+                        nvda::speak(&t("Title copied to clipboard"));
+                    }
+                }
+                14 => {
+                    let share = format!(
+                        "Listening to: {} - {} via Tunevia {}",
+                        track.title, track.uploader, track.url
+                    );
+                    if copy_text_to_clipboard(&share) {
+                        nvda::speak(&t("Share text copied to clipboard"));
+                    }
+                }
+                15 if is_hist_list => {
+                    self.handle_control_click(IDC_HIST_REMOVE, 0);
                 }
                 _ => {}
             }
@@ -4284,6 +6056,46 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                 self.play_track(track, false);
             }
         }
+    }
+
+    fn apply_lossless_mode(&self, lossless: bool) {
+        let video_mode = self.video_hwnd.get().is_some();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.settings.lossless_mode = lossless;
+            save_settings(&st.settings);
+            let is_local = st.is_local_track;
+            if let Some(stream_url) = st.current_stream_url.clone() {
+                let pos_ms = st
+                    .vlc
+                    .as_ref()
+                    .map(|v| v.get_time_ms())
+                    .filter(|&p| p > 0)
+                    .unwrap_or(st.last_known_pos_ms)
+                    .max(0);
+                let use_dsp = !lossless && !video_mode;
+                if let Some(vlc) = st.vlc.as_mut() {
+                    if video_mode {
+                        if let Some(vh) = self.video_hwnd.get() {
+                            vlc.set_hwnd(vh.0);
+                        }
+                    }
+                    if vlc.load_and_play(&stream_url, is_local, use_dsp, lossless, video_mode).is_ok()
+                        && pos_ms > 0
+                    {
+                        vlc.set_time_ms(pos_ms);
+                    }
+                }
+            }
+            st.sync_dsp_from_settings();
+        }
+        checkbox_set(self.set_lossless, lossless);
+        self.refresh_player_flags();
+        nvda::speak(if lossless {
+            "Lossless Bit-Perfect Mode On"
+        } else {
+            "Lossless Mode Off"
+        });
     }
 
     fn save_settings_from_ui(&self, announce: bool) {
@@ -4362,10 +6174,6 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             st.settings.sound_effects_enabled = checkbox_get(self.set_sfx);
             st.settings.sound_effects_volume = sfx_vol;
 
-            for &(feat_id, cb) in &self.set_feat_checks {
-                features::set_feature_enabled(&mut st.settings, feat_id, checkbox_get(cb));
-            }
-
             let dl_dir = get_text(self.set_dl_dir).trim().to_string();
             if !dl_dir.is_empty() {
                 st.settings.download_dir = dl_dir;
@@ -4398,6 +6206,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
         combobox_set_sel(self.pl_rate, rate_idx);
         combobox_set_sel(self.yt_mode, search_mode_idx);
         checkbox_set(self.lyr_auto_fetch, checkbox_get(self.set_auto_lyrics));
+        checkbox_set(self.pl_autoplay, checkbox_get(self.set_autoplay));
 
         if global_hk_enabled {
             register_global_hotkeys(self.hwnd);
@@ -4470,9 +6279,26 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     ui.on_timer_tick();
                 } else if wparam.0 == TIMER_CLIPBOARD_ID {
                     ui.on_clipboard_tick();
+                } else if wparam.0 == TIMER_SUGGESTIONS_ID {
+                    ui.fetch_suggestions_now();
                 }
             }
             return LRESULT(0);
+        }
+        WM_SYSCOMMAND => {
+            if (wparam.0 & 0xFFF0) == SC_MINIMIZE_CMD {
+                let hide_to_tray = current_ui()
+                    .map(|ui| {
+                        let st = ui.state.lock().unwrap();
+                        st.settings.minimize_to_tray && st.tray_active
+                    })
+                    .unwrap_or(false);
+                if hide_to_tray {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    nvda::speak(&t("Minimized to system tray"));
+                    return LRESULT(0);
+                }
+            }
         }
         WM_SIZE => {
             if let Some(ui) = current_ui() {
@@ -4576,11 +6402,72 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             return LRESULT(0);
         }
         WM_TRAY_ICON => {
-            if lparam.0 as u32 == WM_LBUTTONDBLCLK {
+            let ev = lparam.0 as u32;
+            if ev == WM_LBUTTONDBLCLK {
                 if IsWindowVisible(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 } else {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            } else if ev == WM_RBUTTONUP {
+                let _ = SetForegroundWindow(hwnd);
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                if let Ok(menu) = CreatePopupMenu() {
+                    let is_vis = IsWindowVisible(hwnd).as_bool();
+                    let is_playing = current_ui()
+                        .map(|ui| {
+                            ui.state
+                                .lock()
+                                .unwrap()
+                                .vlc
+                                .as_ref()
+                                .map(|v| v.is_playing())
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    let show_lbl = if is_vis {
+                        t("Hide Tunevia")
+                    } else {
+                        t("Show Tunevia")
+                    };
+                    let play_lbl = if is_playing { t("Pause") } else { t("Play") };
+                    let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(wide(&show_lbl).as_ptr()));
+                    let _ = AppendMenuW(menu, MF_STRING, 2, PCWSTR(wide(&play_lbl).as_ptr()));
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                    let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(wide(&t("Exit Tunevia")).as_ptr()));
+                    let chosen = TrackPopupMenu(
+                        menu,
+                        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        None,
+                    )
+                    .0 as usize;
+                    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                    let _ = DestroyMenu(menu);
+                    match chosen {
+                        1 => {
+                            if is_vis {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                            } else {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                let _ = SetForegroundWindow(hwnd);
+                            }
+                        }
+                        2 => {
+                            if let Some(ui) = current_ui() {
+                                ui.handle_command(CMD_PLAY_PAUSE);
+                            }
+                        }
+                        3 => {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        _ => {}
+                    }
                 }
             }
             return LRESULT(0);
@@ -4616,14 +6503,28 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_TICK_ID);
             let _ = KillTimer(hwnd, TIMER_CLIPBOARD_ID);
+            let _ = KillTimer(hwnd, TIMER_SUGGESTIONS_ID);
             unregister_global_hotkeys(hwnd);
             remove_tray(hwnd);
             let taken = APP.with(|c| c.borrow_mut().take());
             if let Some(ui) = taken {
+                if let Some(vh) = ui.video_hwnd.get() {
+                    if IsWindow(vh).as_bool() {
+                        let _ = DestroyWindow(vh);
+                    }
+                }
                 let mut rc = RECT::default();
-                if GetWindowRect(hwnd, &mut rc).is_ok() {
-                    let mut st = ui.state.lock().unwrap();
-                    st.settings.window_size = [rc.right - rc.left, rc.bottom - rc.top];
+                if !IsIconic(hwnd).as_bool() && GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let w = rc.right - rc.left;
+                    let h = rc.bottom - rc.top;
+                    if w >= 400 && h >= 300 {
+                        let mut st = ui.state.lock().unwrap();
+                        st.settings.window_size = [w, h];
+                        st.settings.window_position = [rc.left, rc.top];
+                        save_settings(&st.settings);
+                    }
+                } else {
+                    let st = ui.state.lock().unwrap();
                     save_settings(&st.settings);
                 }
                 let _ = DeleteObject(ui.dark_bg);

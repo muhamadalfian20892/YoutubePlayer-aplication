@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -10,23 +10,25 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN};
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
-    OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, SHBrowseForFolderW, SHGetPathFromIDListW, SetWindowSubclass,
+    DefSubclassProc, SHBrowseForFolderW, SHGetPathFromIDListW, SetWindowSubclass, ShellExecuteW,
     Shell_NotifyIconW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, NIF_ICON,
     NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetAncestor, GetNextDlgTabItem, GetWindowTextLengthW, GetWindowTextW,
-    LoadIconW, MessageBoxW, SendMessageW, SetWindowTextW, BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING,
-    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, DLGC_WANTARROWS, GA_ROOT, IDI_APPLICATION,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_OK, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETDLGCODE, WM_KEYDOWN, WM_SETFONT, WM_USER,
+    CreateWindowExW, DestroyIcon, GetAncestor, GetNextDlgTabItem, GetWindowTextLengthW,
+    GetWindowTextW, LoadIconW, LoadImageW, MessageBoxW, SendMessageW, SetWindowTextW, BM_GETCHECK,
+    BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, DLGC_WANTARROWS,
+    GA_ROOT, HICON, IDI_APPLICATION, IDYES, IMAGE_ICON, LB_ADDSTRING, LB_GETCURSEL,
+    LB_RESETCONTENT, LB_SETCURSEL, LR_DEFAULTSIZE, LR_LOADFROMFILE, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, SW_SHOWNORMAL, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_GETDLGCODE, WM_KEYDOWN, WM_SETFONT, WM_USER,
 };
 
 pub const WM_APP_EVENT: u32 = WM_USER + 100;
@@ -276,6 +278,104 @@ pub fn show_error(parent: HWND, title: &str, msg: &str) {
     }
 }
 
+pub fn ask_yes_no(parent: HWND, title: &str, msg: &str) -> bool {
+    let t = wide(title);
+    let m = wide(msg);
+    unsafe {
+        MessageBoxW(
+            parent,
+            PCWSTR(m.as_ptr()),
+            PCWSTR(t.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION,
+        ) == IDYES
+    }
+}
+
+pub fn open_url_in_browser(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+    {
+        return;
+    }
+    let op = wide("open");
+    let target = wide(trimmed);
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+pub fn open_folder_in_explorer(path: &Path) {
+    let target_str = path.to_string_lossy();
+    if target_str.trim().is_empty() {
+        return;
+    }
+    let op = wide("open");
+    let target = wide(&target_str);
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn parse_open_files_buffer(buf: &[u16]) -> Vec<PathBuf> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let rel_end = buf[start..]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(buf.len() - start);
+        if rel_end == 0 {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..start + rel_end]));
+        start += rel_end + 1;
+    }
+    match parts.len() {
+        0 => Vec::new(),
+        1 => vec![PathBuf::from(&parts[0])],
+        _ => {
+            let dir = PathBuf::from(&parts[0]);
+            parts[1..].iter().map(|name| dir.join(name)).collect()
+        }
+    }
+}
+
+pub fn open_files_dialog(parent: HWND, title: &str, filter: &str) -> Vec<PathBuf> {
+    let mut file_buf = vec![0u16; 65536];
+    let title_w = wide(title);
+    let filter_w: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: parent,
+        lpstrFilter: PCWSTR(filter_w.as_ptr()),
+        lpstrFile: windows::core::PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title_w.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER,
+        ..Default::default()
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return Vec::new();
+    }
+    parse_open_files_buffer(&file_buf)
+}
+
 pub fn open_file_dialog(parent: HWND, title: &str, filter: &str) -> Option<PathBuf> {
     let mut file_buf = vec![0u16; 1024];
     let title_w = wide(title);
@@ -323,14 +423,41 @@ pub fn save_file_dialog(parent: HWND, title: &str, default_name: &str, filter: &
     Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
 }
 
+fn load_tray_icon() -> (HICON, bool) {
+    for rel in ["app.ico", "assets/app.ico"] {
+        let p = crate::core::paths::get_resource_path(rel);
+        if p.is_file() {
+            let w = wide(&p.to_string_lossy());
+            let loaded = unsafe {
+                LoadImageW(
+                    None,
+                    PCWSTR(w.as_ptr()),
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                )
+            };
+            if let Ok(handle) = loaded {
+                if !handle.0.is_null() {
+                    return (HICON(handle.0), true);
+                }
+            }
+        }
+    }
+    let fallback = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() };
+    (fallback, false)
+}
+
 pub fn add_or_update_tray(hwnd: HWND, tip: &str, add: bool) {
+    let (hicon, owned) = load_tray_icon();
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: TRAY_ICON_ID,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY_ICON,
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        hIcon: hicon,
         ..Default::default()
     };
     for (i, ch) in tip.encode_utf16().take(127).enumerate() {
@@ -338,6 +465,9 @@ pub fn add_or_update_tray(hwnd: HWND, tip: &str, add: bool) {
     }
     unsafe {
         let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
+        if owned {
+            let _ = DestroyIcon(hicon);
+        }
     }
 }
 
@@ -392,5 +522,40 @@ pub fn subclass_readonly_multiline_edit(hwnd: HWND) {
         unsafe {
             let _ = SetWindowSubclass(hwnd, Some(readonly_multiline_edit_proc), 99, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_null_list(items: &[&str]) -> Vec<u16> {
+        let mut out = Vec::new();
+        for item in items {
+            out.extend(item.encode_utf16());
+            out.push(0);
+        }
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn parse_open_files_handles_single_and_multi() {
+        assert!(parse_open_files_buffer(&[0, 0]).is_empty());
+
+        let single = encode_null_list(&["C:\\Music\\song.flac"]);
+        assert_eq!(
+            parse_open_files_buffer(&single),
+            vec![PathBuf::from("C:\\Music\\song.flac")]
+        );
+
+        let multi = encode_null_list(&["C:\\Music", "a.mp3", "b.flac"]);
+        assert_eq!(
+            parse_open_files_buffer(&multi),
+            vec![
+                PathBuf::from("C:\\Music\\a.mp3"),
+                PathBuf::from("C:\\Music\\b.flac"),
+            ]
+        );
     }
 }

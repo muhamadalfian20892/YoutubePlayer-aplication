@@ -106,19 +106,133 @@ pub fn is_feature_enabled(settings: &AppSettings, feature_id: &str) -> bool {
         .all(|dep| is_feature_enabled(settings, dep))
 }
 
+pub const PRESET_MUSIC_PLAYER: &str = "music_player";
+pub const PRESET_MUSIC_DISCOVERY: &str = "music_discovery";
+pub const PRESET_POWER_USER: &str = "power_user";
+pub const PRESET_RECOMMENDED: &str = "recommended";
+
+fn sync_legacy_setting(settings: &mut AppSettings, feature_id: &str, enabled: bool) {
+    match feature_id {
+        FEATURE_SEARCH_SUGGESTIONS => settings.enable_search_suggestions = enabled,
+        FEATURE_CLIPBOARD_DETECTION if !enabled => settings.monitor_clipboard_for_urls = false,
+        FEATURE_AUTO_LYRICS => settings.auto_fetch_lyrics = enabled,
+        FEATURE_AUDIO_NORMALIZATION if !enabled => settings.audio_normalization = false,
+        FEATURE_SPONSORBLOCK => settings.enable_sponsorblock = enabled,
+        FEATURE_MONO_AUDIO if !enabled => settings.mono_audio = false,
+        FEATURE_EQUALIZER if !enabled => settings.equalizer_enabled = false,
+        FEATURE_SPATIAL_AUDIO if !enabled => settings.spatial_audio_enabled = false,
+        FEATURE_SOUND_EFFECTS => settings.sound_effects_enabled = enabled,
+        FEATURE_SYSTEM_TRAY if !enabled => settings.minimize_to_tray = false,
+        _ => {}
+    }
+}
+
 pub fn set_feature_enabled(settings: &mut AppSettings, feature_id: &str, enabled: bool) {
     let Some(def) = find_feature(feature_id) else {
         return;
     };
-    if def.is_core {
-        settings.enabled_features.insert(feature_id.to_string(), true);
-        return;
-    }
-    settings.enabled_features.insert(feature_id.to_string(), enabled);
-    if enabled {
+    let effective = if def.is_core { true } else { enabled };
+    settings
+        .enabled_features
+        .insert(feature_id.to_string(), effective);
+    if effective {
         for dep in def.dependencies {
-            set_feature_enabled(settings, dep, true);
+            if !settings.enabled_features.get(*dep).copied().unwrap_or(false) {
+                set_feature_enabled(settings, dep, true);
+            }
         }
+    } else {
+        for other in FEATURE_REGISTRY {
+            if !other.is_core && other.dependencies.contains(&feature_id) {
+                if settings
+                    .enabled_features
+                    .get(other.id)
+                    .copied()
+                    .unwrap_or(other.default_enabled)
+                {
+                    set_feature_enabled(settings, other.id, false);
+                }
+            }
+        }
+    }
+    sync_legacy_setting(settings, feature_id, effective);
+}
+
+pub fn apply_preset(settings: &mut AppSettings, preset_id: &str) {
+    let normalized = match preset_id {
+        PRESET_MUSIC_PLAYER | PRESET_MUSIC_DISCOVERY | PRESET_POWER_USER | PRESET_RECOMMENDED => {
+            preset_id
+        }
+        _ => PRESET_RECOMMENDED,
+    };
+
+    for def in FEATURE_REGISTRY {
+        let enabled = match normalized {
+            PRESET_POWER_USER => true,
+            PRESET_MUSIC_PLAYER => matches!(
+                def.id,
+                FEATURE_YOUTUBE_SEARCH
+                    | FEATURE_AUDIO_PLAYER
+                    | FEATURE_HISTORY
+                    | FEATURE_FAVORITES
+                    | FEATURE_PLAYLISTS
+                    | FEATURE_SEARCH_SUGGESTIONS
+                    | FEATURE_CHANNEL_BROWSER
+                    | FEATURE_LYRICS_SEARCH
+                    | FEATURE_SPATIAL_AUDIO
+                    | FEATURE_AUDIO_NORMALIZATION
+                    | FEATURE_MONO_AUDIO
+                    | FEATURE_SOUND_EFFECTS
+                    | FEATURE_SPONSORBLOCK
+                    | FEATURE_GLOBAL_HOTKEYS
+            ),
+            PRESET_MUSIC_DISCOVERY => matches!(
+                def.id,
+                FEATURE_YOUTUBE_SEARCH
+                    | FEATURE_AUDIO_PLAYER
+                    | FEATURE_HISTORY
+                    | FEATURE_FAVORITES
+                    | FEATURE_PLAYLISTS
+                    | FEATURE_DISCOVER
+                    | FEATURE_RADAR
+                    | FEATURE_RADIO_MODE
+                    | FEATURE_SEARCH_SUGGESTIONS
+                    | FEATURE_CHANNEL_BROWSER
+                    | FEATURE_LYRICS_SEARCH
+                    | FEATURE_AUTO_LYRICS
+                    | FEATURE_SPATIAL_AUDIO
+                    | FEATURE_AUDIO_NORMALIZATION
+                    | FEATURE_MONO_AUDIO
+                    | FEATURE_SOUND_EFFECTS
+                    | FEATURE_SPONSORBLOCK
+                    | FEATURE_GLOBAL_HOTKEYS
+            ),
+            _ => matches!(
+                def.id,
+                FEATURE_YOUTUBE_SEARCH
+                    | FEATURE_AUDIO_PLAYER
+                    | FEATURE_HISTORY
+                    | FEATURE_FAVORITES
+                    | FEATURE_PLAYLISTS
+                    | FEATURE_RADIO_MODE
+                    | FEATURE_SEARCH_SUGGESTIONS
+                    | FEATURE_CHANNEL_BROWSER
+                    | FEATURE_LYRICS_SEARCH
+                    | FEATURE_AUTO_LYRICS
+                    | FEATURE_SAVE_LYRICS
+                    | FEATURE_CLIPBOARD_DETECTION
+                    | FEATURE_EQUALIZER
+                    | FEATURE_SPATIAL_AUDIO
+                    | FEATURE_AUDIO_NORMALIZATION
+                    | FEATURE_MONO_AUDIO
+                    | FEATURE_SOUND_EFFECTS
+                    | FEATURE_SPONSORBLOCK
+                    | FEATURE_BOOKMARKS
+                    | FEATURE_SYSTEM_TRAY
+                    | FEATURE_GLOBAL_HOTKEYS
+            ),
+        };
+        set_feature_enabled(settings, def.id, enabled);
     }
 }
 
@@ -154,8 +268,63 @@ mod tests {
     fn disables_dependent_feature_and_hides_gated_tab() {
         let mut settings = AppSettings::default();
         set_feature_enabled(&mut settings, FEATURE_LYRICS_SEARCH, false);
+        assert_eq!(settings.enabled_features.get(FEATURE_AUTO_LYRICS), Some(&false));
+        assert_eq!(settings.enabled_features.get(FEATURE_SAVE_LYRICS), Some(&false));
         assert!(!is_feature_enabled(&settings, FEATURE_AUTO_LYRICS));
+        assert!(!is_feature_enabled(&settings, FEATURE_SAVE_LYRICS));
         assert!(!enabled_tab_keys(&settings).contains(&"lyrics".to_string()));
         assert!(enabled_tab_keys(&settings).contains(&"youtube".to_string()));
+    }
+
+    #[test]
+    fn cascade_disables_downloader_dependents_and_keeps_core_enabled() {
+        let mut settings = AppSettings::default();
+        set_feature_enabled(&mut settings, FEATURE_DOWNLOADER, false);
+        assert_eq!(settings.enabled_features.get(FEATURE_MP3_CONVERSION), Some(&false));
+        assert_eq!(settings.enabled_features.get(FEATURE_DOWNLOAD_NOTIFICATIONS), Some(&false));
+
+        set_feature_enabled(&mut settings, FEATURE_MP3_CONVERSION, true);
+        assert!(is_feature_enabled(&settings, FEATURE_DOWNLOADER));
+        assert!(is_feature_enabled(&settings, FEATURE_MP3_CONVERSION));
+
+        set_feature_enabled(&mut settings, FEATURE_YOUTUBE_SEARCH, false);
+        assert!(is_feature_enabled(&settings, FEATURE_YOUTUBE_SEARCH));
+    }
+
+    #[test]
+    fn apply_preset_configures_all_four_presets_and_fallback() {
+        let mut settings = AppSettings::default();
+
+        apply_preset(&mut settings, PRESET_MUSIC_PLAYER);
+        assert!(is_feature_enabled(&settings, FEATURE_YOUTUBE_SEARCH));
+        assert!(is_feature_enabled(&settings, FEATURE_LYRICS_SEARCH));
+        assert!(!is_feature_enabled(&settings, FEATURE_DISCOVER));
+        assert!(!is_feature_enabled(&settings, FEATURE_RADAR));
+        assert!(!is_feature_enabled(&settings, FEATURE_DOWNLOADER));
+        assert!(!is_feature_enabled(&settings, FEATURE_EQUALIZER));
+        assert!(!is_feature_enabled(&settings, FEATURE_VIDEO_PLAYER));
+
+        apply_preset(&mut settings, PRESET_MUSIC_DISCOVERY);
+        assert!(is_feature_enabled(&settings, FEATURE_DISCOVER));
+        assert!(is_feature_enabled(&settings, FEATURE_RADAR));
+        assert!(is_feature_enabled(&settings, FEATURE_RADIO_MODE));
+        assert!(is_feature_enabled(&settings, FEATURE_AUTO_LYRICS));
+        assert!(!is_feature_enabled(&settings, FEATURE_DOWNLOADER));
+
+        apply_preset(&mut settings, PRESET_POWER_USER);
+        for def in FEATURE_REGISTRY {
+            assert!(
+                is_feature_enabled(&settings, def.id),
+                "power_user should enable {}",
+                def.id
+            );
+        }
+
+        apply_preset(&mut settings, "unknown_preset_falls_back_to_recommended");
+        assert!(is_feature_enabled(&settings, FEATURE_EQUALIZER));
+        assert!(is_feature_enabled(&settings, FEATURE_SYSTEM_TRAY));
+        assert!(!is_feature_enabled(&settings, FEATURE_DISCOVER));
+        assert!(!is_feature_enabled(&settings, FEATURE_DOWNLOADER));
+        assert!(!is_feature_enabled(&settings, FEATURE_STATS));
     }
 }
