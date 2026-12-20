@@ -933,9 +933,6 @@ impl VlcEngine {
         // Silence WinMM/DSP first so any blocked audio callback unblocks immediately,
         // then run blocking libvlc_media_player_stop off the UI thread.
         self.paused.store(false, Ordering::Release);
-        if !attach_dsp {
-            self.dsp_active.store(false, Ordering::Release);
-        }
         if let Ok(mut pending) = self.pending_seek.lock() {
             *pending = None;
         }
