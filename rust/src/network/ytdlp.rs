@@ -797,8 +797,24 @@ fn resolve_youtube_video_fast_cached(url: &str) -> Result<ResolvedStream, String
             return Ok(hit);
         }
         let fast = innertube::resolve_video_stream_fast(&video_id)?;
+        let stream_url = if stream_proxy::is_proxyable_youtube_stream(
+            &fast.stream_url,
+            fast.content_length,
+        ) {
+            match stream_proxy::register_stream(
+                fast.stream_url.clone(),
+                fast.content_length.unwrap_or(0),
+                fast.mime_type.clone(),
+                fast.user_agent.clone(),
+            ) {
+                Ok(local_url) => local_url,
+                Err(_) => fast.stream_url,
+            }
+        } else {
+            fast.stream_url
+        };
         let resolved = ResolvedStream {
-            stream_url: fast.stream_url,
+            stream_url,
             title: fast.title,
             uploader: fast.uploader,
             duration_secs: fast.duration_secs,

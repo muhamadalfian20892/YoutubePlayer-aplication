@@ -229,13 +229,15 @@ fn apply_config_to_player(
                 (api.libvlc_audio_output_device_set)(player, std::ptr::null(), c_dev.as_ptr());
             }
         }
-        apply_eq_to_player(
-            api,
-            player,
-            cfg.eq.enabled,
-            cfg.eq.preamp_percent,
-            &cfg.eq.bands,
-        );
+        if cfg.eq.enabled {
+            apply_eq_to_player(
+                api,
+                player,
+                cfg.eq.enabled,
+                cfg.eq.preamp_percent,
+                &cfg.eq.bands,
+            );
+        }
         let _ = (api.libvlc_audio_set_volume)(player, cfg.volume.clamp(0, 100));
         if (cfg.rate - 1.0).abs() > 0.01 {
             let _ = (api.libvlc_media_player_set_rate)(player, cfg.rate.clamp(0.25, 2.0));
@@ -251,8 +253,10 @@ struct PcmBridge {
     scratch: Mutex<Vec<f32>>,
 }
 
+const MAX_PCM_CALLBACK_FRAMES: c_uint = 65_536;
+
 unsafe extern "C" fn on_pcm_play(data: *mut c_void, samples: *const c_void, count: c_uint, _pts: i64) {
-    if data.is_null() || samples.is_null() || count == 0 {
+    if data.is_null() || samples.is_null() || count == 0 || count > MAX_PCM_CALLBACK_FRAMES {
         return;
     }
     let bridge = &*(data as *const PcmBridge);
@@ -262,6 +266,9 @@ unsafe extern "C" fn on_pcm_play(data: *mut c_void, samples: *const c_void, coun
     let total_floats = (count as usize) * 2;
     let src = std::slice::from_raw_parts(samples as *const f32, total_floats);
     if let Ok(mut buf) = bridge.scratch.lock() {
+        if bridge.paused.load(Ordering::Acquire) || !bridge.dsp_active.load(Ordering::Acquire) {
+            return;
+        }
         buf.clear();
         buf.extend_from_slice(src);
         bridge.dsp.process_interleaved(&mut buf);
@@ -311,6 +318,7 @@ pub struct VlcEngine {
     active_player: Arc<RwLock<SyncPtr>>,
     config: Arc<Mutex<PlayerConfig>>,
     video_hwnd: Arc<AtomicUsize>,
+    dsp_active: Arc<AtomicBool>,
     dsp: Arc<SpatialAudioProcessor>,
     pcm_bridge: Option<Box<PcmBridge>>,
     paused: Arc<AtomicBool>,
@@ -401,6 +409,10 @@ fn should_attach_dsp(lossless_bypass: bool, is_video_mode: bool, has_pcm_bridge:
 /// must recreate a fresh `libvlc_media_player_t`.
 fn needs_player_recreate(has_played: bool, dsp_attached: bool, want_dsp: bool) -> bool {
     (dsp_attached && !want_dsp) || (has_played && !dsp_attached && want_dsp)
+}
+
+fn should_enforce_native_volume(dsp_active: bool, current_vol: i32, target_vol: i32) -> bool {
+    !dsp_active && current_vol >= 0 && current_vol != target_vol.clamp(0, 100)
 }
 
 impl VlcEngine {
@@ -707,10 +719,22 @@ impl VlcEngine {
                                 .unwrap_or_default();
 
                             if needs_player_recreate(has_played, dsp_attached, want_dsp) {
+                                // Stop old player FIRST and drain any in-flight `on_pcm_play` callback
+                                // before creating/swapping the new player to avoid amem memcpy races.
                                 worker_dsp_active.store(false, Ordering::Release);
                                 if !bridge_ptr.is_null() {
                                     unsafe {
                                         let bridge = &*(bridge_ptr as *const PcmBridge);
+                                        bridge.winmm.reset();
+                                    }
+                                }
+                                unsafe {
+                                    (worker_api.libvlc_media_player_stop)(player_ptr);
+                                }
+                                if !bridge_ptr.is_null() {
+                                    unsafe {
+                                        let bridge = &*(bridge_ptr as *const PcmBridge);
+                                        if let Ok(_drain) = bridge.scratch.lock() {}
                                         bridge.winmm.reset();
                                     }
                                 }
@@ -732,7 +756,6 @@ impl VlcEngine {
                                         old
                                     };
                                     unsafe {
-                                        (worker_api.libvlc_media_player_stop)(old_player);
                                         (worker_api.libvlc_media_player_release)(old_player);
                                     }
                                     player_ptr = new_player;
@@ -783,6 +806,43 @@ impl VlcEngine {
                                     );
                                 }
                             }
+                            // LibVLC 3.x WASAPI mmdevice ignores set_volume before play() opens
+                            // the audio session; enforce target volume immediately once aout opens.
+                            if !want_dsp {
+                                for _ in 0..40 {
+                                    if next_cmd.is_some() {
+                                        break;
+                                    }
+                                    if let Ok(peeked) = cmd_rx.try_recv() {
+                                        next_cmd = Some(peeked);
+                                        break;
+                                    }
+                                    let target_vol = worker_config
+                                        .lock()
+                                        .map(|c| c.volume.clamp(0, 100))
+                                        .unwrap_or(volume);
+                                    let cur = unsafe {
+                                        (worker_api.libvlc_audio_get_volume)(player_ptr)
+                                    };
+                                    if cur >= 0 {
+                                        if cur != target_vol {
+                                            unsafe {
+                                                let _ = (worker_api.libvlc_audio_set_volume)(
+                                                    player_ptr,
+                                                    target_vol,
+                                                );
+                                            }
+                                        }
+                                        let verify = unsafe {
+                                            (worker_api.libvlc_audio_get_volume)(player_ptr)
+                                        };
+                                        if verify == target_vol {
+                                            break;
+                                        }
+                                    }
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
+                            }
                             has_played = true;
                         }
                         VlcControlCmd::Shutdown => {
@@ -803,6 +863,7 @@ impl VlcEngine {
             active_player,
             config,
             video_hwnd,
+            dsp_active,
             dsp,
             pcm_bridge,
             paused,
@@ -825,6 +886,9 @@ impl VlcEngine {
         let attach_dsp = should_attach_dsp(lossless_bypass, is_video_mode, self.pcm_bridge.is_some());
         let volume = self.dsp.params().volume_percent.clamp(0, 100);
         self.paused.store(false, Ordering::Release);
+        if !attach_dsp {
+            self.dsp_active.store(false, Ordering::Release);
+        }
         if let Ok(mut pending) = self.pending_seek.lock() {
             *pending = None;
         }
@@ -869,6 +933,9 @@ impl VlcEngine {
         // Silence WinMM/DSP first so any blocked audio callback unblocks immediately,
         // then run blocking libvlc_media_player_stop off the UI thread.
         self.paused.store(false, Ordering::Release);
+        if !attach_dsp {
+            self.dsp_active.store(false, Ordering::Release);
+        }
         if let Ok(mut pending) = self.pending_seek.lock() {
             *pending = None;
         }
@@ -897,7 +964,29 @@ impl VlcEngine {
         unsafe { (self.api.libvlc_media_player_is_playing)(player.0) != 0 }
     }
 
+    fn enforce_native_volume(&self) {
+        if self.dsp_active.load(Ordering::Acquire) {
+            return;
+        }
+        let target = self
+            .config
+            .lock()
+            .map(|c| c.volume.clamp(0, 100))
+            .unwrap_or(100);
+        let player = self
+            .active_player
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let cur = (self.api.libvlc_audio_get_volume)(player.0);
+            if should_enforce_native_volume(false, cur, target) {
+                let _ = (self.api.libvlc_audio_set_volume)(player.0, target);
+            }
+        }
+    }
+
     pub fn state(&self) -> PlayerState {
+        self.enforce_native_volume();
         let player = self
             .active_player
             .read()
@@ -907,6 +996,7 @@ impl VlcEngine {
     }
 
     pub fn get_time_ms(&self) -> i64 {
+        self.enforce_native_volume();
         let live = {
             let player = self
                 .active_player
@@ -1211,6 +1301,14 @@ mod tests {
         assert!(!should_attach_dsp(true, false, true));
         assert!(!should_attach_dsp(false, true, true));
         assert!(!should_attach_dsp(false, false, false));
+    }
+
+    #[test]
+    fn native_volume_enforcement_triggers_only_when_drifted_in_native_mode() {
+        assert!(should_enforce_native_volume(false, 100, 35));
+        assert!(!should_enforce_native_volume(false, 35, 35));
+        assert!(!should_enforce_native_volume(false, -1, 35));
+        assert!(!should_enforce_native_volume(true, 100, 35));
     }
 
     #[test]

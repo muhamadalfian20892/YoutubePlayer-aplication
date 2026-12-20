@@ -1022,10 +1022,6 @@ pub fn resolve_audio_stream_fast(
     resolve_audio_stream_fast_with_lang(video_id, prefer_high_bitrate, "")
 }
 
-fn is_video_hls_manifest(manifest: &str) -> bool {
-    manifest.contains("#EXTM3U") && manifest.contains("#EXT-X-STREAM-INF")
-}
-
 /// Extracts the best non-ciphered muxed video+audio format (e.g. MP4 itag=22/18)
 /// from an InnerTube `/youtubei/v1/player` JSON payload.
 pub fn parse_player_muxed_video_stream(val: &Value) -> Option<FastAudioStream> {
@@ -1130,43 +1126,25 @@ pub fn parse_player_muxed_video_stream(val: &Value) -> Option<FastAudioStream> {
     })
 }
 
-fn fetch_video_hls_manifest(client: &Client, manifest_url: &str, user_agent: &str) -> Option<String> {
-    if !manifest_url.starts_with("http://") && !manifest_url.starts_with("https://") {
-        return None;
-    }
-    let resp = client
-        .get(manifest_url)
-        .header("User-Agent", user_agent)
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    let mut buf = Vec::with_capacity(16_384);
-    let _ = resp.take(65_536).read_to_end(&mut buf);
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    if is_video_hls_manifest(&text) {
-        Some(text)
-    } else {
-        None
-    }
+fn video_client_order() -> [PlayerClientKind; 3] {
+    [
+        PlayerClientKind::Android,
+        PlayerClientKind::VisionOs,
+        PlayerClientKind::Ios,
+    ]
 }
 
-/// Fast pure-Rust InnerTube video+audio stream resolver (`VISIONOS 1.02` -> `IOS` -> `ANDROID`).
-/// Prefers verified `hlsManifestUrl` (full adaptive video+audio) or muxed `formats` (`itag=22`/`18` MP4)
-/// so the Video Player Window always receives a real playable video stream without waiting on yt-dlp.
+/// Fast pure-Rust InnerTube video+audio stream resolver (`ANDROID` -> `VISIONOS` -> `IOS`).
+/// Prefers a verified direct muxed `video/mp4` stream (`itag=22`/`18`, playable via `stream_proxy`
+/// with zero User-Agent/HLS issues in LibVLC 3.x) before letting `ytdlp` fall back to `yt-dlp.exe`.
 pub fn resolve_video_stream_fast(video_id: &str) -> Result<FastAudioStream, String> {
     let client = fast_player_client()?;
     let mut visitor_data = get_visitor_data(client)?;
     let mut refreshed_visitor = false;
 
-    let kinds = [
-        PlayerClientKind::VisionOs,
-        PlayerClientKind::Ios,
-        PlayerClientKind::Android,
-    ];
     let mut last_err = String::from("No direct InnerTube video stream available");
 
-    for kind in kinds {
+    for kind in video_client_order() {
         let mut retries = 0u8;
         loop {
             let req = build_player_client_request(kind, video_id, &visitor_data);
@@ -1237,54 +1215,6 @@ pub fn resolve_video_stream_fast(video_id: &str) -> Result<FastAudioStream, Stri
                 if !status.eq_ignore_ascii_case("OK") {
                     last_err = format!("Video playability status: {}", status);
                     break;
-                }
-            }
-
-            let details = val.get("videoDetails");
-            let title = details
-                .and_then(|d| d.get("title"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Unknown Title")
-                .to_string();
-            let uploader = details
-                .and_then(|d| d.get("author"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Unknown Artist")
-                .to_string();
-            let duration_secs = details
-                .and_then(|d| d.get("lengthSeconds"))
-                .and_then(|v| {
-                    v.as_u64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                })
-                .unwrap_or(0);
-
-            if let Some(hls_url) = val
-                .pointer("/streamingData/hlsManifestUrl")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                if let Some(manifest) = fetch_video_hls_manifest(client, hls_url, req.ua) {
-                    let audio_tracks = parse_hls_audio_tracks(&manifest, true);
-                    let active_id = audio_tracks
-                        .iter()
-                        .find(|t| t.is_default)
-                        .or_else(|| audio_tracks.first())
-                        .map(|t| t.id.clone())
-                        .unwrap_or_default();
-                    return Ok(FastAudioStream {
-                        stream_url: hls_url.to_string(),
-                        title,
-                        uploader,
-                        duration_secs,
-                        content_length: None,
-                        mime_type: "application/vnd.apple.mpegurl".to_string(),
-                        user_agent: req.ua.to_string(),
-                        audio_tracks,
-                        active_audio_track_id: active_id,
-                    });
                 }
             }
 
@@ -1553,13 +1483,37 @@ fn parse_channel_lockup(
     browse_id: &str,
     ch_url: &str,
 ) -> Option<TrackItem> {
-    let vid = lvm.get("contentId")?.as_str()?;
+    if let Some(ctype) = lvm.get("contentType").and_then(|v| v.as_str()) {
+        if ctype.starts_with("LOCKUP_CONTENT_TYPE_") && ctype != "LOCKUP_CONTENT_TYPE_VIDEO" {
+            return None;
+        }
+    }
+    let vid = lvm.get("contentId")?.as_str()?.trim();
+    if vid.len() != 11
+        || !vid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
     let title = lvm
         .pointer("/metadata/lockupMetadataViewModel/title/content")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("Unknown Title")
         .to_string();
+    let meta_uploader = lvm
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text/content")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let uploader = if let Some(u) = meta_uploader {
+        u.to_string()
+    } else if !channel_title.is_empty() {
+        channel_title.to_string()
+    } else {
+        "Unknown Artist".to_string()
+    };
     let mut dur_str = String::new();
     if let Some(overlays) = lvm
         .pointer("/contentImage/thumbnailViewModel/overlays")
@@ -1586,11 +1540,7 @@ fn parse_channel_lockup(
     Some(TrackItem {
         id: vid.to_string(),
         title,
-        uploader: if channel_title.is_empty() {
-            "Unknown Channel".to_string()
-        } else {
-            channel_title.to_string()
-        },
+        uploader,
         url: format!("https://www.youtube.com/watch?v={}", vid),
         duration: parse_duration_str(&dur_str),
         duration_string: dur_str,
@@ -2044,12 +1994,24 @@ fn collect_ytmusic_items(val: &Value, out: &mut Vec<TrackItem>, seen: &mut std::
 fn collect_video_renderers(val: &Value, out: &mut Vec<TrackItem>) {
     match val {
         Value::Object(map) => {
-            for key in ["videoRenderer", "playlistVideoRenderer", "gridVideoRenderer"] {
+            for key in [
+                "videoRenderer",
+                "playlistVideoRenderer",
+                "playlistPanelVideoRenderer",
+                "gridVideoRenderer",
+            ] {
                 if let Some(vr) = map.get(key) {
                     if let Some(track) = parse_video_renderer(vr) {
                         if !out.iter().any(|t| t.id == track.id) {
                             out.push(track);
                         }
+                    }
+                }
+            }
+            if let Some(lvm) = map.get("lockupViewModel") {
+                if let Some(track) = parse_channel_lockup(lvm, "", "", "") {
+                    if !out.iter().any(|t| t.id == track.id) {
+                        out.push(track);
                     }
                 }
             }
@@ -2556,11 +2518,77 @@ mod tests {
         assert_eq!(vid.title, "Demo Video");
         assert_eq!(vid.duration_secs, 125);
 
-        assert!(is_video_hls_manifest(
-            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nhttps://example.invalid/720.m3u8"
-        ));
-        assert!(!is_video_hls_manifest(
-            "#EXTM3U\n#EXTINF:5.0,\nhttps://example.invalid/audio_only.ts"
-        ));
+        assert_eq!(video_client_order()[0], PlayerClientKind::Android);
+    }
+
+    #[test]
+    fn collects_playlist_lockup_view_models_and_skips_non_videos() {
+        let playlist_browse = json!({
+            "contents": {
+                "items": [
+                    {
+                        "lockupViewModel": {
+                            "contentId": "Ddm7VUgw5Vw",
+                            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                            "metadata": {
+                                "lockupMetadataViewModel": {
+                                    "title": { "content": "Chart Hit 1" },
+                                    "metadata": {
+                                        "contentMetadataViewModel": {
+                                            "metadataRows": [{
+                                                "metadataParts": [{
+                                                    "text": { "content": "Play DMF" }
+                                                }]
+                                            }]
+                                        }
+                                    }
+                                }
+                            },
+                            "contentImage": {
+                                "thumbnailViewModel": {
+                                    "overlays": [{
+                                        "thumbnailBottomOverlayViewModel": {
+                                            "badges": [{
+                                                "thumbnailBadgeViewModel": { "text": "2:58" }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "lockupViewModel": {
+                            "contentId": "PL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i",
+                            "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                            "metadata": {
+                                "lockupMetadataViewModel": {
+                                    "title": { "content": "Not A Video" }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "playlistPanelVideoRenderer": {
+                            "videoId": "dQw4w9WgXcQ",
+                            "title": { "simpleText": "Panel Song" },
+                            "shortBylineText": { "runs": [{ "text": "Rick Astley" }] },
+                            "lengthText": { "simpleText": "3:33" }
+                        }
+                    }
+                ]
+            }
+        });
+
+        let mut out = Vec::new();
+        collect_video_renderers(&playlist_browse, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].id, "Ddm7VUgw5Vw");
+        assert_eq!(out[0].title, "Chart Hit 1");
+        assert_eq!(out[0].uploader, "Play DMF");
+        assert_eq!(out[0].duration, 178);
+        assert_eq!(out[1].id, "dQw4w9WgXcQ");
+        assert_eq!(out[1].title, "Panel Song");
+        assert_eq!(out[1].uploader, "Rick Astley");
     }
 }
