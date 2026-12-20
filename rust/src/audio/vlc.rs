@@ -254,6 +254,16 @@ struct PcmBridge {
 }
 
 const MAX_PCM_CALLBACK_FRAMES: c_uint = 65_536;
+// LibVLC 3.x amem outputs signed 16-bit LE stereo PCM (s16l, 4 bytes/frame) even when FL32 is requested.
+const AMEM_PCM_FORMAT: &str = "S16N";
+
+#[inline]
+fn decode_s16n_to_f32(src: &[i16], dst: &mut Vec<f32>) {
+    const INV_S16: f32 = 1.0 / 32768.0;
+    dst.clear();
+    dst.reserve(src.len());
+    dst.extend(src.iter().map(|&s| s as f32 * INV_S16));
+}
 
 unsafe extern "C" fn on_pcm_play(data: *mut c_void, samples: *const c_void, count: c_uint, _pts: i64) {
     if data.is_null() || samples.is_null() || count == 0 || count > MAX_PCM_CALLBACK_FRAMES {
@@ -263,14 +273,13 @@ unsafe extern "C" fn on_pcm_play(data: *mut c_void, samples: *const c_void, coun
     if bridge.paused.load(Ordering::Acquire) || !bridge.dsp_active.load(Ordering::Acquire) {
         return;
     }
-    let total_floats = (count as usize) * 2;
-    let src = std::slice::from_raw_parts(samples as *const f32, total_floats);
+    let total_samples = (count as usize) * 2;
+    let src = std::slice::from_raw_parts(samples as *const i16, total_samples);
     if let Ok(mut buf) = bridge.scratch.lock() {
         if bridge.paused.load(Ordering::Acquire) || !bridge.dsp_active.load(Ordering::Acquire) {
             return;
         }
-        buf.clear();
-        buf.extend_from_slice(src);
+        decode_s16n_to_f32(src, &mut buf);
         bridge.dsp.process_interleaved(&mut buf);
         if !bridge.paused.load(Ordering::Acquire) && bridge.dsp_active.load(Ordering::Acquire) {
             bridge.winmm.write_f32(&buf);
@@ -765,7 +774,7 @@ impl VlcEngine {
 
                             if want_dsp && !dsp_attached {
                                 worker_dsp_active.store(true, Ordering::Release);
-                                let fmt = CString::new("FL32").unwrap();
+                                let fmt = CString::new(AMEM_PCM_FORMAT).unwrap();
                                 unsafe {
                                     (worker_api.libvlc_audio_set_format)(
                                         player_ptr,
@@ -1298,6 +1307,19 @@ mod tests {
         assert!(!should_attach_dsp(true, false, true));
         assert!(!should_attach_dsp(false, true, true));
         assert!(!should_attach_dsp(false, false, false));
+    }
+
+    #[test]
+    fn converts_s16n_interleaved_to_normalized_f32() {
+        assert_eq!(AMEM_PCM_FORMAT, "S16N");
+        let mut out = vec![99.0f32];
+        decode_s16n_to_f32(&[i16::MIN, -16384, 0, 16384, i16::MAX], &mut out);
+        assert_eq!(out.len(), 5);
+        assert!((out[0] - (-1.0)).abs() < 1e-6);
+        assert!((out[1] - (-0.5)).abs() < 1e-6);
+        assert_eq!(out[2], 0.0);
+        assert!((out[3] - 0.5).abs() < 1e-6);
+        assert!((out[4] - (32767.0 / 32768.0)).abs() < 1e-6);
     }
 
     #[test]
