@@ -10,7 +10,7 @@ use crate::core::utils::parse_duration_str;
 use crate::network::stream_proxy;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const IOS_UA: &str = "com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 const ANDROID_UA: &str = "com.google.android.youtube/21.02.35 (Linux; U; Android 11) gzip";
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
@@ -659,10 +659,6 @@ fn fetch_hls_audio_tracks(
     Vec::new()
 }
 
-fn needs_multi_audio_upgrade(stream: &FastAudioStream) -> bool {
-    stream.audio_tracks.len() == 1 && !stream.audio_tracks[0].lang_code.is_empty()
-}
-
 fn apply_hls_tracks_if_richer(
     stream: &mut FastAudioStream,
     hls_tracks: Vec<AudioTrackOption>,
@@ -725,22 +721,30 @@ fn build_player_client_request(
         PlayerClientKind::VisionOs => PlayerClientRequest {
             ua: SAFARI_UA,
             client_name_id: "101",
-            client_version: "0.1",
+            client_version: "1.02",
             payload: json!({
                 "videoId": video_id,
                 "contentCheckOk": true,
                 "racyCheckOk": true,
+                "playbackContext": {
+                    "contentPlaybackContext": {
+                        "html5Preference": "HTML5_PREF_WANTS"
+                    }
+                },
                 "context": {
                     "client": {
                         "clientName": "VISIONOS",
-                        "clientVersion": "0.1",
+                        "clientVersion": "1.02",
                         "osName": "visionOS",
-                        "osVersion": "1.3.21O771",
+                        "osVersion": "26.5.23O471",
                         "deviceMake": "Apple",
-                        "deviceModel": "RealityDevice14,1",
+                        "deviceModel": "RealityDevice17,1",
+                        "userAgent": SAFARI_UA,
                         "visitorData": visitor_data,
                         "hl": "en",
-                        "gl": "US"
+                        "gl": "US",
+                        "timeZone": "UTC",
+                        "utcOffsetMinutes": 0
                     }
                 }
             }),
@@ -802,12 +806,29 @@ fn should_refresh_visitor_for_playability(val: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Probes a candidate stream with YouTube's bounded `&range=0-16383` (never open-ended `Range: bytes=0-`).
-fn probe_candidate_bounded(client: &Client, url: &str, user_agent: &str) -> bool {
+fn probe_range_for_content_length(content_length: Option<u64>) -> (u64, u64) {
+    // YouTube PO-token-gated clients (e.g. IOS/ANDROID) allow range 0-262143 and return HTTP 403
+    // starting at byte 262144. Probing 16 KiB at offset 262144 catches 403-after-256KB streams in 1 RTT.
+    if content_length.map(|len| len > 300_000).unwrap_or(false) {
+        (262_144, 278_527)
+    } else {
+        (0, 16_383)
+    }
+}
+
+/// Probes a candidate stream with a bounded 16 KiB `&range=` request (never open-ended `Range: bytes=0-`),
+/// probing past 256 KiB when stream length allows so PO-token 403-after-256KB URLs are rejected immediately.
+fn probe_candidate_bounded(
+    client: &Client,
+    url: &str,
+    user_agent: &str,
+    content_length: Option<u64>,
+) -> bool {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return false;
     }
-    let probe_url = stream_proxy::with_range_param(url, 0, 16_383);
+    let (start, end) = probe_range_for_content_length(content_length);
+    let probe_url = stream_proxy::with_range_param(url, start, end);
     match client
         .get(&probe_url)
         .header("User-Agent", user_agent)
@@ -822,8 +843,9 @@ fn probe_candidate_bounded(client: &Client, url: &str, user_agent: &str) -> bool
 }
 
 /// Fast pure-Rust InnerTube `/youtubei/v1/player` audio stream resolver with language preference.
-/// Prioritizes `VISIONOS` with session-cached `visitorData`, falling back to `IOS` and `ANDROID`,
-/// and validates candidates with a bounded `&range=0-16383` probe.
+/// Prioritizes `VISIONOS` 1.02 (which exposes all direct `audio/mp4` multi-audio dubs with full byte-range
+/// access plus `maudio/1` HLS fallback), falling back to `IOS` and `ANDROID`, and validates candidates
+/// past the 256 KiB PO-token boundary with a single bounded 16 KiB `&range=` probe.
 pub fn resolve_audio_stream_fast_with_lang(
     video_id: &str,
     prefer_high_bitrate: bool,
@@ -840,7 +862,6 @@ pub fn resolve_audio_stream_fast_with_lang(
     ];
 
     let mut last_err = String::from("No direct InnerTube audio stream available");
-    let mut fallback_single_track: Option<(FastAudioStream, Option<String>)> = None;
 
     for kind in kinds {
         let mut decode_retries = 0u8;
@@ -850,6 +871,7 @@ pub fn resolve_audio_stream_fast_with_lang(
                 .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .header("User-Agent", req.ua)
                 .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Origin", "https://www.youtube.com")
                 .header("X-YouTube-Client-Name", req.client_name_id)
                 .header("X-YouTube-Client-Version", req.client_version)
                 .header("X-Goog-Visitor-Id", &visitor_data)
@@ -931,14 +953,12 @@ pub fn resolve_audio_stream_fast_with_lang(
                 parse_player_audio_stream_with_lang(&val, prefer_high_bitrate, preferred_lang)
             {
                 stream.user_agent = req.ua.to_string();
-                if probe_candidate_bounded(client, &stream.stream_url, &stream.user_agent) {
-                    // VISIONOS strips dubbed tracks from adaptiveFormats even on multi-audio videos
-                    // (which still carry an audioTrack lang_code like "en.4"). Keep it as a safe
-                    // fallback and query IOS next to get all direct audio/mp4 dubs!
-                    if kind == PlayerClientKind::VisionOs && needs_multi_audio_upgrade(&stream) {
-                        fallback_single_track = Some((stream, hls_manifest_url));
-                        break;
-                    }
+                if probe_candidate_bounded(
+                    client,
+                    &stream.stream_url,
+                    &stream.user_agent,
+                    stream.content_length,
+                ) {
                     if stream.audio_tracks.len() < 2 {
                         if let Some(ref hls_url) = hls_manifest_url {
                             let hls_tracks = fetch_hls_audio_tracks(
@@ -956,15 +976,6 @@ pub fn resolve_audio_stream_fast_with_lang(
             }
             break;
         }
-    }
-
-    if let Some((mut stream, hls_manifest_url)) = fallback_single_track {
-        if let Some(ref hls_url) = hls_manifest_url {
-            let hls_tracks =
-                fetch_hls_audio_tracks(client, hls_url, &stream.user_agent, prefer_high_bitrate);
-            apply_hls_tracks_if_richer(&mut stream, hls_tracks, preferred_lang);
-        }
-        return Ok(stream);
     }
 
     Err(last_err)
@@ -1518,12 +1529,22 @@ mod tests {
     fn builds_visionos_client_request_with_visitor_data_and_playability_refresh() {
         let req = build_player_client_request(PlayerClientKind::VisionOs, "zuPFcGSVqME", "CgtTEST123");
         assert_eq!(req.client_name_id, "101");
-        assert_eq!(req.client_version, "0.1");
+        assert_eq!(req.client_version, "1.02");
         assert!(req.ua.contains("Safari/605.1.15"));
         assert_eq!(req.payload.pointer("/context/client/clientName").and_then(|v| v.as_str()), Some("VISIONOS"));
         assert_eq!(req.payload.pointer("/context/client/osName").and_then(|v| v.as_str()), Some("visionOS"));
-        assert_eq!(req.payload.pointer("/context/client/deviceModel").and_then(|v| v.as_str()), Some("RealityDevice14,1"));
+        assert_eq!(req.payload.pointer("/context/client/deviceModel").and_then(|v| v.as_str()), Some("RealityDevice17,1"));
         assert_eq!(req.payload.pointer("/context/client/visitorData").and_then(|v| v.as_str()), Some("CgtTEST123"));
+        assert_eq!(
+            req.payload
+                .pointer("/playbackContext/contentPlaybackContext/html5Preference")
+                .and_then(|v| v.as_str()),
+            Some("HTML5_PREF_WANTS")
+        );
+
+        assert_eq!(probe_range_for_content_length(Some(14_563_241)), (262_144, 278_527));
+        assert_eq!(probe_range_for_content_length(Some(100_000)), (0, 16_383));
+        assert_eq!(probe_range_for_content_length(None), (0, 16_383));
 
         assert!(should_refresh_visitor_for_playability(&json!({"playabilityStatus": {"status": "UNPLAYABLE"}})));
         assert!(should_refresh_visitor_for_playability(&json!({"playabilityStatus": {"status": "LOGIN_REQUIRED"}})));
@@ -1679,7 +1700,6 @@ mod tests {
         assert!(lo[0].url.contains("/itag/233/"));
         assert!(lo[1].url.contains("/itag/233/"));
 
-        // Verify upgrade detection on VISIONOS single-track audioTrack vs standard single-language video.
         let mut visionos_single = FastAudioStream {
             stream_url: "https://rr1.googlevideo.com/videoplayback?itag=140".to_string(),
             title: "Multi".to_string(),
@@ -1699,7 +1719,6 @@ mod tests {
                 mime_type: "audio/mp4".to_string(),
             }],
         };
-        assert!(needs_multi_audio_upgrade(&visionos_single));
 
         apply_hls_tracks_if_richer(&mut visionos_single, hi, "id");
         assert_eq!(visionos_single.audio_tracks.len(), 2);

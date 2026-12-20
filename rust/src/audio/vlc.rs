@@ -460,8 +460,57 @@ impl VlcEngine {
                                     }
                                 }
                             }
-                            unsafe {
-                                (worker_api.libvlc_media_player_set_time)(player_ptr, target_ms);
+                            // If a Seek arrives right after LoadAndPlay while LibVLC is still Opening,
+                            // wait briefly until media is seekable (interruptible by any newer command).
+                            let mut aborted = false;
+                            for _ in 0..60 {
+                                let st = PlayerState::from_raw(unsafe {
+                                    (worker_api.libvlc_media_player_get_state)(player_ptr)
+                                });
+                                if !matches!(st, PlayerState::NothingSpecial | PlayerState::Opening)
+                                {
+                                    break;
+                                }
+                                if matches!(
+                                    next_cmd,
+                                    Some(
+                                        VlcControlCmd::Stop
+                                            | VlcControlCmd::LoadAndPlay { .. }
+                                            | VlcControlCmd::Shutdown
+                                    )
+                                ) {
+                                    aborted = true;
+                                    break;
+                                }
+                                if next_cmd.is_none() {
+                                    if let Ok(peeked) = cmd_rx.try_recv() {
+                                        match peeked {
+                                            VlcControlCmd::Seek(newer_ms) => target_ms = newer_ms,
+                                            other => {
+                                                let cancels = matches!(
+                                                    other,
+                                                    VlcControlCmd::Stop
+                                                        | VlcControlCmd::LoadAndPlay { .. }
+                                                        | VlcControlCmd::Shutdown
+                                                );
+                                                next_cmd = Some(other);
+                                                if cancels {
+                                                    aborted = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            if !aborted {
+                                unsafe {
+                                    (worker_api.libvlc_media_player_set_time)(
+                                        player_ptr,
+                                        target_ms,
+                                    );
+                                }
                             }
                         }
                         VlcControlCmd::Stop => unsafe {
