@@ -55,8 +55,8 @@ mod inner {
                     Some(&mut handle),
                     WAVE_MAPPER,
                     &fmt,
-                    None,
-                    None,
+                    0,
+                    0,
                     CALLBACK_NULL,
                 )
             };

@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const WM_APP_EVENT: u32 = WM_USER + 100;
 pub const WM_TRAY_ICON: u32 = WM_USER + 101;
 pub const TRAY_ICON_ID: u32 = 1;
+pub const TBM_GETPOS: u32 = WM_USER;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

@@ -11,7 +11,6 @@ use crate::network::lyrics::LyricsResult;
 use crate::network::sponsorblock::SponsorSegment;
 use crate::network::ytdlp::{ChapterInfo, CommentItem};
 
-#[derive(Debug)]
 pub enum UiEvent {
     VlcReady(Result<VlcEngine, String>),
     SearchDone {

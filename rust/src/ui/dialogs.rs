@@ -4,7 +4,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HBRUSH, HFONT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{TBM_GETPOS, TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN};
+use windows::Win32::UI::Controls::{TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::state::SharedState;
 use super::win32_helpers::{
     create_control, get_text, listbox_add, listbox_clear, listbox_get_sel, listbox_set_sel,
-    set_text, wide,
+    set_text, wide, TBM_GETPOS,
 };
 use crate::core::constants::{
     EQUALIZER_BANDS, EQUALIZER_FREQUENCIES, EQUALIZER_PRESETS, SPATIAL_AUDIO_PRESETS,

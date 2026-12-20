@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, TBM_GETPOS, TBM_SETPOS,
+    InitCommonControlsEx, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, NMHDR, TBM_SETPOS,
     TBM_SETRANGEMAX, TBM_SETRANGEMIN, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW,
     TCM_SETCURSEL, TCN_SELCHANGE,
 };
@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW,
     CS_VREDRAW, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, FCONTROL, FSHIFT, FVIRTKEY, HACCEL,
     HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, LBS_NOTIFY, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MSG, NMHDR, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE,
+    MF_STRING, MSG, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
     WM_DESTROY, WM_HOTKEY, WM_HSCROLL, WM_LBUTTONDBLCLK, WM_NOTIFY, WM_SIZE, WM_TIMER, WNDCLASSW,
     WS_BORDER, WS_CHILD, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
@@ -46,7 +46,7 @@ use super::state::{AppState, DownloadTask, SharedState, UiEvent};
 use super::win32_helpers::{
     add_or_update_tray, create_control, create_ui_font, get_text, listbox_add, listbox_clear,
     listbox_get_sel, listbox_set_sel, open_file_dialog, remove_tray, save_file_dialog, set_text,
-    show_error, show_info, wide, WM_APP_EVENT, WM_TRAY_ICON,
+    show_error, show_info, wide, TBM_GETPOS, WM_APP_EVENT, WM_TRAY_ICON,
 };
 use crate::audio::sound_fx;
 use crate::audio::vlc::{PlayerState, VlcEngine};
@@ -883,7 +883,7 @@ fn build_ui(
     let dark_bg = unsafe { CreateSolidBrush(COLORREF(0x0024211E)) };
     let light_bg = unsafe { CreateSolidBrush(COLORREF(0x00F5F5F5)) };
 
-    let mut ui = MainUi {
+    let ui = MainUi {
         hwnd,
         font,
         state,

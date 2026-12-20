@@ -123,15 +123,15 @@ pub fn is_running() -> bool {
         Ok(g) => g,
         Err(_) => return false,
     };
-    let Some(client) = guard.client.as_ref() else {
-        return false;
+    let test_fn = match guard.client.as_ref() {
+        Some(c) => c.test_if_running,
+        None => return false,
     };
     if guard.last_check.elapsed() < Duration::from_secs(2) {
         return guard.running;
     }
     guard.last_check = Instant::now();
-    guard.running = client
-        .test_if_running
+    guard.running = test_fn
         .map(|f| unsafe { f() == 0 })
         .unwrap_or(false);
     guard.running
@@ -166,13 +166,13 @@ pub fn speak_with(text: &str, verbosity: &str, cancel: bool) {
         return;
     }
 
-    let Some(client) = guard.client.as_ref() else {
-        return;
+    let (test_fn, cancel_fn, speak_fn) = match guard.client.as_ref() {
+        Some(c) => (c.test_if_running, c.cancel_speech, c.speak_text),
+        None => return,
     };
     if guard.last_check.elapsed() >= Duration::from_secs(2) {
         guard.last_check = Instant::now();
-        guard.running = client
-            .test_if_running
+        guard.running = test_fn
             .map(|f| unsafe { f() == 0 })
             .unwrap_or(false);
     }
@@ -187,12 +187,12 @@ pub fn speak_with(text: &str, verbosity: &str, cancel: bool) {
     let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         if cancel {
-            if let Some(cancel_fn) = client.cancel_speech {
-                let _ = cancel_fn();
+            if let Some(cancel_f) = cancel_fn {
+                let _ = cancel_f();
             }
         }
-        if let Some(speak_fn) = client.speak_text {
-            let _ = speak_fn(wide.as_ptr());
+        if let Some(speak_f) = speak_fn {
+            let _ = speak_f(wide.as_ptr());
         }
     }
 }
