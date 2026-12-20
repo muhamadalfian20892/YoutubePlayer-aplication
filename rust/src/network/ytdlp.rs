@@ -1072,6 +1072,18 @@ mod tests {
         assert!(proxied.starts_with("http://127.0.0.1:"));
         assert!(proxied.ends_with(".m4a"));
         assert!(stream_proxy::is_proxy_url_registered(&proxied));
+
+        let hls = AudioTrackOption {
+            id: "id.hls".to_string(),
+            display_name: "Indonesian".to_string(),
+            lang_code: "id".to_string(),
+            is_default: false,
+            url: "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8"
+                .to_string(),
+            content_length: None,
+            mime_type: "application/vnd.apple.mpegurl".to_string(),
+        };
+        assert_eq!(proxy_audio_track(&hls, ""), hls.url);
     }
 
     #[test]

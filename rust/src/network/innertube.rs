@@ -37,7 +37,8 @@ fn fast_player_client() -> Result<&'static Client, String> {
         return Ok(c);
     }
     let client = Client::builder()
-        .timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(8))
         .build()
         .map_err(|e| e.to_string())?;
     let _ = FAST_PLAYER_CLIENT.set(client);
@@ -461,6 +462,246 @@ pub fn parse_player_audio_stream(val: &Value, prefer_high_bitrate: bool) -> Opti
     parse_player_audio_stream_with_lang(val, prefer_high_bitrate, "")
 }
 
+fn parse_hls_attr_list(rest: &str) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            break;
+        }
+        let key = rest[key_start..i].trim().to_ascii_uppercase();
+        i += 1; // skip '='
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1; // skip opening quote
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let v = rest[val_start..i].to_string();
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+            v
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            rest[val_start..i].trim().to_string()
+        };
+        if !key.is_empty() {
+            attrs.push((key, val));
+        }
+    }
+    attrs
+}
+
+fn hls_audio_quality_rank(group_id: &str, uri: &str) -> u32 {
+    if let Ok(n) = group_id.trim().parse::<u32>() {
+        return n;
+    }
+    if uri.contains("/itag/234/") || uri.contains("itag=234") {
+        234
+    } else if uri.contains("/itag/233/") || uri.contains("itag=233") {
+        233
+    } else {
+        100
+    }
+}
+
+/// Parses `#EXT-X-MEDIA` audio tracks from an HLS master playlist into deduplicated `AudioTrackOption`s.
+pub fn parse_hls_audio_tracks(manifest: &str, prefer_high_bitrate: bool) -> Vec<AudioTrackOption> {
+    struct HlsCandidate {
+        option: AudioTrackOption,
+        quality_rank: u32,
+    }
+
+    let mut grouped: HashMap<(String, String), Vec<HlsCandidate>> = HashMap::new();
+    for raw_line in manifest.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") else {
+            continue;
+        };
+        let attrs = parse_hls_attr_list(rest);
+        let get = |k: &str| -> Option<&str> {
+            attrs
+                .iter()
+                .find(|(ak, _)| ak == k)
+                .map(|(_, v)| v.as_str())
+        };
+        if !get("TYPE")
+            .map(|t| t.eq_ignore_ascii_case("AUDIO"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(uri) = get("URI").map(str::trim).filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        if !uri.starts_with("http://") && !uri.starts_with("https://") {
+            continue;
+        }
+        let group_id = get("GROUP-ID").unwrap_or("").trim();
+        let lang_code = get("LANGUAGE")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let display_name = get("NAME")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                if !lang_code.is_empty() {
+                    lang_code.clone()
+                } else {
+                    "Original".to_string()
+                }
+            });
+        let is_default = get("DEFAULT")
+            .map(|d| d.eq_ignore_ascii_case("YES"))
+            .unwrap_or(false);
+        let id = if !lang_code.is_empty() {
+            format!("{}.hls", lang_code)
+        } else {
+            format!("hls.{}", display_name.to_ascii_lowercase())
+        };
+        let key = (lang_code.clone(), display_name.to_ascii_lowercase());
+        let quality_rank = hls_audio_quality_rank(group_id, uri);
+        grouped.entry(key).or_default().push(HlsCandidate {
+            option: AudioTrackOption {
+                id,
+                display_name,
+                lang_code,
+                is_default,
+                url: uri.to_string(),
+                content_length: None,
+                mime_type: "application/vnd.apple.mpegurl".to_string(),
+            },
+            quality_rank,
+        });
+    }
+
+    let mut tracks: Vec<AudioTrackOption> = Vec::with_capacity(grouped.len());
+    for (_, group) in grouped {
+        let best = if prefer_high_bitrate {
+            group.into_iter().max_by_key(|c| c.quality_rank)
+        } else {
+            group.into_iter().min_by_key(|c| c.quality_rank)
+        };
+        if let Some(c) = best {
+            tracks.push(c.option);
+        }
+    }
+
+    if !tracks.is_empty() && !tracks.iter().any(|t| t.is_default) {
+        if let Some(orig) = tracks
+            .iter_mut()
+            .find(|t| t.display_name.to_ascii_lowercase().contains("original"))
+        {
+            orig.is_default = true;
+        } else if let Some(first) = tracks.first_mut() {
+            first.is_default = true;
+        }
+    }
+
+    tracks.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    tracks
+}
+
+fn fetch_hls_audio_tracks(
+    client: &Client,
+    manifest_url: &str,
+    user_agent: &str,
+    prefer_high_bitrate: bool,
+) -> Vec<AudioTrackOption> {
+    if !manifest_url.starts_with("http://") && !manifest_url.starts_with("https://") {
+        return Vec::new();
+    }
+    for attempt in 0..2 {
+        if let Ok(resp) = client
+            .get(manifest_url)
+            .header("User-Agent", user_agent)
+            .send()
+        {
+            if let Ok(ok_resp) = resp.error_for_status() {
+                if let Ok(bytes) = ok_resp.bytes() {
+                    if !bytes.is_empty() {
+                        let text = String::from_utf8_lossy(&bytes);
+                        return parse_hls_audio_tracks(&text, prefer_high_bitrate);
+                    }
+                }
+            }
+        }
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+    Vec::new()
+}
+
+fn needs_multi_audio_upgrade(stream: &FastAudioStream) -> bool {
+    stream.audio_tracks.len() == 1 && !stream.audio_tracks[0].lang_code.is_empty()
+}
+
+fn apply_hls_tracks_if_richer(
+    stream: &mut FastAudioStream,
+    hls_tracks: Vec<AudioTrackOption>,
+    preferred_lang: &str,
+) {
+    if hls_tracks.len() <= stream.audio_tracks.len() {
+        return;
+    }
+    let prev_default = stream.audio_tracks.iter().find(|t| t.is_default).cloned();
+    stream.audio_tracks = hls_tracks;
+    if let Some(chosen) = select_audio_track(&stream.audio_tracks, preferred_lang).cloned() {
+        // Keep the direct audio/mp4 stream URL when the selected track is the same default language
+        // so normal playback still uses the fast local Range proxy, while switching to a dub uses its HLS URI.
+        let keep_direct = prev_default
+            .as_ref()
+            .map(|d| !d.lang_code.is_empty() && d.lang_code == chosen.lang_code && chosen.is_default)
+            .unwrap_or(false);
+        if keep_direct {
+            if let Some(d) = prev_default {
+                if let Some(slot) = stream
+                    .audio_tracks
+                    .iter_mut()
+                    .find(|t| t.id == chosen.id)
+                {
+                    slot.url = d.url;
+                    slot.content_length = d.content_length;
+                    slot.mime_type = d.mime_type;
+                }
+            }
+            stream.active_audio_track_id = chosen.id;
+        } else {
+            stream.stream_url = chosen.url;
+            stream.content_length = chosen.content_length;
+            stream.mime_type = chosen.mime_type;
+            stream.active_audio_track_id = chosen.id;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlayerClientKind {
     VisionOs,
@@ -599,6 +840,8 @@ pub fn resolve_audio_stream_fast_with_lang(
     ];
 
     let mut last_err = String::from("No direct InnerTube audio stream available");
+    let mut fallback_single_track: Option<(FastAudioStream, Option<String>)> = None;
+
     for kind in kinds {
         let mut decode_retries = 0u8;
         loop {
@@ -678,17 +921,50 @@ pub fn resolve_audio_stream_fast_with_lang(
                 }
             }
 
+            let hls_manifest_url = val
+                .pointer("/streamingData/hlsManifestUrl")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
             if let Some(mut stream) =
                 parse_player_audio_stream_with_lang(&val, prefer_high_bitrate, preferred_lang)
             {
                 stream.user_agent = req.ua.to_string();
                 if probe_candidate_bounded(client, &stream.stream_url, &stream.user_agent) {
+                    // VISIONOS strips dubbed tracks from adaptiveFormats even on multi-audio videos
+                    // (which still carry an audioTrack lang_code like "en.4"). Keep it as a safe
+                    // fallback and query IOS next to get all direct audio/mp4 dubs!
+                    if kind == PlayerClientKind::VisionOs && needs_multi_audio_upgrade(&stream) {
+                        fallback_single_track = Some((stream, hls_manifest_url));
+                        break;
+                    }
+                    if stream.audio_tracks.len() < 2 {
+                        if let Some(ref hls_url) = hls_manifest_url {
+                            let hls_tracks = fetch_hls_audio_tracks(
+                                client,
+                                hls_url,
+                                &stream.user_agent,
+                                prefer_high_bitrate,
+                            );
+                            apply_hls_tracks_if_richer(&mut stream, hls_tracks, preferred_lang);
+                        }
+                    }
                     return Ok(stream);
                 }
                 last_err = "InnerTube candidate rejected bounded range probe".to_string();
             }
             break;
         }
+    }
+
+    if let Some((mut stream, hls_manifest_url)) = fallback_single_track {
+        if let Some(ref hls_url) = hls_manifest_url {
+            let hls_tracks =
+                fetch_hls_audio_tracks(client, hls_url, &stream.user_agent, prefer_high_bitrate);
+            apply_hls_tracks_if_richer(&mut stream, hls_tracks, preferred_lang);
+        }
+        return Ok(stream);
     }
 
     Err(last_err)
@@ -1373,5 +1649,61 @@ mod tests {
 
         let fallback = parse_player_audio_stream_with_lang(&sample, true, "ja").expect("fallback");
         assert_eq!(fallback.active_audio_track_id, "en.4");
+    }
+
+    #[test]
+    fn parses_hls_ext_x_media_audio_tracks_regardless_of_attribute_order() {
+        let manifest = r#"#EXTM3U
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/233/lang/en/index.m3u8",TYPE=AUDIO,GROUP-ID="233",NAME="English original",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES
+#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/lang/en/index.m3u8",TYPE=AUDIO,GROUP-ID="234",NAME="English original",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="233",NAME="Indonesian",LANGUAGE="id",DEFAULT=NO,AUTOSELECT=YES,URI="https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/233/lang/id/index.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",NAME="Indonesian",LANGUAGE="id",DEFAULT=NO,AUTOSELECT=YES,URI="https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/lang/id/index.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="https://manifest.googlevideo.com/api/manifest/hls_timedtext_playlist/index.m3u8"
+"#;
+
+        let hi = parse_hls_audio_tracks(manifest, true);
+        assert_eq!(hi.len(), 2);
+        assert_eq!(hi[0].display_name, "English original");
+        assert_eq!(hi[0].lang_code, "en");
+        assert!(hi[0].is_default);
+        assert!(hi[0].url.contains("/itag/234/"));
+        assert!(hi[0].content_length.is_none());
+        assert_eq!(hi[1].display_name, "Indonesian");
+        assert_eq!(hi[1].lang_code, "id");
+        assert!(!hi[1].is_default);
+        assert!(hi[1].url.contains("/itag/234/"));
+
+        let lo = parse_hls_audio_tracks(manifest, false);
+        assert_eq!(lo.len(), 2);
+        assert!(lo[0].url.contains("/itag/233/"));
+        assert!(lo[1].url.contains("/itag/233/"));
+
+        // Verify upgrade detection on VISIONOS single-track audioTrack vs standard single-language video.
+        let mut visionos_single = FastAudioStream {
+            stream_url: "https://rr1.googlevideo.com/videoplayback?itag=140".to_string(),
+            title: "Multi".to_string(),
+            uploader: "MrBeast".to_string(),
+            duration_secs: 600,
+            content_length: Some(8_000_000),
+            mime_type: "audio/mp4".to_string(),
+            user_agent: SAFARI_UA.to_string(),
+            active_audio_track_id: "en.4".to_string(),
+            audio_tracks: vec![AudioTrackOption {
+                id: "en.4".to_string(),
+                display_name: "English original".to_string(),
+                lang_code: "en".to_string(),
+                is_default: true,
+                url: "https://rr1.googlevideo.com/videoplayback?itag=140".to_string(),
+                content_length: Some(8_000_000),
+                mime_type: "audio/mp4".to_string(),
+            }],
+        };
+        assert!(needs_multi_audio_upgrade(&visionos_single));
+
+        apply_hls_tracks_if_richer(&mut visionos_single, hi, "id");
+        assert_eq!(visionos_single.audio_tracks.len(), 2);
+        assert_eq!(visionos_single.active_audio_track_id, "id.hls");
+        assert!(visionos_single.stream_url.contains("/lang/id/"));
     }
 }
