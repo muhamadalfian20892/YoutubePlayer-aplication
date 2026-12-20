@@ -77,11 +77,11 @@ pub fn is_newer_version(remote: &str, current: &str) -> bool {
 
 pub fn sanitize_release_notes(body: &str, max_len: usize) -> String {
     let mut text = body.replace("\r\n", "\n");
-    if let Ok(re_url) = Regex::new(r"https?://\S+") {
-        text = re_url.replace_all(&text, "").to_string();
-    }
     if let Ok(re_md) = Regex::new(r"\[([^\]]+)\]\([^)]*\)") {
         text = re_md.replace_all(&text, "$1").to_string();
+    }
+    if let Ok(re_url) = Regex::new(r"https?://\S+") {
+        text = re_url.replace_all(&text, "").to_string();
     }
     if let Ok(re_hdr) = Regex::new(r"(?m)^#{1,6}\s*") {
         text = re_hdr.replace_all(&text, "").to_string();
