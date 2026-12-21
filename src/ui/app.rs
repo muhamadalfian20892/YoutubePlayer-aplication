@@ -3142,6 +3142,29 @@ impl MainUi {
                             }
                         }
                         self.set_status(&t("Audio engine ready."));
+                        if let Ok(bytes) = std::env::var("TUNEVIA_QA_STREAM_BYTES") {
+                            let bytes: u64 = bytes.parse().unwrap();
+                            let upstream = "http://127.0.0.1:48798/audio".to_string();
+                            let user_agent = "Tunevia QA".to_string();
+                            let stream_url = stream_proxy::register_stream(
+                                upstream.clone(), bytes, "audio/mp4".to_string(), user_agent.clone(),
+                            ).unwrap();
+                            self.tx.send(UiEvent::StreamResolved {
+                                track: TrackItem {
+                                    title: "Short interrupted stream".into(),
+                                    uploader: "Tunevia QA".into(),
+                                    url: upstream,
+                                    duration: 14,
+                                    ..TrackItem::default()
+                                },
+                                stream_url,
+                                chapters: Vec::new(),
+                                audio_tracks: Vec::new(),
+                                active_audio_track_id: String::new(),
+                                user_agent,
+                                video_mode: false,
+                            }).unwrap();
+                        }
                     }
                     Err(e) => {
                         self.state.lock().unwrap().vlc_error = Some(e.clone());
