@@ -98,11 +98,22 @@ cargo build --release
 
 If working on a low-spec Windows machine without a local Rust toolchain, push to GitHub and let `.github/workflows/rust-build.yml` run `cargo test --verbose` and `cargo build --release --target x86_64-pc-windows-msvc` on `windows-latest`, then download `Tunevia-Rust-Windows-x64` via `gh run download`.
 
-### Safe Live GUI Testing
-When launching `Tunevia.exe` locally for automated or smoke tests:
-- Point `APPDATA` to an isolated temporary directory so the user's real settings, favorites, history, and cookies are never touched.
-- Pre-seed `youtube_player_settings.json` with `"nvda_verbosity": "off"`, `"sound_effects_enabled": false`, `"auto_fetch_lyrics": false`, and `"onboarding_completed": true` so tests run silently without disturbing NVDA or speakers.
-- Clean up all temporary directories and spawned processes afterward.
+### Live GUI Verification (Required After Updates)
+Unit tests and CI compilation alone are not enough. After any meaningful change to UI, audio/DSP, streaming, localization, settings, or packaging, download or build the updated `Tunevia.exe` and verify it live against the real running Windows GUI before finishing:
+
+1. **Isolate user data and keep tests silent**:
+   - Point `APPDATA` to a fresh temporary directory so the user's real settings, favorites, history, playlists, and cookies are never touched.
+   - Pre-seed `<temp APPDATA>\tunevia\youtube_player_settings.json` with `"nvda_verbosity": "off"`, `"sound_effects_enabled": false`, `"auto_fetch_lyrics": false`, and `"onboarding_completed": true` (add `"language": "id"` when verifying Bahasa Indonesia).
+2. **Drive and inspect live Win32 controls programmatically**:
+   - Control and inspect the running `Tunevia.exe` using Windows UI Automation (`System.Windows.Automation` in PowerShell) and/or Win32 P/Invoke (`FindWindowW`, `EnumChildWindows`, `GetWindowTextW`, `SendMessageW`/`PostMessageW`, `WM_COMMAND`, `LB_GETCOUNT`/`LB_GETTEXT`, `TCM_GETCURSEL`, `IsWindowVisible`), or desktop/NVDA MCP tools when available.
+   - Verify the scenarios touched by your change on the live app:
+     - **Startup & clean exit**: Main window (`Tunevia v... - Technokers Lab`) appears, audio engine reports ready, stays responsive with 0 crashes, and exits cleanly via `CloseMainWindow()` (exit code `0`).
+     - **Navigation & accessibility**: `Ctrl+1`..`Ctrl+9` tab switching updates the visible `"TuneviaTabPanel"` (hidden panels have `WS_EX_CONTROLPARENT` cleared), Tab cycles cleanly and escapes read-only multiline `EDIT` boxes, and dialogs close cleanly with `Escape`.
+     - **YouTube search, playback & resource usage**: Entering a search query populates results, starting a normal YouTube VOD advances playback position smoothly with `0` spawned `yt-dlp.exe` or `node.exe` child processes, and RAM/CPU stay low (~20-50 MB Working Set).
+     - **Audio/DSP & hotkeys**: Toggling EQ, Spatial Audio (`Ctrl+Shift+S`), Lossless (`Ctrl+Shift+L`), volume, seeking, and play/pause (`Alt+Shift+P`) responds immediately without UI freezes or playback timestamp jumps.
+     - **Localization**: When UI strings change, launch with `"language": "id"` and verify live window/control/menu labels are translated with no untranslated English leaks.
+3. **Clean up afterward**:
+   - Terminate any test `Tunevia.exe` processes and delete all temporary `APPDATA` and scratch directories when done.
 
 ### Release Packaging & Publishing
 1. Place the verified release `Tunevia.exe` at `Tunevia.exe` or `dist\Tunevia.exe`.
