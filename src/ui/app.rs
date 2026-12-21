@@ -187,6 +187,7 @@ const IDC_YT_RELATED: isize = 2022;
 const IDC_YT_DOWNLOADER_BTN: isize = 2024;
 const IDC_YT_HISTORY_BTN: isize = 2025;
 const IDC_YT_SUGGEST_BTN: isize = 2026;
+const IDC_YT_EXIT_BTN: isize = 2027;
 
 const IDC_DISC_CHARTS_BTN: isize = 2030;
 const IDC_DISC_NEW_BTN: isize = 2031;
@@ -1267,8 +1268,9 @@ fn build_ui(
                 yt_related = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 364, 822, 136, p, IDC_YT_RELATED, font);
                 subclass_track_listbox(yt_related);
                 create_control("BUTTON", &t("Open YouTube Downloader"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 508, 195, 28, p, IDC_YT_DOWNLOADER_BTN, font);
-                create_control("BUTTON", &t("Search History"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 211, 508, 145, 28, p, IDC_YT_HISTORY_BTN, font);
-                yt_suggest_btn = create_control("BUTTON", &t("Suggestions"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 364, 508, 175, 28, p, IDC_YT_SUGGEST_BTN, font);
+                create_control("BUTTON", &t("Exit"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 211, 508, 95, 28, p, IDC_YT_EXIT_BTN, font);
+                create_control("BUTTON", &t("Search History"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 314, 508, 145, 28, p, IDC_YT_HISTORY_BTN, font);
+                yt_suggest_btn = create_control("BUTTON", &t("Suggestions"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 467, 508, 175, 28, p, IDC_YT_SUGGEST_BTN, font);
             }
             "discovery" => {
                 create_control("BUTTON", &t("Load Top Charts"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 10, 150, 30, p, IDC_DISC_CHARTS_BTN, font);
@@ -4706,6 +4708,7 @@ impl MainUi {
                 }
             }
             IDC_YT_DOWNLOADER_BTN => self.handle_command(CMD_OPEN_DOWNLOADER),
+            IDC_YT_EXIT_BTN => self.handle_command(CMD_EXIT),
             IDC_YT_HISTORY_BTN => self.handle_command(CMD_SEARCH_HISTORY),
             IDC_YT_SUGGEST_BTN => self.open_suggestions_picker(),
             IDC_DISC_CHARTS_BTN => {

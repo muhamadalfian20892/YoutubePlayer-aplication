@@ -1884,6 +1884,9 @@ msgstr "Volume Efek"
 msgid "Event Volume: 100%"
 msgstr "Volume Efek: 100%"
 
+msgid "Exit"
+msgstr "Keluar"
+
 msgid "Exit\tAlt+F4"
 msgstr "Keluar\tAlt+F4"
 
