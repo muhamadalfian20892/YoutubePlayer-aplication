@@ -1,47 +1,80 @@
-# Tunevia agent guide
+# Tunevia Agent Guide
 
-This guide explains how the native Windows codebase in the repository root is structured (with the archived Python v1.x codebase kept in `legacy/`), which invariants must stay intact, and how to build or verify changes safely.
+This guide explains how the Tunevia native Windows codebase in the repository root is structured (with the archived Python v1.x codebase kept in `legacy/`), which architectural invariants and platform pitfalls must stay intact, and how to build, localize, test, and release changes safely.
 
-## Project layout
+## Project Layout
 
+### Rust Application (`Cargo.toml`, `build.rs`, `tunevia.manifest`, `src/`)
+- `build.rs` & `tunevia.manifest`: Embeds Windows Common Controls v6 and Per-Monitor DPI manifest into `Tunevia.exe`.
 - `src/main.rs`: Windows entry point (`windows_subsystem = "windows"` in release builds).
 - `src/core/constants.rs`: App metadata (`2.0.0`), limits, EQ presets, spatial presets, 12 sound events, 9 default tab keys (`youtube`, `discovery`, `radar`, `audio_player`, `history`, `favorites`, `lyrics`, `settings`, `help`), and global hotkey IDs.
-- `src/core/paths.rs`: Resource path resolver (`libs/`, `_internal/`, exe directory), portable mode check (`portable.dat` / `portable.txt`), `%APPDATA%/tunevia`, and VLC `plugins.dat` mtime sync.
-- `src/core/i18n.rs`: GNU gettext `.mo` binary catalog loader supporting English (`en`) and Indonesian (`id`).
+- `src/core/paths.rs`: Resource path resolver (`libs/`, `_internal/`, exe directory), portable mode check (`portable.dat` / `portable.txt`), `%APPDATA%/tunevia`, VLC `plugins.dat` mtime sync, and `cleanup_legacy_pyinstaller_internal()` (safely deletes leftover v1.7.5 PyInstaller `_internal/` on startup after verifying non-symlink, root runtime files, and >=2 PyInstaller fingerprints).
+- `src/core/i18n.rs`: GNU gettext `.mo` binary catalog loader (`t("...")`) supporting English (`en`) and Indonesian (`id`).
 - `src/core/nvda.rs`: Dynamic FFI client for `nvdaControllerClient64.dll` / `32.dll`, verbosity filtering (`off`, `quiet`, `default`, `verbose`), braille output, non-blocking beep, and speech hook for Smart NVDA Audio Ducking.
 - `src/core/settings.rs`: `AppSettings` loader, atomic writer, and `save_settings_debounced` (350 ms coalesced background writer superseded by synchronous `save_settings`). Preserves unknown JSON fields via `#[serde(flatten)]` and strips removed legacy tabs such as `"stats"` from `tab_order` and `visible_tabs` on load.
-- `src/core/features.rs`: Feature registry, dependency resolution, and tab visibility gating across the 9 active tabs (Stats and Open Local Audio are removed).
+- `src/core/features.rs`: Feature registry, dependency resolution, and tab visibility gating across the 9 active tabs (Stats and Open Local Audio are intentionally removed).
 - `src/core/playlists.rs`: Local `playlists.json` CRUD used inside the Favorites tab (create, rename, delete, reorder, add/remove tracks, play all).
-- `src/core/updater.rs`: GitHub releases check, semantic version comparison, SHA-256 verification, Zip-Slip safe extractor, and screen-reader release notes sanitizer.
+- `src/core/updater.rs`: GitHub Releases check, semantic version comparison, `pick_release_asset()` (prefers `.zip` over `.exe` with case-insensitive `.sha256` matching), SHA-256 verification, Zip-Slip safe extractor with single top-level `Tunevia/` unwrapping, `robocopy /E` swap script preserving user files (`portable.dat`, `portable.txt`, `youtube_player_settings.json`, `playlists.json`, `cookies.txt`, `www.youtube.com_cookies.txt`, `data/`), `.exe` direct installer launch, and screen-reader release notes sanitizer.
 - `src/core/utils.rs`: Duration/filesize formatting, filename sanitization, lyrics title cleaning, YouTube ID extraction, M3U/M3U8/PLS import and export, and Win32 clipboard helpers.
-- `src/audio/dsp.rs`: Post-FIFO 48 kHz `S16N` DSP pipeline (`SpatialAudioProcessor`) with a built-in 10-band biquad Equalizer + preamp (`eq_preamp_gain` mapped `-12 dB..+12 dB`), mid-side stereo widener, 4-tap prime-spaced reverb ring buffer, 135 Hz low-pass bass boost, 200 Hz vocal clarity, smooth RMS loudness leveler, night mode peak limiter, mono sum, Smart NVDA Audio Ducking, and C1 soft-clipper. Runs right before audio output so EQ/Spatial/DSP toggles take effect in ~40-60 ms without restarting LibVLC or shifting playback timestamps.
-- `src/audio/winmm.rs`: Windows WinMM `waveOut` (`WinMmOutput`) with 4 x 20 ms (`NUM_SLOTS = 4`, `SLOT_MS = 20`, `PREBUFFER_SLOTS = 2`, `MAX_FIFO_MS = 320`) event-driven slots, 32-bit IEEE float output with automatic 16-bit PCM fallback, and stereo hardware device matching (`match_device_index`).
+- `src/audio/dsp.rs`: Post-FIFO 48 kHz `f32` DSP pipeline (`SpatialAudioProcessor`) with a built-in 10-band DF2T biquad Equalizer + preamp (`eq_preamp_gain` mapped `-12 dB..+12 dB`), mid-side stereo widener, 4-tap prime-spaced reverb ring buffer, 135 Hz low-pass bass boost, 200 Hz vocal clarity, smooth RMS loudness leveler, night mode peak limiter, mono sum, Smart NVDA Audio Ducking, LibVLC-matched cubic volume curve, and C1 soft-clipper. Runs right before audio output so EQ/Spatial/DSP toggles take effect in ~40-60 ms without restarting LibVLC or shifting playback timestamps.
+- `src/audio/winmm.rs`: Windows WinMM `waveOut` (`WinMmOutput`) with `CALLBACK_EVENT` event-driven 4 x 20 ms slots (`NUM_SLOTS = 4`, `SLOT_MS = 20`, `PREBUFFER_SLOTS = 2`, `MAX_FIFO_MS = 320`), 32-bit IEEE float output with automatic 16-bit PCM fallback, post-FIFO DSP processing, and stereo hardware device matching (`match_device_index`).
 - `src/audio/sound_fx.rs`: Background `rodio` mixer for all 12 UI sound effects in `sound/` with 50 ms per-event throttle and master/per-event volume scaling.
-- `src/audio/vlc.rs`: Dynamic FFI binding to `libvlc.dll` and `libvlccore.dll`, audio device enumeration, video `HWND` attachment, 48 kHz `S16N` PCM callback routing into post-FIFO `SpatialAudioProcessor` -> `WinMmOutput`, and clean Lossless Bit-Perfect bypass when DSP is bypassed.
-- `src/network/innertube.rs`: Direct YouTube and YouTube Music InnerTube search, Live Search Suggestions, related videos, `@handle` channel browsing with Load More, playlists, Discovery, and native `VISIONOS 1.02` (30-min session-cached `visitorData`, `IOS`/`ANDROID` fallback, `audio/mp4` preference, bounded `&range=0-16383` probe, and 13+ language audio track extraction with Preferred Audio Language selection) fast audio stream resolution.
+- `src/audio/vlc.rs`: Dynamic FFI binding to `libvlc.dll` and `libvlccore.dll`, serialized `vlc-ctrl` command worker, audio device enumeration, video `HWND` attachment, 48 kHz `S16N` PCM `amem` callback routing into `SpatialAudioProcessor` -> `WinMmOutput`, safe player recreation on DSP <-> Lossless/Video transitions, and WASAPI post-play volume enforcement.
+- `src/network/innertube.rs`: Direct YouTube and YouTube Music InnerTube search (with gzip + retry), Live Search Suggestions, related videos, `@handle` channel browsing with Load More, playlists (`lockupViewModel` + legacy renderers), Discovery, `VISIONOS 1.02` fast audio resolution (30-min session-cached `visitorData`, `IOS`/`ANDROID` fallback, `audio/mp4` preference, PO-token boundary probe at `&range=262144-278527`, 13+ language audio track extraction + HLS `#EXT-X-MEDIA` fallback), and `ANDROID` muxed `video/mp4` resolution for the Video Player.
 - `src/network/stream_proxy.rs`: Lazily started loopback HTTP/1.1 Range proxy (`127.0.0.1:0`) translating open-ended LibVLC byte-range requests into YouTube-native bounded `&range=` chunks (256 KiB first chunk, 1 MiB subsequent chunks) over keep-alive `reqwest`, with a 16-entry LRU registry, 2-entry (512 KiB max) RAM head cache, and bounded 2 MiB (8 x 256 KiB) per-stream sliding seek cache.
-- `src/network/ytdlp.rs`: Single-flight stream resolver (direct InnerTube + local stream proxy for YouTube audio, serialized `yt-dlp.exe` fallback trying no-JS `visionos,web_safari,ios` first), single serial prebuffer worker, TurboStream 15-minute cache, chapters, comments, and FFmpeg download pipeline.
+- `src/network/ytdlp.rs`: Single-flight stream resolver (direct InnerTube + local stream proxy for normal YouTube VODs with zero child process spawns, serialized `yt-dlp.exe` fallback trying no-JS `visionos,web_safari,ios` first), single serial pure-Rust prebuffer worker, TurboStream 15-minute cache, chapters, comments, cancellable FFmpeg download pipeline (`download_media_cancellable`), and hardened `yt-dlp.exe` self-updater (`Accept-Encoding: identity` + PE header/size validation).
 - `src/network/sponsorblock.rs`: SponsorBlock segment lookup and active-segment skip checks.
-- `src/network/lyrics.rs`: LRCLIB lyrics lookup supporting title-only search (blank artist allowed) with cleaned track titles.
-- `src/ui/app.rs`: Native Win32 main window, 9 tabs (`Ctrl+1`..`Ctrl+9`), menus, keyboard accelerators, single-key Audio Player shortcuts, global hotkeys, system tray right-click menu, Light/Dark theme brushes, and 500 ms playback/StreamGuard/SponsorBlock/Sleep Timer tick.
-- `src/ui/dialogs.rs`: Native Win32 modal and modeless dialogs (Command Palette, 10-Band Equalizer, Spatial Audio & DSP, Up-Next Queue Manager, Bookmarks Manager, Per-Event Sound Settings, Tab Management, First-Launch Onboarding, Downloader, Video Comments, list pickers, text viewer, input prompt) using `IsDialogMessageW` for full Tab and Escape keyboard navigation.
+- `src/network/lyrics.rs`: LRCLIB lyrics lookup supporting title-only search ("I don't know artist name" candidate picker) with cleaned track titles.
+- `src/ui/app.rs`: Native Win32 main window (`Rc<MainUi>`), 9 tabs (`Ctrl+1`..`Ctrl+9`) using custom `"TuneviaTabPanel"` containers, menus, keyboard accelerators, Enter-to-play + `WM_CONTEXTMENU`, single-key Audio Player shortcuts (`Space`, `T`, `I`, `0`-`9`, arrows), global hotkeys, `TuneviaVideoWindow`, system tray right-click menu, Light/Dark theme brushes, and 500 ms playback/StreamGuard/SponsorBlock/Sleep Timer tick.
+- `src/ui/dialogs.rs`: Native Win32 modal and modeless dialogs (Command Palette, 10-Band Equalizer with custom presets, Spatial Audio & DSP, Up-Next Queue Manager, Bookmarks Manager, Per-Event Sound Settings, Tab Management, First-Launch Onboarding, Downloader, Search History, Video Comments, list pickers, text viewer, input prompt) driven by `IsDialogMessageW` for full Tab and Escape keyboard navigation.
 - `src/ui/state.rs`: `AppState` and `UiEvent` channel enum.
-- `src/ui/win32_helpers.rs`: Win32 window, font, listbox, file/folder dialog, readonly multiline edit Tab-escape subclass, and tray wrappers.
+- `src/ui/win32_helpers.rs`: Win32 window, font, listbox, file/folder dialog, `subclass_readonly_multiline_edit` (Tab-escape subclass), and tray wrappers.
 
-## Non-negotiable invariants
+### Packaging, Assets, Localization, and Archive
+- `installer/Tunevia.iss`: Inno Setup 6.2.2+ installer script (`#if VER >= 0x06030000` switches `x64compatible` vs `x64`, `PrivilegesRequired=lowest` + `dialog`, `lzma2/ultra64`, `[InstallDelete]` removes legacy `{app}\_internal`).
+- `build_release.ps1`: Windows PowerShell 5.1 release packager generating `dist/Tunevia-v<ver>-Windows.zip`, `dist/Tunevia-v<ver>-Setup.exe`, and BOM-free `.sha256` files.
+- `RELEASE.md`: Full release packaging, 1.7.5 upgrade path, and `gh release create` guide.
+- `.github/workflows/rust-build.yml`: GitHub Actions CI (`windows-latest`) running `cargo test --verbose`, `cargo build --release --target x86_64-pc-windows-msvc`, and uploading `Tunevia-Rust-Windows-x64`.
+- `locales/id/LC_MESSAGES/messages.po` & `messages.mo`: Bahasa Indonesia gettext catalog (100% UI string coverage).
+- `docs/`: User guides and changelogs (`readme_en.txt`, `readme_id.txt`, `changelog_en.txt`, `changelog_id.txt`), plus `changelog/en.txt`.
+- `sound/`: 12 UI earcon audio files (`.wav` / `.mp3`).
+- `libs/`: Tracked `nvdaControllerClient32.dll` and `nvdaControllerClient64.dll`; gitignored runtime binaries (`libvlc.dll`, `libvlccore.dll`, `plugins/`, `ffmpeg.exe`) live here locally.
+- `legacy/`: Archived Python v1.x codebase (`wxPython` + `python-vlc` + PyInstaller). Keep as historical reference only; do not add new features there.
 
-1. Never mutate Win32 controls from a background thread. Send a `UiEvent` through `mpsc::Sender<UiEvent>` and wake the UI thread with `PostMessageW(hwnd, WM_APP_EVENT, 0, 0)`.
-2. Preserve native Win32 accessibility for NVDA. Every control must have a clear label, `WS_TABSTOP` when interactive, and logical Tab order. Every modal dialog must run through `IsDialogMessageW` so Tab cycles and Escape closes cleanly, and read-only multiline edits must allow Tab to escape cleanly.
-3. Keep `nvda_verbosity = "off"` completely silent. Never bypass `core::nvda::speak_with` to call the DLL directly.
-4. Keep `youtube_player_settings.json` backward compatible. Always use `#[serde(default)]` on new fields in `AppSettings`, keep `#[serde(flatten)] pub extra: HashMap<String, Value>`, and use `save_settings_debounced` for frequent slider/toggle changes so rapid input never stalls the UI thread.
-5. Never block startup on VLC, network requests, or sound preloading. Initialize VLC and sound effects on background threads after the main window is shown.
-6. Handle missing runtime binaries gracefully. If `libvlc.dll` is absent, enter degraded mode and display a clear status message instead of panicking.
-7. Validate untrusted archive paths against Zip-Slip before extraction, and never shell-inject user-supplied URLs or filenames. Pass arguments to `yt-dlp.exe` via `Command::arg`.
-8. Keep user-facing UI strings and user docs free of "Rust Edition" / "Rust Native" branding; present the application simply as "Tunevia".
+## Non-Negotiable Invariants
 
-## Runtime assets layout
+1. **UI thread isolation**: Never mutate Win32 controls from a background thread. Send a `UiEvent` through `mpsc::Sender<UiEvent>` and wake the UI thread with `PostMessageW(hwnd, WM_APP_EVENT, 0, 0)`.
+2. **Win32 re-entrancy safety**: Never hold a `RefCell` borrow across any Win32 call (`SetWindowTextW`, `ShowWindow`, `SendMessageW`, etc.) because Windows synchronously re-enters `wnd_proc` (e.g. `WM_CTLCOLORSTATIC`). Access UI state through `Rc<MainUi>` (`current_ui()`) and keep theme flags lock-free (`is_dark: Cell<bool>`).
+3. **Lock-free NVDA speech hook**: Never lock `Mutex<AppState>` inside `nvda::set_speech_hook` or any callback triggered while `AppState` is held (causes immediate deadlock on hotkeys like `Alt+Shift+P`). Use the lock-free `Arc<AtomicBool>` (`nvda_ducking_flag`).
+4. **Native Win32 accessibility for NVDA**:
+   - Every interactive control must have a clear label, `WS_TABSTOP`, and logical Tab order.
+   - Tab container panels MUST use the custom `"TuneviaTabPanel"` class (never `"STATIC"`, which makes NVDA read all child controls as one wall of text). Clear `WS_EX_CONTROLPARENT` on hidden panels and restore it on the active panel.
+   - Every modal dialog must pump `IsDialogMessageW` so Tab cycles and Escape closes cleanly.
+   - Every read-only multiline `EDIT` box must apply `subclass_readonly_multiline_edit` (`WM_GETDLGCODE` returning `DLGC_WANTARROWS` without `DLGC_WANTTAB`) so Tab escapes cleanly.
+5. **Silent `nvda_verbosity = "off"`**: Never bypass `core::nvda::speak_with` to call the NVDA DLL directly.
+6. **Settings compatibility & responsiveness**: Always use `#[serde(default)]` on new fields in `AppSettings`, keep `#[serde(flatten)] pub extra: HashMap<String, Value>`, and use `save_settings_debounced` for frequent slider/toggle changes so rapid input never stalls the UI thread.
+7. **Non-blocking startup & graceful degradation**: Never block startup on VLC, network requests, sound preloading, or `_internal/` cleanup. Run those on background threads after `ShowWindow`. If `libvlc.dll` is absent, enter degraded mode and display a clear status message instead of panicking.
+8. **Security**: Validate untrusted archive paths against Zip-Slip before extraction, never delete symlinks during `_internal/` cleanup, and never shell-inject user-supplied URLs or filenames (pass arguments to `yt-dlp.exe` via `Command::arg`).
+9. **Branding**: Keep user-facing UI strings, `README.md`, and `docs/readme_*.txt` free of "Rust Edition" / "Rust Native" branding; present the application simply as "Tunevia".
 
-When distributing `Tunevia.exe`, place these siblings next to the executable (or inside `libs/`):
+## Critical Platform & Engine Gotchas
+
+- **LibVLC 3.x `amem` PCM format**: LibVLC `amem` callbacks on Windows ALWAYS deliver 16-bit signed little-endian stereo PCM (`"S16N"`, 4 bytes/frame), even if `"FL32"` is requested. Always decode `i16 -> f32` before feeding `SpatialAudioProcessor`. Treating the callback buffer as `f32` causes loud static noise and access violations (`0xC0000005`) in `VCRUNTIME140.dll`.
+- **LibVLC callback teardown**: Once `libvlc_audio_set_callbacks` is bound on a `libvlc_media_player_t`, passing `NULL` callbacks does not reliably detach `amem` (audio goes silent). Switching between DSP (`amem` -> `WinMmOutput`) and Lossless Bit-Perfect or Video output MUST stop the old player, drain callbacks, recreate `libvlc_media_player_t`, re-apply `SetHwnd` if video is active, and re-apply WASAPI volume after playback starts.
+- **Zero-restart EQ/DSP**: Never use `libvlc_media_player_set_equalizer` for EQ changes (it triggers `aout_Restart` and causes playback timestamp jumps). Keep all 10 EQ bands, preamp, spatial, and DSP filters inside `SpatialAudioProcessor` post-FIFO in `winmm.rs`.
+- **YouTube GVS throttling & PO-token boundary**: Open-ended `Range: bytes=0-` requests are throttled to ~25 KB/s by YouTube, and `IOS` client streams can return HTTP 403 at byte 262,144. Keep `VISIONOS 1.02` + session-cached `visitorData`, probe streams past byte 262,144 (`&range=262144-278527`), and route playback through `stream_proxy.rs` bounded `&range=` chunks so normal VODs never spawn `yt-dlp.exe` or `node.exe`.
+- **HTTP decoding**: Keep `reqwest`'s `"gzip"` feature enabled (with retry in `innertube.rs`) to avoid `"Invalid search response: error decoding response body"`, and keep `Accept-Encoding: identity` when downloading `yt-dlp.exe` binaries.
+
+## Localization & Documentation
+
+- Wrap all user-facing strings in `t("...")` (`src/core/i18n.rs`).
+- When adding or modifying UI strings, update `locales/id/LC_MESSAGES/messages.po` and recompile `locales/id/LC_MESSAGES/messages.mo` so Bahasa Indonesia stays at 100% coverage.
+- Language switches in Settings must refresh both active UI controls and the Win32 menu bar.
+- Keep user-facing changelogs (`docs/changelog_en.txt`, `docs/changelog_id.txt`, `changelog/en.txt`) in the personal, tab-indented narrative style used for v2.0.0.
+
+## Runtime Assets Layout
+
+When distributing `Tunevia.exe`, place these siblings next to the executable:
 
 - `libs/libvlc.dll`, `libs/libvlccore.dll`, `libs/plugins/`
 - `libs/nvdaControllerClient64.dll` (and `32.dll` for 32-bit builds)
@@ -49,28 +82,37 @@ When distributing `Tunevia.exe`, place these siblings next to the executable (or
 - `locales/id/LC_MESSAGES/messages.mo`
 - `sound/*.wav`, `sound/*.mp3`
 - `docs/readme_en.txt`, `docs/readme_id.txt`, `docs/changelog_en.txt`, `docs/changelog_id.txt`
+- `changelog/en.txt`
 
 `yt-dlp.exe` is auto-downloaded to `%APPDATA%/tunevia/yt-dlp.exe` (or `data/yt-dlp.exe` in portable mode) on first download or fallback stream if not already present.
 
-## Building and testing
+## Building, Testing, and Releasing
 
-Run unit tests:
+### Unit Tests & Binary Build
+If Cargo is installed locally:
 
 ```powershell
 cargo test
-```
-
-Build the Windows release binary:
-
-```powershell
 cargo build --release
 ```
 
-GitHub Actions compiles and tests on `windows-latest` via `.github/workflows/rust-build.yml` and uploads `Tunevia.exe` as a workflow artifact.
+If working on a low-spec Windows machine without a local Rust toolchain, push to GitHub and let `.github/workflows/rust-build.yml` run `cargo test --verbose` and `cargo build --release --target x86_64-pc-windows-msvc` on `windows-latest`, then download `Tunevia-Rust-Windows-x64` via `gh run download`.
 
-## Editing guidelines
+### Safe Live GUI Testing
+When launching `Tunevia.exe` locally for automated or smoke tests:
+- Point `APPDATA` to an isolated temporary directory so the user's real settings, favorites, history, and cookies are never touched.
+- Pre-seed `youtube_player_settings.json` with `"nvda_verbosity": "off"`, `"sound_effects_enabled": false`, `"auto_fetch_lyrics": false`, and `"onboarding_completed": true` so tests run silently without disturbing NVDA or speakers.
+- Clean up all temporary directories and spawned processes afterward.
+
+### Release Packaging & Publishing
+1. Place the verified release `Tunevia.exe` at `Tunevia.exe` or `dist\Tunevia.exe`.
+2. Run `.\build_release.ps1` (Windows PowerShell 5.1 + Inno Setup 6) to build `dist\Tunevia-v<ver>-Windows.zip`, `dist\Tunevia-v<ver>-Setup.exe`, and their BOM-free `.sha256` files.
+3. Verify hashes and test both an Inno Setup silent install/uninstall and a simulated ZIP `robocopy` upgrade over a mock `_internal/` folder.
+4. Publish all 4 assets together to GitHub Releases using only the current version's section from `docs\changelog_en.txt` as the release notes (see `RELEASE.md`). Both v1.7.5 and v2.0.0 in-app updaters depend on the `.zip` + `.sha256` pair being attached.
+
+## Editing Guidelines
 
 - Prefer `std` and existing Win32 APIs over adding crates.
 - Keep new UI text concise, direct, and free of machine-dump tags like `[download] [12/50]`.
-- Add a focused unit test whenever you change DSP math, settings normalization, feature gating, playlist parsing, InnerTube JSON parsing, stream proxy caching, or updater logic.
+- Add a focused unit test whenever you change DSP math, settings normalization, feature gating, playlist parsing, InnerTube JSON parsing, stream proxy caching, `_internal/` cleanup, or updater logic.
 - Test both Light and Dark themes when adding new Win32 controls so text contrast stays readable.
