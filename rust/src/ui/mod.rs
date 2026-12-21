@@ -14,5 +14,5 @@ pub fn run() -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn run() -> Result<(), String> {
-    Err("Tunevia native Win32 GUI requires Windows.".to_string())
+    Err("Tunevia requires Windows.".to_string())
 }

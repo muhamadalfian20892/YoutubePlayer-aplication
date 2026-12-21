@@ -60,7 +60,6 @@ impl PlayerState {
 type FnNew = unsafe extern "C" fn(c_int, *const *const c_char) -> *mut c_void;
 type FnRelease = unsafe extern "C" fn(*mut c_void);
 type FnMediaNewLocation = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
-type FnMediaNewPath = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
 type FnMediaAddOption = unsafe extern "C" fn(*mut c_void, *const c_char);
 type FnMediaRelease = unsafe extern "C" fn(*mut c_void);
 type FnMpNew = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
@@ -109,7 +108,6 @@ struct VlcApi {
     libvlc_new: FnNew,
     libvlc_release: FnRelease,
     libvlc_media_new_location: FnMediaNewLocation,
-    libvlc_media_new_path: FnMediaNewPath,
     libvlc_media_add_option: FnMediaAddOption,
     libvlc_media_release: FnMediaRelease,
     libvlc_media_player_new: FnMpNew,
@@ -354,7 +352,6 @@ enum VlcControlCmd {
     SetHwnd(usize),
     LoadAndPlay {
         source: CString,
-        is_local: bool,
         media_opts: Vec<CString>,
         attach_dsp: bool,
         is_video_mode: bool,
@@ -429,14 +426,11 @@ fn is_hls_source(source: &str) -> bool {
 
 fn build_media_options(
     source: &str,
-    is_local: bool,
     _lossless_bypass: bool,
     is_video_mode: bool,
 ) -> Vec<CString> {
     let mut opts = Vec::with_capacity(5);
-    if is_local {
-        opts.push(CString::new(":file-caching=500").unwrap());
-    } else if !is_video_mode && !is_hls_source(source) {
+    if !is_video_mode && !is_hls_source(source) {
         opts.push(CString::new(":network-caching=250").unwrap());
         opts.push(CString::new(":http-reconnect").unwrap());
         opts.push(CString::new(":no-video").unwrap());
@@ -514,7 +508,6 @@ impl VlcEngine {
                 libvlc_new: sym!(libvlc_new, FnNew),
                 libvlc_release: sym!(libvlc_release, FnRelease),
                 libvlc_media_new_location: sym!(libvlc_media_new_location, FnMediaNewLocation),
-                libvlc_media_new_path: sym!(libvlc_media_new_path, FnMediaNewPath),
                 libvlc_media_add_option: sym!(libvlc_media_add_option, FnMediaAddOption),
                 libvlc_media_release: sym!(libvlc_media_release, FnMediaRelease),
                 libvlc_media_player_new: sym!(libvlc_media_player_new, FnMpNew),
@@ -714,21 +707,16 @@ impl VlcEngine {
                         },
                         VlcControlCmd::LoadAndPlay {
                             source,
-                            is_local,
                             media_opts,
                             attach_dsp,
                             is_video_mode,
                             volume,
                         } => {
                             let media = unsafe {
-                                if is_local {
-                                    (worker_api.libvlc_media_new_path)(instance_ptr, source.as_ptr())
-                                } else {
-                                    (worker_api.libvlc_media_new_location)(
-                                        instance_ptr,
-                                        source.as_ptr(),
-                                    )
-                                }
+                                (worker_api.libvlc_media_new_location)(
+                                    instance_ptr,
+                                    source.as_ptr(),
+                                )
                             };
                             if media.is_null() {
                                 continue;
@@ -948,13 +936,12 @@ impl VlcEngine {
     pub fn load_and_play(
         &mut self,
         source: &str,
-        is_local: bool,
         _use_dsp_pipeline: bool,
         lossless_bypass: bool,
         is_video_mode: bool,
     ) -> Result<(), String> {
         let c_src = CString::new(source).map_err(|e| e.to_string())?;
-        let media_opts = build_media_options(source, is_local, lossless_bypass, is_video_mode);
+        let media_opts = build_media_options(source, lossless_bypass, is_video_mode);
         let attach_dsp = should_attach_dsp(lossless_bypass, is_video_mode, self.pcm_bridge.is_some());
         let volume = self.dsp.params().volume_percent.clamp(0, 100);
         self.paused.store(false, Ordering::Release);
@@ -971,7 +958,6 @@ impl VlcEngine {
         self.cmd_tx
             .send(VlcControlCmd::LoadAndPlay {
                 source: c_src,
-                is_local,
                 media_opts,
                 attach_dsp,
                 is_video_mode,
@@ -1314,9 +1300,9 @@ mod tests {
     }
 
     #[test]
-    fn media_options_tune_audio_vs_video_hls_and_local() {
+    fn media_options_tune_audio_vs_video_and_hls() {
         let net_audio: Vec<String> =
-            build_media_options("http://127.0.0.1:50000/stream/s1.m4a", false, false, false)
+            build_media_options("http://127.0.0.1:50000/stream/s1.m4a", false, false)
                 .into_iter()
                 .map(|c| c.into_string().unwrap())
                 .collect();
@@ -1326,7 +1312,7 @@ mod tests {
         assert!(net_audio.iter().any(|o| o == ":no-spu"));
 
         let net_video: Vec<String> =
-            build_media_options("https://rr1.googlevideo.com/videoplayback", false, false, true)
+            build_media_options("https://rr1.googlevideo.com/videoplayback", false, true)
                 .into_iter()
                 .map(|c| c.into_string().unwrap())
                 .collect();
@@ -1338,7 +1324,6 @@ mod tests {
             "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8",
             false,
             false,
-            false,
         )
         .into_iter()
         .map(|c| c.into_string().unwrap())
@@ -1346,17 +1331,8 @@ mod tests {
         assert!(net_hls.iter().any(|o| o == ":network-caching=800"));
         assert!(net_hls.iter().any(|o| o == ":no-video"));
 
-        let local_lossless: Vec<String> =
-            build_media_options("C:\\Music\\song.flac", true, true, false)
-                .into_iter()
-                .map(|c| c.into_string().unwrap())
-                .collect();
-        assert!(local_lossless.iter().any(|o| o == ":file-caching=500"));
-        assert!(!local_lossless.iter().any(|o| o == ":audio-resampler=none"));
-
         let hls_video: Vec<String> = build_media_options(
             "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8",
-            false,
             false,
             true,
         )

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -118,23 +118,6 @@ impl PlaylistManager {
     pub fn file_path(&self) -> &Path {
         &self.file_path
     }
-}
-
-pub fn top_played_from_history(history: &[TrackItem], limit: usize) -> Vec<(TrackItem, usize)> {
-    let mut counts: HashMap<String, (TrackItem, usize)> = HashMap::new();
-    for item in history {
-        if item.url.is_empty() {
-            continue;
-        }
-        counts
-            .entry(item.url.clone())
-            .and_modify(|(_, c)| *c += 1)
-            .or_insert_with(|| (item.clone(), 1));
-    }
-    let mut rows: Vec<(TrackItem, usize)> = counts.into_values().collect();
-    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.title.cmp(&b.0.title)));
-    rows.truncate(limit);
-    rows
 }
 
 #[cfg(test)]

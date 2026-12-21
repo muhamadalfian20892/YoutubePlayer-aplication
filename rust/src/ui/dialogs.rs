@@ -3765,7 +3765,7 @@ const ONBOARDING_PRESETS: &[(&str, &str)] = &[
     ),
     (
         "power_user",
-        "Power User: All features enabled including Downloader, Equalizer, Spatial Audio, and Stats.",
+        "Power User: All features enabled including Downloader, Equalizer, and Spatial Audio.",
     ),
 ];
 

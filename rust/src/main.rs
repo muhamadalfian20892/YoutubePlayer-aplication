@@ -7,7 +7,7 @@ mod ui;
 
 fn main() {
     std::panic::set_hook(Box::new(|info| {
-        let log_path = core::paths::get_app_data_dir().join("tunevia_rust_crash.log");
+        let log_path = core::paths::get_app_data_dir().join("tunevia_crash.log");
         let _ = std::fs::write(&log_path, format!("Tunevia panic: {}\n", info));
     }));
     if let Err(e) = ui::run() {

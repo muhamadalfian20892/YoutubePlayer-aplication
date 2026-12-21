@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -61,7 +61,7 @@ use super::win32_helpers::{
     add_or_update_tray, ask_yes_no, browse_folder_dialog, checkbox_get, checkbox_set,
     combobox_add, combobox_clear, combobox_get_sel, combobox_set_sel, create_control,
     create_ui_font, get_text, listbox_add, listbox_clear, listbox_get_sel, listbox_set_sel,
-    open_file_dialog, open_files_dialog, open_url_in_browser, remove_tray, save_file_dialog,
+    open_file_dialog, open_url_in_browser, remove_tray, save_file_dialog,
     set_text, show_error, show_info, subclass_readonly_multiline_edit, trackbar_get_pos,
     trackbar_set_pos, trackbar_setup, wide, TBM_GETPOS, WM_APP_EVENT, WM_TRAY_ICON,
 };
@@ -72,7 +72,6 @@ use crate::core::features;
 use crate::core::i18n::{self, t};
 use crate::core::nvda;
 use crate::core::paths;
-use crate::core::playlists::top_played_from_history;
 use crate::core::settings::{
     load_settings, save_settings, save_settings_debounced, BookmarkItem, TrackItem,
 };
@@ -91,7 +90,6 @@ const EN_CHANGE_CODE: u32 = 0x0300;
 const SC_MINIMIZE_CMD: usize = 0xF020;
 
 // Menu & Accelerator Command IDs
-const CMD_OPEN_LOCAL: usize = 1001;
 const CMD_COMMAND_PALETTE: usize = 1002;
 const CMD_OPEN_DOWNLOADER: usize = 1003;
 const CMD_EXIT: usize = 1004;
@@ -133,7 +131,7 @@ const CMD_SHOW_README: usize = 1044;
 const CMD_SHOW_CHANGELOG: usize = 1045;
 const CMD_CHANGE_AUDIO_TRACK: usize = 1046;
 const CMD_SEARCH_HISTORY: usize = 1047;
-const CMD_TAB_BASE: usize = 1100; // 1100..1109 for Ctrl+1..Ctrl+0
+const CMD_TAB_BASE: usize = 1100; // 1100..1108 for Ctrl+1..Ctrl+9
 
 const SEEK_INTERVAL_OPTIONS: &[(&str, i32)] = &[
     ("3 Seconds", 3),
@@ -215,7 +213,6 @@ const IDC_PL_SPATIAL: isize = 2061;
 const IDC_PL_QUEUE: isize = 2062;
 const IDC_PL_BOOKMARKS: isize = 2063;
 const IDC_PL_CHAPTERS: isize = 2064;
-const IDC_PL_LOCAL: isize = 2065;
 const IDC_PL_VIDEO: isize = 2066;
 const IDC_PL_AUDIO_TRACK: isize = 2067;
 const IDC_PL_CHANGE_TRACK: isize = 2068;
@@ -252,9 +249,6 @@ const IDC_LYR_COPY: isize = 2094;
 const IDC_LYR_SAVE: isize = 2095;
 const IDC_LYR_NO_ARTIST: isize = 2096;
 const IDC_LYR_AUTO_FETCH: isize = 2097;
-
-const IDC_STATS_REFRESH: isize = 2100;
-const IDC_STATS_TEXT: isize = 2101;
 
 const IDC_SET_SIDEBAR: isize = 2109;
 const IDC_SET_LANG: isize = 2110;
@@ -376,7 +370,6 @@ struct MainUi {
     clipboard_prompt_open: Cell<bool>,
     url_refresh_in_flight: Cell<bool>,
     url_check_tick: Cell<u32>,
-    listening_half_secs: Cell<u32>,
     update_last_milestone: Cell<u8>,
     last_window_title: RefCell<String>,
 
@@ -386,9 +379,6 @@ struct MainUi {
     lyr_no_artist: HWND,
     lyr_auto_fetch: HWND,
     lyr_text: HWND,
-
-    // Stats tab
-    stats_text: HWND,
 
     // Settings tab (category sidebar + 7 pages)
     set_sidebar: HWND,
@@ -672,7 +662,6 @@ pub fn run_app() -> Result<(), String> {
 fn create_accelerators() -> HACCEL {
     let entries = [
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'K' as u16, cmd: CMD_COMMAND_PALETTE as u16 },
-        ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'O' as u16, cmd: CMD_OPEN_LOCAL as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'D' as u16, cmd: CMD_OPEN_DOWNLOADER as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'P' as u16, cmd: CMD_PLAY_PAUSE as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'E' as u16, cmd: CMD_OPEN_EQ as u16 },
@@ -704,7 +693,6 @@ fn create_accelerators() -> HACCEL {
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'7' as u16, cmd: (CMD_TAB_BASE + 6) as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'8' as u16, cmd: (CMD_TAB_BASE + 7) as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'9' as u16, cmd: (CMD_TAB_BASE + 8) as u16 },
-        ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'0' as u16, cmd: (CMD_TAB_BASE + 9) as u16 },
     ];
     unsafe { CreateAcceleratorTableW(&entries).unwrap_or_default() }
 }
@@ -741,7 +729,6 @@ fn build_menus(hwnd: HWND) {
         let bar = CreateMenu().unwrap();
 
         let m_file = CreatePopupMenu().unwrap();
-        let _ = AppendMenuW(m_file, MF_STRING, CMD_OPEN_LOCAL, PCWSTR(wide(&t("Open Local / Lossless Audio...\tCtrl+O")).as_ptr()));
         let _ = AppendMenuW(m_file, MF_STRING, CMD_COMMAND_PALETTE, PCWSTR(wide(&t("Command Palette...\tCtrl+K")).as_ptr()));
         let _ = AppendMenuW(m_file, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(m_file, MF_STRING, CMD_EXIT, PCWSTR(wide(&t("Exit\tAlt+F4")).as_ptr()));
@@ -1136,8 +1123,6 @@ fn build_ui(
     for (idx, key) in tab_keys.iter().enumerate() {
         let hint = if idx < 9 {
             format!(" (Ctrl+{})", idx + 1)
-        } else if idx == 9 {
-            " (Ctrl+0)".to_string()
         } else {
             String::new()
         };
@@ -1204,7 +1189,6 @@ fn build_ui(
     let mut lyr_no_artist = HWND::default();
     let mut lyr_auto_fetch = HWND::default();
     let mut lyr_text = HWND::default();
-    let mut stats_text = HWND::default();
 
     let mut set_sidebar = HWND::default();
     let mut set_pages: Vec<HWND> = Vec::new();
@@ -1339,8 +1323,7 @@ fn build_ui(
                 create_control("BUTTON", &t("Bookmarks"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 546, 292, 110, 30, p, IDC_PL_BOOKMARKS, font);
 
                 create_control("BUTTON", &t("Chapters (Ctrl+H)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 332, 150, 30, p, IDC_PL_CHAPTERS, font);
-                create_control("BUTTON", &t("Open Local Audio (Ctrl+O)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 170, 332, 200, 30, p, IDC_PL_LOCAL, font);
-                create_control("BUTTON", &t("Video Window"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 378, 332, 140, 30, p, IDC_PL_VIDEO, font);
+                create_control("BUTTON", &t("Video Window"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 170, 332, 140, 30, p, IDC_PL_VIDEO, font);
 
                 pl_flags = create_control("STATIC", "", WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 376, 810, 64, p, 0, font);
             }
@@ -1401,23 +1384,6 @@ fn build_ui(
                 subclass_readonly_multiline_edit(lyr_text);
                 create_control("BUTTON", &t("Copy Lyrics"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 492, 120, 30, p, IDC_LYR_COPY, font);
                 create_control("BUTTON", &t("Save Lyrics"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 136, 492, 120, 30, p, IDC_LYR_SAVE, font);
-            }
-            "stats" => {
-                create_control("BUTTON", &t("Refresh Listening Stats"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 10, 200, 30, p, IDC_STATS_REFRESH, font);
-                stats_text = create_control(
-                    "EDIT",
-                    "",
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
-                    WINDOW_EX_STYLE(0),
-                    8,
-                    48,
-                    822,
-                    470,
-                    p,
-                    IDC_STATS_TEXT,
-                    font,
-                );
-                subclass_readonly_multiline_edit(stats_text);
             }
             "settings" => {
                 create_control("STATIC", &t("Settings Categories:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 200, 20, p, 0, font);
@@ -1762,7 +1728,6 @@ fn build_ui(
         clipboard_prompt_open: Cell::new(false),
         url_refresh_in_flight: Cell::new(false),
         url_check_tick: Cell::new(0),
-        listening_half_secs: Cell::new(0),
         update_last_milestone: Cell::new(0),
         last_window_title: RefCell::new(String::new()),
         lyr_title,
@@ -1770,7 +1735,6 @@ fn build_ui(
         lyr_no_artist,
         lyr_auto_fetch,
         lyr_text,
-        stats_text,
         set_sidebar,
         set_pages,
         set_page_first_ctrl,
@@ -1819,7 +1783,6 @@ fn build_ui(
     ui.refresh_history_list();
     ui.refresh_playlist_selector();
     ui.refresh_favorites_list();
-    ui.refresh_stats_text();
     ui.refresh_player_flags();
     ui.refresh_favorite_button();
     ui
@@ -1945,7 +1908,6 @@ impl MainUi {
             "history" => self.hist_list,
             "favorites" => self.fav_list,
             "lyrics" => self.lyr_title,
-            "stats" => self.stats_text,
             "settings" => self.set_sidebar,
             "help" => self.help_text,
             _ => HWND::default(),
@@ -1971,9 +1933,7 @@ impl MainUi {
             let _ = InvalidateRect(self.tab_ctrl, None, true);
         }
         if let Some(key) = self.tab_keys.get(idx) {
-            if key == "stats" {
-                self.refresh_stats_text();
-            } else if key == "history" {
+            if key == "history" {
                 self.refresh_history_list();
             } else if key == "favorites" {
                 self.refresh_playlist_selector();
@@ -2202,10 +2162,8 @@ impl MainUi {
             }
             if was_active {
                 if let Some(tr) = st.current_track.clone() {
-                    if !st.is_local_track {
-                        st.settings.playback_positions.insert(tr.url.clone(), pos_ms);
-                    }
-                    Some((tr, pos_ms, st.is_local_track))
+                    st.settings.playback_positions.insert(tr.url.clone(), pos_ms);
+                    Some(tr)
                 } else {
                     None
                 }
@@ -2218,59 +2176,46 @@ impl MainUi {
                 let _ = DestroyWindow(vhwnd);
             }
         }
-        if let Some((track, pos_ms, is_local)) = resume_info {
-            if is_local {
-                let mut st = self.state.lock().unwrap();
-                let lossless = st.settings.lossless_mode;
-                let use_dsp = !lossless;
-                if let Some(vlc) = st.vlc.as_mut() {
-                    if vlc.load_and_play(&track.url, true, use_dsp, lossless, false).is_ok()
-                        && pos_ms > 0
-                    {
-                        vlc.set_time_ms(pos_ms);
+        if let Some(track) = resume_info {
+            let (cookies, prefer_hi, preferred_lang) = {
+                let st = self.state.lock().unwrap();
+                (
+                    st.settings.effective_cookies_path(),
+                    st.settings.prefer_high_bitrate_audio,
+                    st.settings.preferred_audio_language.clone(),
+                )
+            };
+            self.url_refresh_in_flight.set(true);
+            let tx = self.tx.clone();
+            let hwnd_raw = self.hwnd.0 as isize;
+            std::thread::spawn(move || {
+                match ytdlp::resolve_stream_with_lang(
+                    &track.url,
+                    cookies.as_deref(),
+                    prefer_hi,
+                    false,
+                    &preferred_lang,
+                ) {
+                    Ok(resolved) => {
+                        Self::post_event_from_bg(
+                            hwnd_raw,
+                            &tx,
+                            UiEvent::StreamResolved {
+                                track,
+                                stream_url: resolved.stream_url,
+                                chapters: resolved.chapters,
+                                audio_tracks: resolved.audio_tracks,
+                                active_audio_track_id: resolved.active_audio_track_id,
+                                user_agent: resolved.user_agent,
+                                video_mode: false,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError(e));
                     }
                 }
-            } else {
-                let (cookies, prefer_hi, preferred_lang) = {
-                    let st = self.state.lock().unwrap();
-                    (
-                        st.settings.effective_cookies_path(),
-                        st.settings.prefer_high_bitrate_audio,
-                        st.settings.preferred_audio_language.clone(),
-                    )
-                };
-                self.url_refresh_in_flight.set(true);
-                let tx = self.tx.clone();
-                let hwnd_raw = self.hwnd.0 as isize;
-                std::thread::spawn(move || {
-                    match ytdlp::resolve_stream_with_lang(
-                        &track.url,
-                        cookies.as_deref(),
-                        prefer_hi,
-                        false,
-                        &preferred_lang,
-                    ) {
-                        Ok(resolved) => {
-                            Self::post_event_from_bg(
-                                hwnd_raw,
-                                &tx,
-                                UiEvent::StreamResolved {
-                                    track,
-                                    stream_url: resolved.stream_url,
-                                    chapters: resolved.chapters,
-                                    audio_tracks: resolved.audio_tracks,
-                                    active_audio_track_id: resolved.active_audio_track_id,
-                                    user_agent: resolved.user_agent,
-                                    video_mode: false,
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError(e));
-                        }
-                    }
-                });
-            }
+            });
             self.set_status(&t("Video window closed. Switched back to audio."));
             nvda::speak(&t("Video window closed. Switched back to audio."));
         }
@@ -2661,9 +2606,6 @@ impl MainUi {
             st.loop_b_ms = None;
             st.streamguard_retries = 0;
 
-            if !track.url.is_empty() {
-                *st.settings.play_counts.entry(track.url.clone()).or_insert(0) += 1;
-            }
             st.settings.play_history.retain(|h| h.url != track.url);
             st.settings.play_history.push(track.clone());
             save_settings(&st.settings);
@@ -2684,45 +2626,6 @@ impl MainUi {
         self.refresh_history_list();
         self.refresh_audio_tracks_ui();
         self.update_window_title();
-
-        // Local file path playback
-        if PathBuf::from(&track.url).is_file() {
-            let res = {
-                let mut st = self.state.lock().unwrap();
-                st.is_local_track = true;
-                st.current_stream_url = Some(track.url.clone());
-                let lossless = st.settings.lossless_mode;
-                st.active_stream_source_label = if lossless {
-                    "Local Lossless File".to_string()
-                } else {
-                    "Local Audio File".to_string()
-                };
-                let use_dsp = !video_mode && !lossless;
-                if let Some(vlc) = st.vlc.as_mut() {
-                    vlc.load_and_play(&track.url, true, use_dsp, lossless, video_mode)
-                } else {
-                    Err("Audio engine is still initializing or libvlc.dll is missing.".to_string())
-                }
-            };
-            match res {
-                Ok(()) => {
-                    set_text(self.pl_title, &format!("{} - {}", track.title, track.uploader));
-                    self.set_status(&format!("Playing local file: {}", track.title));
-                    nvda::speak(&format!("Playing {}", track.title));
-                    self.update_window_title();
-                    if let Ok(st) = self.state.lock() {
-                        sound_fx::play(&st.settings, "load_complete");
-                    }
-                    if let Some(idx) = self.tab_keys.iter().position(|k| k == "audio_player") {
-                        self.switch_tab(idx, true);
-                    }
-                }
-                Err(e) => {
-                    show_error(self.hwnd, &t("Playback Error"), &e);
-                }
-            }
-            return;
-        }
 
         // YouTube / online stream resolution in background thread.
         self.set_status(&format!("Loading {}...", track.title));
@@ -2927,7 +2830,7 @@ impl MainUi {
             let lossless = st.settings.lossless_mode;
             let use_dsp = !lossless;
             let r = if let Some(vlc) = st.vlc.as_mut() {
-                let load_res = vlc.load_and_play(&new_url, false, use_dsp, lossless, false);
+                let load_res = vlc.load_and_play(&new_url, use_dsp, lossless, false);
                 if load_res.is_ok() && pos_ms > 0 {
                     vlc.set_time_ms(pos_ms);
                 }
@@ -3130,119 +3033,6 @@ impl MainUi {
         for item in &items {
             listbox_add(self.fav_list, &format!("{} - {}", item.title, item.uploader));
         }
-    }
-
-    fn refresh_stats_text(&self) {
-        if self.stats_text.0.is_null() {
-            return;
-        }
-        let st = self.state.lock().unwrap();
-        let total = st.settings.play_history.len();
-        let favs = st.settings.favorites.len();
-        let pls = st.playlists.names().len();
-
-        let total_secs = st.settings.total_listening_seconds;
-        let video_secs = st.settings.video_listening_seconds;
-        let fmt_hm = |secs: u64| -> String {
-            let h = secs / 3600;
-            let m = (secs % 3600) / 60;
-            let s = secs % 60;
-            if h > 0 {
-                format!("{}h {}m", h, m)
-            } else if m > 0 {
-                format!("{}m {}s", m, s)
-            } else {
-                format!("{}s", s)
-            }
-        };
-
-        // Build lookup map for track metadata from history and favorites.
-        let mut meta_by_url: HashMap<String, &TrackItem> = HashMap::new();
-        for item in &st.settings.favorites {
-            meta_by_url.insert(item.url.clone(), item);
-        }
-        for item in &st.settings.play_history {
-            meta_by_url.insert(item.url.clone(), item);
-        }
-
-        // Top Played Tracks using persisted play_counts (fallback to history counts).
-        let mut top_tracks: Vec<(String, String, usize)> = if !st.settings.play_counts.is_empty() {
-            let mut rows: Vec<(String, String, usize)> = st
-                .settings
-                .play_counts
-                .iter()
-                .filter(|(_, &c)| c > 0)
-                .map(|(url, &count)| {
-                    if let Some(tr) = meta_by_url.get(url) {
-                        (tr.title.clone(), tr.uploader.clone(), count)
-                    } else {
-                        (url.clone(), "Unknown Artist".to_string(), count)
-                    }
-                })
-                .collect();
-            rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-            rows.truncate(10);
-            rows
-        } else {
-            top_played_from_history(&st.settings.play_history, 10)
-                .into_iter()
-                .map(|(tr, c)| (tr.title, tr.uploader, c))
-                .collect()
-        };
-
-        // Top 5 Artists aggregated across play_counts (or history fallback).
-        let mut artist_counts: HashMap<String, usize> = HashMap::new();
-        if !st.settings.play_counts.is_empty() {
-            for (url, &count) in &st.settings.play_counts {
-                if count == 0 {
-                    continue;
-                }
-                if let Some(tr) = meta_by_url.get(url) {
-                    let artist = tr.uploader.trim();
-                    if !artist.is_empty() {
-                        *artist_counts.entry(artist.to_string()).or_insert(0) += count;
-                    }
-                }
-            }
-        }
-        if artist_counts.is_empty() {
-            for tr in &st.settings.play_history {
-                let artist = tr.uploader.trim();
-                if !artist.is_empty() {
-                    *artist_counts.entry(artist.to_string()).or_insert(0) += 1;
-                }
-            }
-        }
-        let mut top_artists: Vec<(String, usize)> = artist_counts.into_iter().collect();
-        top_artists.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        top_artists.truncate(5);
-
-        let total_plays: usize = st.settings.play_counts.values().copied().sum::<usize>().max(total);
-        let mut out = format!(
-            "Time Spent Listening: {}\r\nVideo Playback Time: {}\r\nTotal Plays Recorded: {}\r\nUnique Tracks in History: {}\r\nSaved Favorites: {}\r\nLocal Playlists: {}\r\n\r\nTop 5 Artists:\r\n",
-            fmt_hm(total_secs),
-            fmt_hm(video_secs),
-            total_plays,
-            total,
-            favs,
-            pls
-        );
-        if top_artists.is_empty() {
-            out.push_str("No artist data yet.\r\n");
-        } else {
-            for (i, (artist, count)) in top_artists.iter().enumerate() {
-                out.push_str(&format!("{}. {} ({} plays)\r\n", i + 1, artist, count));
-            }
-        }
-        out.push_str("\r\nTop Played Tracks:\r\n");
-        if top_tracks.is_empty() {
-            out.push_str("No listening data yet.\r\n");
-        } else {
-            for (i, (title, artist, count)) in top_tracks.drain(..).enumerate() {
-                out.push_str(&format!("{}. {} - {} ({} plays)\r\n", i + 1, title, artist, count));
-            }
-        }
-        set_text(self.stats_text, &out);
     }
 
     fn refresh_player_flags(&self) {
@@ -3516,7 +3306,6 @@ impl MainUi {
                         st.current_stream_url = Some(stream_url.clone());
                         st.active_stream_raw_url = Some(raw_url);
                         st.active_stream_source_label = source_label;
-                        st.is_local_track = false;
                         st.is_track_ended = false;
                         st.chapters = chapters;
                         st.audio_tracks = audio_tracks;
@@ -3539,7 +3328,7 @@ impl MainUi {
                             } else {
                                 vlc.set_hwnd(std::ptr::null_mut());
                             }
-                            let r = vlc.load_and_play(&stream_url, false, use_dsp, lossless, video_mode);
+                            let r = vlc.load_and_play(&stream_url, use_dsp, lossless, video_mode);
                             if r.is_ok() {
                                 if let Some(pos) = saved_pos {
                                     if pos > 3000 || is_silent_refresh {
@@ -3833,23 +3622,6 @@ impl MainUi {
                 None => return,
             };
 
-            // Accumulate real listening statistics while playing (500ms tick -> 1s every 2 ticks).
-            if pstate == PlayerState::Playing {
-                let half = self.listening_half_secs.get().wrapping_add(1);
-                self.listening_half_secs.set(half);
-                if half % 2 == 0 {
-                    st.settings.total_listening_seconds =
-                        st.settings.total_listening_seconds.saturating_add(1);
-                    if video_open {
-                        st.settings.video_listening_seconds =
-                            st.settings.video_listening_seconds.saturating_add(1);
-                    }
-                    if st.settings.total_listening_seconds % 30 == 0 {
-                        save_settings(&st.settings);
-                    }
-                }
-            }
-
             if pos >= 0 && len > 0 {
                 st.last_known_pos_ms = pos;
                 st.last_known_len_ms = len;
@@ -3891,7 +3663,6 @@ impl MainUi {
             self.url_check_tick.set(url_tick);
             if url_tick % 20 == 0
                 && pstate == PlayerState::Playing
-                && !st.is_local_track
                 && !video_open
                 && !self.url_refresh_in_flight.get()
             {
@@ -3933,8 +3704,7 @@ impl MainUi {
 
             // StreamGuard Watchdog + End-of-track handling
             if pstate == PlayerState::Ended && !st.is_track_ended {
-                let is_premature = !st.is_local_track
-                    && st.last_known_len_ms > 30_000
+                let is_premature = st.last_known_len_ms > 30_000
                     && (st.last_known_pos_ms as f64 / st.last_known_len_ms as f64) < 0.98
                     && st.streamguard_retries < 2;
 
@@ -4042,7 +3812,7 @@ impl MainUi {
                 } else {
                     let mut st = self.state.lock().unwrap();
                     if let Some(vlc) = st.vlc.as_mut() {
-                        if vlc.load_and_play(&u, false, use_dsp, lossless, false).is_ok() {
+                        if vlc.load_and_play(&u, use_dsp, lossless, false).is_ok() {
                             vlc.set_time_ms(resume_ms);
                             self.set_status("StreamGuard recovered playback.");
                         }
@@ -4126,52 +3896,17 @@ impl MainUi {
     }
 
     fn handle_command(&self, cmd: usize) {
-        if cmd >= CMD_TAB_BASE && cmd < CMD_TAB_BASE + 10 {
+        if cmd >= CMD_TAB_BASE && cmd < CMD_TAB_BASE + 9 {
             self.switch_tab(cmd - CMD_TAB_BASE, true);
             return;
         }
 
         match cmd {
             CMD_EXIT => unsafe { let _ = DestroyWindow(self.hwnd); },
-            CMD_OPEN_LOCAL => {
-                let filter = "Audio Files (*.flac;*.wav;*.mp3;*.m4a;*.opus;*.ogg;*.aiff;*.wv;*.ape)\0*.flac;*.wav;*.mp3;*.m4a;*.opus;*.ogg;*.aiff;*.wv;*.ape\0All Files (*.*)\0*.*\0";
-                let paths = open_files_dialog(self.hwnd, &t("Open Local Audio Files"), filter);
-                if !paths.is_empty() {
-                    let make_local_track = |p: &PathBuf| TrackItem {
-                        id: String::new(),
-                        title: p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("Local Audio")
-                            .to_string(),
-                        uploader: "Local Audio".to_string(),
-                        url: p.to_string_lossy().into_owned(),
-                        duration: 0,
-                        duration_string: String::new(),
-                        channel_id: String::new(),
-                        channel_url: String::new(),
-                        timestamp: String::new(),
-                        source: "local".to_string(),
-                    };
-                    let first = make_local_track(&paths[0]);
-                    if paths.len() > 1 {
-                        let mut st = self.state.lock().unwrap();
-                        for extra in &paths[1..] {
-                            st.queue.push_back(make_local_track(extra));
-                        }
-                    }
-                    let extra_cnt = paths.len().saturating_sub(1);
-                    self.play_track(first, false);
-                    if extra_cnt > 0 {
-                        nvda::speak(&format!("Queued {} additional files", extra_cnt));
-                    }
-                }
-            }
             CMD_COMMAND_PALETTE => {
                 let commands = vec![
                     (CMD_PLAY_PAUSE, "Playback: Play / Pause (Ctrl+P)".into()),
                     (CMD_STOP, "Playback: Stop".into()),
-                    (CMD_OPEN_LOCAL, "File: Open Local / Lossless Audio (Ctrl+O)".into()),
                     (CMD_OPEN_DOWNLOADER, "Tools: Open YouTube Downloader (Ctrl+D)".into()),
                     (CMD_SEARCH_HISTORY, "Tools: Search History (Ctrl+Shift+H)".into()),
                     (CMD_CHANGE_AUDIO_TRACK, "Playback: Change Audio Track (Ctrl+Shift+T)".into()),
@@ -4199,14 +3934,13 @@ impl MainUi {
                 }
             }
             CMD_OPEN_DOWNLOADER => {
-                let initial = {
-                    let st = self.state.lock().unwrap();
-                    if st.is_local_track {
-                        None
-                    } else {
-                        st.current_track.as_ref().map(|t| t.url.clone())
-                    }
-                };
+                let initial = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.url.clone());
                 show_downloader_dialog(
                     self.hwnd,
                     self.font,
@@ -4705,8 +4439,6 @@ impl MainUi {
                         };
                         let source = if !st.active_stream_source_label.is_empty() {
                             st.active_stream_source_label.clone()
-                        } else if st.is_local_track {
-                            "Local Audio".to_string()
                         } else {
                             "YouTube".to_string()
                         };
@@ -4870,7 +4602,6 @@ Alt+Shift+N / B: Next / Previous Track\n\
 Alt+Shift+W: Show / Hide Tunevia\n\n\
 Local Shortcuts:\n\
 Ctrl+K: Command Palette\n\
-Ctrl+O: Open Local / Lossless Audio\n\
 Ctrl+D: YouTube Downloader\n\
 Ctrl+Shift+H: Search History\n\
 Ctrl+Shift+T: Change Audio Track\n\
@@ -4888,7 +4619,7 @@ Ctrl+Shift+Z: Sleep Timer\n\
 Ctrl+Shift+Q: Up-Next Queue\n\
 Ctrl+B: Add Bookmark\n\
 Ctrl+H / Ctrl+[ / Ctrl+]: Chapters\n\
-Ctrl+1 .. Ctrl+0: Switch Tabs";
+Ctrl+1 .. Ctrl+9: Switch Tabs";
                 show_text_viewer(self.hwnd, self.font, &t("Keyboard Shortcuts"), shortcuts);
             }
             CMD_SHOW_ABOUT => {
@@ -4896,7 +4627,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                     self.hwnd,
                     &t("About Tunevia"),
                     &format!(
-                        "{} v{} (Rust Native Win32 Edition)\nBy {}\n\nAccessible YouTube and local audio player built for keyboard-first navigation and NVDA screen reader users.",
+                        "{} v{}\nBy {}\n\nAccessible YouTube audio player built for keyboard-first navigation and NVDA screen reader users.",
                         APP_NAME, APP_VERSION, APP_AUTHOR
                     ),
                 );
@@ -4998,7 +4729,6 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             IDC_PL_QUEUE => self.handle_command(CMD_OPEN_QUEUE),
             IDC_PL_BOOKMARKS => self.handle_command(CMD_OPEN_BOOKMARKS),
             IDC_PL_CHAPTERS => self.handle_command(CMD_OPEN_CHAPTERS),
-            IDC_PL_LOCAL => self.handle_command(CMD_OPEN_LOCAL),
             IDC_PL_VIDEO => self.handle_command(CMD_VIDEO_WINDOW),
             IDC_PL_CHANGE_TRACK => self.handle_command(CMD_CHANGE_AUDIO_TRACK),
             IDC_PL_FAVORITE => {
@@ -5523,7 +5253,6 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                     }
                 }
             }
-            IDC_STATS_REFRESH => self.refresh_stats_text(),
             IDC_SET_SIDEBAR if code == LBN_SELCHANGE => {
                 if let Some(sel) = listbox_get_sel(self.set_sidebar) {
                     self.switch_settings_page(sel);
@@ -6064,7 +5793,6 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
             let mut st = self.state.lock().unwrap();
             st.settings.lossless_mode = lossless;
             save_settings(&st.settings);
-            let is_local = st.is_local_track;
             if let Some(stream_url) = st.current_stream_url.clone() {
                 let pos_ms = st
                     .vlc
@@ -6080,7 +5808,7 @@ Ctrl+1 .. Ctrl+0: Switch Tabs";
                             vlc.set_hwnd(vh.0);
                         }
                     }
-                    if vlc.load_and_play(&stream_url, is_local, use_dsp, lossless, video_mode).is_ok()
+                    if vlc.load_and_play(&stream_url, use_dsp, lossless, video_mode).is_ok()
                         && pos_ms > 0
                     {
                         vlc.set_time_ms(pos_ms);

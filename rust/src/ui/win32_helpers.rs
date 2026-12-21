@@ -10,8 +10,8 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN};
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
-    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT, VK_TAB,
@@ -331,51 +331,6 @@ pub fn open_folder_in_explorer(path: &Path) {
     }
 }
 
-fn parse_open_files_buffer(buf: &[u16]) -> Vec<PathBuf> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    while start < buf.len() {
-        let rel_end = buf[start..]
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(buf.len() - start);
-        if rel_end == 0 {
-            break;
-        }
-        parts.push(String::from_utf16_lossy(&buf[start..start + rel_end]));
-        start += rel_end + 1;
-    }
-    match parts.len() {
-        0 => Vec::new(),
-        1 => vec![PathBuf::from(&parts[0])],
-        _ => {
-            let dir = PathBuf::from(&parts[0]);
-            parts[1..].iter().map(|name| dir.join(name)).collect()
-        }
-    }
-}
-
-pub fn open_files_dialog(parent: HWND, title: &str, filter: &str) -> Vec<PathBuf> {
-    let mut file_buf = vec![0u16; 65536];
-    let title_w = wide(title);
-    let filter_w: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: parent,
-        lpstrFilter: PCWSTR(filter_w.as_ptr()),
-        lpstrFile: windows::core::PWSTR(file_buf.as_mut_ptr()),
-        nMaxFile: file_buf.len() as u32,
-        lpstrTitle: PCWSTR(title_w.as_ptr()),
-        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER,
-        ..Default::default()
-    };
-    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
-    if !ok {
-        return Vec::new();
-    }
-    parse_open_files_buffer(&file_buf)
-}
-
 pub fn open_file_dialog(parent: HWND, title: &str, filter: &str) -> Option<PathBuf> {
     let mut file_buf = vec![0u16; 1024];
     let title_w = wide(title);
@@ -522,40 +477,5 @@ pub fn subclass_readonly_multiline_edit(hwnd: HWND) {
         unsafe {
             let _ = SetWindowSubclass(hwnd, Some(readonly_multiline_edit_proc), 99, 0);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn encode_null_list(items: &[&str]) -> Vec<u16> {
-        let mut out = Vec::new();
-        for item in items {
-            out.extend(item.encode_utf16());
-            out.push(0);
-        }
-        out.push(0);
-        out
-    }
-
-    #[test]
-    fn parse_open_files_handles_single_and_multi() {
-        assert!(parse_open_files_buffer(&[0, 0]).is_empty());
-
-        let single = encode_null_list(&["C:\\Music\\song.flac"]);
-        assert_eq!(
-            parse_open_files_buffer(&single),
-            vec![PathBuf::from("C:\\Music\\song.flac")]
-        );
-
-        let multi = encode_null_list(&["C:\\Music", "a.mp3", "b.flac"]);
-        assert_eq!(
-            parse_open_files_buffer(&multi),
-            vec![
-                PathBuf::from("C:\\Music\\a.mp3"),
-                PathBuf::from("C:\\Music\\b.flac"),
-            ]
-        );
     }
 }

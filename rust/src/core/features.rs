@@ -27,7 +27,6 @@ pub const FEATURE_BOOKMARKS: &str = "bookmarks";
 pub const FEATURE_SPONSORBLOCK: &str = "sponsorblock";
 pub const FEATURE_VIDEO_PLAYER: &str = "video_player";
 pub const FEATURE_VIDEO_COMMENTS: &str = "video_comments";
-pub const FEATURE_STATS: &str = "stats";
 pub const FEATURE_SYSTEM_TRAY: &str = "system_tray";
 pub const FEATURE_GLOBAL_HOTKEYS: &str = "global_hotkeys";
 
@@ -69,7 +68,6 @@ pub const FEATURE_REGISTRY: &[FeatureDef] = &[
     FeatureDef { id: FEATURE_SPONSORBLOCK, name: "SponsorBlock Auto-Skip", category: "audio", description: "Skip sponsor segments automatically on YouTube tracks.", default_enabled: true, dependencies: &[], tab_key: None, is_core: false },
     FeatureDef { id: FEATURE_VIDEO_PLAYER, name: "Video Player Window", category: "advanced", description: "Open a dedicated video playback window.", default_enabled: true, dependencies: &[], tab_key: None, is_core: false },
     FeatureDef { id: FEATURE_VIDEO_COMMENTS, name: "Video Comments", category: "advanced", description: "Read YouTube comments in an accessible dialog.", default_enabled: true, dependencies: &[], tab_key: None, is_core: false },
-    FeatureDef { id: FEATURE_STATS, name: "Listening Stats", category: "advanced", description: "View listening summaries and top artists.", default_enabled: true, dependencies: &[], tab_key: Some("stats"), is_core: false },
     FeatureDef { id: FEATURE_SYSTEM_TRAY, name: "System Tray", category: "advanced", description: "Minimize Tunevia to the Windows notification area.", default_enabled: true, dependencies: &[], tab_key: None, is_core: false },
     FeatureDef { id: FEATURE_GLOBAL_HOTKEYS, name: "Global Hotkeys", category: "advanced", description: "Control playback from anywhere with Alt+Shift shortcuts.", default_enabled: true, dependencies: &[], tab_key: None, is_core: false },
 ];
@@ -325,6 +323,6 @@ mod tests {
         assert!(is_feature_enabled(&settings, FEATURE_SYSTEM_TRAY));
         assert!(!is_feature_enabled(&settings, FEATURE_DISCOVER));
         assert!(!is_feature_enabled(&settings, FEATURE_DOWNLOADER));
-        assert!(!is_feature_enabled(&settings, FEATURE_STATS));
+        assert!(!enabled_tab_keys(&settings).contains(&"stats".to_string()));
     }
 }

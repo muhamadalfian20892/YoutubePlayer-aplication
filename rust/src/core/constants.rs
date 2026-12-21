@@ -102,11 +102,6 @@ pub const SPATIAL_AUDIO_PRESETS: &[(&str, i32, i32, i32)] = &[
     ("Ultra Wide", 225, 45, 55),
 ];
 
-pub const LOCAL_AUDIO_EXTENSIONS: &[&str] = &[
-    "flac", "wav", "aiff", "aif", "wv", "ape", "alac", "m4a", "mp3", "ogg", "opus", "aac", "wma",
-];
-pub const LOSSLESS_AUDIO_EXTENSIONS: &[&str] = &["flac", "wav", "aiff", "aif", "wv", "ape", "alac"];
-
 pub const DISCOVERY_CHARTS_URL: &str =
     "https://www.youtube.com/playlist?list=PL4fGSI1pDJn6t3TXLGiiJdD-sZbrG3tG0";
 pub const DISCOVERY_NEW_RELEASES_URL: &str =
@@ -141,7 +136,6 @@ pub const DEFAULT_TAB_ORDER: &[&str] = &[
     "history",
     "favorites",
     "lyrics",
-    "stats",
     "settings",
     "help",
 ];
@@ -155,7 +149,6 @@ pub fn tab_display_name(key: &str) -> &'static str {
         "history" => "History",
         "favorites" => "Favorites",
         "lyrics" => "Lyrics",
-        "stats" => "Stats",
         "settings" => "Settings",
         "help" => "Help",
         _ => "Unknown",
