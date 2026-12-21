@@ -1,9 +1,9 @@
-; Tunevia 2.0.0 Inno Setup 6 Installer Script
+; Tunevia Inno Setup 6 Installer Script
 ; Compiles cleanly with Inno Setup 6.2.2+ (uses x64compatible on 6.3+ and x64 on 6.2.x).
 ; Default paths assume this file lives in installer\Tunevia.iss.
 
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.0.1"
 #endif
 
 #ifndef StageDir

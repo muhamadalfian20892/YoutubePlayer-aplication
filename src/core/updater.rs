@@ -16,7 +16,7 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::constants::{APP_NAME, APP_VERSION, UPDATE_RELEASES_PAGE_URL, UPDATE_RELEASE_API_URL};
+use super::constants::{APP_NAME, APP_VERSION, UPDATE_RELEASE_API_URL};
 use super::i18n::t;
 
 #[derive(Debug, Clone)]
@@ -105,7 +105,16 @@ pub fn sanitize_release_notes(body: &str, max_len: usize) -> String {
     }
 }
 
-fn pick_release_asset(assets: &[GitHubAsset]) -> Option<(&GitHubAsset, Option<String>)> {
+fn is_partial_asset(name: &str) -> bool {
+    name.ends_with("-patch.zip") || name.ends_with("-binary-patch.exe")
+}
+
+fn pick_release_asset<'a>(
+    assets: &'a [GitHubAsset],
+    current: &str,
+    latest: &str,
+    allow_partial: bool,
+) -> Option<(&'a GitHubAsset, Option<String>)> {
     let mut sha_map = std::collections::HashMap::new();
     let mut valid_assets: Vec<&GitHubAsset> = Vec::new();
     for a in assets {
@@ -120,6 +129,19 @@ fn pick_release_asset(assets: &[GitHubAsset]) -> Option<(&GitHubAsset, Option<St
         }
     }
 
+    if allow_partial {
+        let prefix = format!("update-v{latest}-from-v{current}").to_ascii_lowercase();
+        for suffix in ["-binary-patch.exe", "-patch.zip"] {
+            let expected = format!("{prefix}{suffix}");
+            if let Some(sha_url) = sha_map.get(&expected) {
+                if let Some(asset) = valid_assets.iter().find(|a| a.name.eq_ignore_ascii_case(&expected)) {
+                    return Some((*asset, Some(sha_url.clone())));
+                }
+            }
+        }
+    }
+
+    valid_assets.retain(|asset| !is_partial_asset(&asset.name.to_ascii_lowercase()));
     let chosen: &GitHubAsset = valid_assets
         .iter()
         .copied()
@@ -187,19 +209,20 @@ pub fn check_for_update() -> UpdateCheckResult {
     let notes = sanitize_release_notes(rel.body.as_deref().unwrap_or(""), 1200);
 
     if is_newer_version(&latest, APP_VERSION) {
-        let (download_url, asset_name, asset_size, sha256_url) = match pick_release_asset(&rel.assets) {
+        let app_dir = super::paths::exe_dir();
+        let allow_partial = [
+            "libs/libvlc.dll", "libs/libvlccore.dll", "libs/ffmpeg.exe",
+            "locales/id/LC_MESSAGES/messages.mo",
+        ].iter().all(|path| app_dir.join(path).is_file()) && app_dir.join("libs/plugins").is_dir();
+        let (download_url, asset_name, asset_size, sha256_url) = match
+            pick_release_asset(&rel.assets, APP_VERSION, &latest, allow_partial) {
             Some((a, sha_url)) => (
                 a.browser_download_url.clone(),
                 a.name.clone(),
                 a.size,
                 sha_url,
             ),
-            None => (
-                UPDATE_RELEASES_PAGE_URL.to_string(),
-                format!("Tunevia-{}.zip", latest),
-                0,
-                None,
-            ),
+            None => (String::new(), String::new(), 0, None),
         };
         let msg = t("A new version of Tunevia ({version}) is available.").replace("{version}", &latest);
         UpdateCheckResult {
@@ -348,6 +371,11 @@ pub fn download_and_verify_update(
         .and_then(|s| s.to_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("tunevia_update.zip");
+    if is_partial_asset(&safe_name.to_ascii_lowercase())
+        && sha256_url.map(str::trim).filter(|url| !url.is_empty()).is_none()
+    {
+        return Err(t("The downloaded update file could not be verified. Please try again."));
+    }
     let dest_path = dest_dir.join(safe_name);
 
     let cleanup = |p: &Path| {
@@ -474,6 +502,7 @@ fn build_staged_update_batch_script(
     stage_root: &Path,
     package_path: &Path,
     exe_name: &str,
+    binary_patch: bool,
 ) -> Result<String, String> {
     let app_str = escape_batch_value(&app_dir.to_string_lossy())?;
     let src_str = escape_batch_value(&source_dir.to_string_lossy())?;
@@ -481,7 +510,7 @@ fn build_staged_update_batch_script(
     let pkg_str = escape_batch_value(&package_path.to_string_lossy())?;
     let target_exe = escape_batch_value(&app_dir.join(exe_name).to_string_lossy())?;
 
-    let lines = [
+    let mut lines = vec![
         "@echo off".to_string(),
         "chcp 65001 >nul".to_string(),
         "setlocal".to_string(),
@@ -496,12 +525,26 @@ fn build_staged_update_batch_script(
         "    timeout /t 1 /nobreak >nul".to_string(),
         "    goto waitloop".to_string(),
         ")".to_string(),
-        "robocopy \"%SRC_DIR%\" \"%APP_DIR%\" /E /IS /IT /R:5 /W:1 /XF portable.dat portable.txt youtube_player_settings.json playlists.json www.youtube.com_cookies.txt cookies.txt /XD data >nul".to_string(),
+    ];
+    if binary_patch {
+        let staged_exe = escape_batch_value(&source_dir.join(exe_name).to_string_lossy())?;
+        lines.extend([
+            format!("set \"NEW_EXE=%TARGET_EXE%.update-{pid}\""),
+            format!("copy /b /y \"{staged_exe}\" \"%NEW_EXE%\" >nul || exit /b 1"),
+            "move /y \"%NEW_EXE%\" \"%TARGET_EXE%\" >nul || exit /b 1".to_string(),
+        ]);
+    } else {
+        lines.extend([
+            "robocopy \"%SRC_DIR%\" \"%APP_DIR%\" /E /IS /IT /R:5 /W:1 /XF portable.dat portable.txt youtube_player_settings.json playlists.json www.youtube.com_cookies.txt cookies.txt /XD data >nul".to_string(),
+            "if errorlevel 8 exit /b 1".to_string(),
+        ]);
+    }
+    lines.extend([
         "start \"\" \"%TARGET_EXE%\"".to_string(),
         "del \"%PKG_FILE%\" >nul 2>&1".to_string(),
         "rmdir /s /q \"%STAGE_ROOT%\" >nul 2>&1".to_string(),
         "(goto) 2>nul & del \"%~f0\"".to_string(),
-    ];
+    ]);
     Ok(format!("{}\r\n", lines.join("\r\n")))
 }
 
@@ -529,17 +572,18 @@ fn unwrap_single_root_dir(source_dir: &Path, exe_name: &str) -> PathBuf {
     source_dir.to_path_buf()
 }
 
-/// Extracts a verified update archive safely into a temp staging directory and launches
+/// Stages a verified partial binary or archive in a temp directory and launches
 /// a detached Windows `.bat` swapper that waits for this process to exit, copies files, and relaunches.
 pub fn launch_staged_update_installer(package_path: &Path, app_dir: &Path) -> Result<(), String> {
     let pkg_low = package_path.to_string_lossy().to_ascii_lowercase();
-    if pkg_low.ends_with(".exe") {
+    let binary_patch = pkg_low.ends_with("-binary-patch.exe");
+    if pkg_low.ends_with(".exe") && !binary_patch {
         Command::new(package_path)
             .spawn()
             .map_err(|e| format!("Could not launch update installer: {}", e))?;
         return Ok(());
     }
-    if !pkg_low.ends_with(".zip") {
+    if !pkg_low.ends_with(".zip") && !binary_patch {
         return Err(t("Unsupported update package format."));
     }
 
@@ -549,17 +593,26 @@ pub fn launch_staged_update_installer(package_path: &Path, app_dir: &Path) -> Re
         let _ = fs::remove_dir_all(&stage_root);
     }
     let source_dir = stage_root.join("payload");
-    safe_extract_zip(package_path, &source_dir)
-        .map_err(|e| format!("Could not extract update archive: {}", e))?;
-
     let exe_name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
         .filter(|s| s.to_ascii_lowercase().ends_with(".exe"))
         .unwrap_or_else(|| "Tunevia.exe".to_string());
 
-    // Unwrap a single top-level wrapper folder (e.g. Tunevia/Tunevia.exe) if present.
-    let source_dir = unwrap_single_root_dir(&source_dir, &exe_name);
+    let source_dir = if binary_patch {
+        fs::create_dir_all(&source_dir).map_err(|e| e.to_string())?;
+        fs::copy(package_path, source_dir.join(&exe_name)).map_err(|e| e.to_string())?;
+        source_dir
+    } else {
+        safe_extract_zip(package_path, &source_dir)
+            .map_err(|e| format!("Could not extract update archive: {}", e))?;
+        let source_dir = unwrap_single_root_dir(&source_dir, &exe_name);
+        let canonical = source_dir.join("Tunevia.exe");
+        if !exe_name.eq_ignore_ascii_case("Tunevia.exe") && canonical.is_file() {
+            fs::rename(canonical, source_dir.join(&exe_name)).map_err(|e| e.to_string())?;
+        }
+        source_dir
+    };
 
     let bat_path = std::env::temp_dir().join(format!("apply_tunevia_update_{}.bat", pid));
     let script = build_staged_update_batch_script(
@@ -569,6 +622,7 @@ pub fn launch_staged_update_installer(package_path: &Path, app_dir: &Path) -> Re
         &stage_root,
         package_path,
         &exe_name,
+        binary_patch,
     )?;
     fs::write(&bat_path, script).map_err(|e| format!("Could not write update script: {}", e))?;
 
@@ -637,6 +691,7 @@ mod tests {
             Path::new(r"C:\Temp\stage"),
             Path::new(r"C:\Temp\Tunevia-2.1.0.zip"),
             "Tunevia.exe",
+            false,
         )
         .expect("should build script");
         assert!(script.contains("set \"APP_DIR=C:\\Apps\\Tunevia 100%%\""));
@@ -647,6 +702,44 @@ mod tests {
         assert!(script.contains("start \"\" \"%TARGET_EXE%\""));
         assert!(script.contains("del \"%PKG_FILE%\" >nul 2>&1"));
         assert!(script.contains("rmdir /s /q \"%STAGE_ROOT%\" >nul 2>&1"));
+    }
+
+    #[test]
+    fn selects_only_a_checksummed_patch_for_the_installed_version() {
+        let names = [
+            "Update-v2.1.0-From-v2.0.1-Binary-Patch.exe",
+            "Update-v2.1.0-From-v2.0.1-Binary-Patch.EXE.sha256",
+            "Update-v2.1.0-From-v2.0.0-Patch.zip",
+            "Update-v2.1.0-From-v2.0.0-Patch.zip.sha256",
+            "Update-v2.1.0-From-v1.9.0-Patch.zip",
+            "Tunevia-v2.1.0-Windows.zip",
+        ];
+        let assets = names.map(|name| GitHubAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.invalid/{name}"),
+            size: 200,
+        });
+        for (base, allow_partial, expected) in [
+            ("2.0.1", true, 0),
+            ("2.0.0", true, 2),
+            ("1.9.0", true, 5),
+            ("2.0.1", false, 5),
+        ] {
+            let (asset, _) = pick_release_asset(&assets, base, "2.1.0", allow_partial).unwrap();
+            assert_eq!(asset.name, names[expected]);
+        }
+        assert!(pick_release_asset(&assets[..5], "1.9.0", "2.1.0", true).is_none());
+    }
+
+    #[test]
+    fn binary_patch_replaces_only_the_running_executable() {
+        let script = build_staged_update_batch_script(
+            42, Path::new(r"C:\Apps"), Path::new(r"C:\Stage\payload"),
+            Path::new(r"C:\Stage"), Path::new(r"C:\Downloads\patch.exe"), "Player.exe", true,
+        ).unwrap();
+        assert!(script.contains(r#"copy /b /y "C:\Stage\payload\Player.exe" "%NEW_EXE%""#));
+        assert!(script.contains(r#"move /y "%NEW_EXE%" "%TARGET_EXE%""#));
+        assert!(!script.contains("robocopy"));
     }
 
     #[test]
@@ -679,7 +772,7 @@ mod tests {
             },
         ];
 
-        let (chosen, sha_url) = pick_release_asset(&assets).expect("should pick windows zip");
+        let (chosen, sha_url) = pick_release_asset(&assets, "2.0.0", "2.0.1", true).expect("should pick windows zip");
         assert_eq!(chosen.name, "Tunevia-v2.0.0-Windows.zip");
         assert_eq!(chosen.size, 60_000_000);
         assert_eq!(
@@ -708,7 +801,7 @@ mod tests {
             },
         ];
 
-        let (chosen, sha_url) = pick_release_asset(&assets).expect("should fall back to tunevia exe");
+        let (chosen, sha_url) = pick_release_asset(&assets, "2.0.0", "2.0.1", true).expect("should fall back to tunevia exe");
         assert_eq!(chosen.name, "Tunevia-v2.0.0-Setup.exe");
         assert_eq!(
             sha_url.as_deref(),
@@ -720,7 +813,7 @@ mod tests {
             browser_download_url: "https://example.invalid/Tunevia-v2.0.0-Setup.exe.sha256".to_string(),
             size: 96,
         }];
-        assert!(pick_release_asset(&sha_only).is_none());
+        assert!(pick_release_asset(&sha_only, "2.0.0", "2.0.1", true).is_none());
     }
 
     #[test]

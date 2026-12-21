@@ -14,12 +14,15 @@
     Optional explicit path to Tunevia.exe. Defaults to Tunevia.exe, then dist\Tunevia.exe.
 .PARAMETER SkipInstaller
     Skip compiling the Inno Setup installer (produces only the portable/auto-updater ZIP and its SHA-256).
+.PARAMETER BaseZip
+    Optional verified full ZIP of an earlier release. Also produces a version-specific partial update.
 #>
 [CmdletBinding()]
 param(
     [string]$Version = "",
     [string]$ExePath = "",
-    [switch]$SkipInstaller
+    [switch]$SkipInstaller,
+    [string]$BaseZip = ""
 )
 
 Set-StrictMode -Version Latest
@@ -109,7 +112,8 @@ function New-ReleaseZip {
     param(
         [string]$SourceRootDir,
         [string]$RootFolderName,
-        [string]$DestinationZip
+        [string]$DestinationZip,
+        [System.IO.FileInfo[]]$Files
     )
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -123,7 +127,9 @@ function New-ReleaseZip {
 
     $archive = [System.IO.Compression.ZipFile]::Open($DestinationZip, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
-        $files = Get-ChildItem -LiteralPath $basePath -Recurse -File
+        if (-not $Files) {
+            $Files = Get-ChildItem -LiteralPath $basePath -Recurse -File
+        }
         foreach ($f in $files) {
             $rel = $f.FullName.Substring($baseLen).Replace('\', '/')
             $entryName = "$RootFolderName/$rel"
@@ -334,7 +340,72 @@ $artifacts.Add([PSCustomObject]@{
     Path     = $zipSha.ShaPath
 })
 
-# 5. Compile Inno Setup 6 Installer + SHA-256
+# 5. Build an optional partial update using the verified release bundle as the baseline
+if ($BaseZip) {
+    $baselinePath = (Resolve-Path -LiteralPath $BaseZip).Path
+    if ([IO.Path]::GetFileName($baselinePath) -notmatch '^Tunevia-v(\d+\.\d+\.\d+)-Windows\.zip$') {
+        throw "Expected an official Tunevia Windows ZIP for -BaseZip."
+    }
+    $baseVersion = $Matches[1]
+    if ([version]$baseVersion -ge [version]$Version) {
+        throw "The baseline version must be earlier than the target version."
+    }
+
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($baselinePath)
+    $changed = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+    try {
+        $prefix = (Resolve-Path -LiteralPath $StageAppDir).Path.Length + 1
+        $current = @{}
+        $previous = @{}
+        foreach ($entry in $archive.Entries) {
+            if ($entry.Name) { $previous[$entry.FullName.Replace('\', '/')] = $entry }
+        }
+        if (-not $previous.ContainsKey("Tunevia/Tunevia.exe")) {
+            throw "Expected Tunevia/Tunevia.exe in the baseline archive."
+        }
+        foreach ($file in $stagedFiles) {
+            $key = "Tunevia/" + $file.FullName.Substring($prefix).Replace('\', '/')
+            $current[$key] = $true
+            $entry = $previous[$key]
+            if ($null -eq $entry -or $entry.Length -ne $file.Length) {
+                $changed.Add($file)
+                continue
+            }
+            $stream = $entry.Open()
+            try {
+                if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne
+                    (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash) {
+                    $changed.Add($file)
+                }
+            } finally {
+                $stream.Dispose()
+            }
+        }
+        $removed = @($previous.Keys | Where-Object { -not $current.ContainsKey($_) })
+    } finally {
+        $archive.Dispose()
+    }
+
+    if ($removed.Count -gt 0) {
+        Write-Host "Skipping the partial update because the runtime file set removed files."
+    } elseif ($changed.Count -gt 0) {
+        $patchName = "Update-v$Version-From-v$baseVersion"
+        if ($changed.Count -eq 1 -and $changed[0].FullName -eq (Join-Path $StageAppDir "Tunevia.exe")) {
+            $patchPath = Join-Path $DistDir "$patchName-Binary-Patch.exe"
+            Copy-Item -LiteralPath $changed[0].FullName -Destination $patchPath -Force
+        } else {
+            $patchPath = Join-Path $DistDir "$patchName-Patch.zip"
+            $binary = Get-Item -LiteralPath (Join-Path $StageAppDir "Tunevia.exe")
+            if ($changed.FullName -notcontains $binary.FullName) { $changed.Add($binary) }
+            New-ReleaseZip -SourceRootDir $StageAppDir -RootFolderName "Tunevia" -DestinationZip $patchPath -Files $changed.ToArray()
+        }
+        $patchSha = Write-Sha256File -FilePath $patchPath
+        Write-Host "Partial update: $patchPath"
+        Write-Host "Checksum: $($patchSha.ShaPath)"
+    }
+}
+
+# 6. Compile Inno Setup 6 Installer + SHA-256
 if (-not $SkipInstaller) {
     $isccExe = Find-IsccExe
     if ($null -eq $isccExe) {

@@ -4,6 +4,14 @@ This guide covers how Tunevia 2.0.0 release packages are built, how upgrades fro
 
 ## Release artifacts
 
+For updates from Tunevia 2.0.1 or later, pass the verified ZIP of a previous
+release to `build_release.ps1 -BaseZip <path>`. The script compares the runtime
+files and produces a version-specific executable if only `Tunevia.exe` changed,
+or a ZIP containing the updated executable and changed runtime files. Upload the
+partial asset with its SHA-256 file alongside the full ZIP, Setup, and their
+checksums. The updater uses the partial asset only when its source version
+matches the installed version and its checksum is available.
+
 Each public release includes four files generated in `dist\`:
 
 - `Tunevia-v2.0.0-Setup.exe`: Inno Setup 6 installer for new installations and manual upgrades.
