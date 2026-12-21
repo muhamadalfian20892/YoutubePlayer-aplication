@@ -417,31 +417,14 @@ fn build_vlc_init_args() -> Vec<CString> {
     ]
 }
 
-fn is_hls_source(source: &str) -> bool {
-    let low = source.to_ascii_lowercase();
-    low.contains(".m3u8")
-        || low.contains("/hls_playlist/")
-        || low.contains("manifest.googlevideo.com")
-}
-
-fn build_media_options(
-    source: &str,
-    _lossless_bypass: bool,
-    is_video_mode: bool,
-) -> Vec<CString> {
-    let mut opts = Vec::with_capacity(5);
-    if !is_video_mode && !is_hls_source(source) {
-        opts.push(CString::new(":network-caching=250").unwrap());
-        opts.push(CString::new(":http-reconnect").unwrap());
+fn build_media_options(is_video_mode: bool) -> Vec<CString> {
+    let mut opts = vec![
+        CString::new(":network-caching=800").unwrap(),
+        CString::new(":http-reconnect").unwrap(),
+    ];
+    if !is_video_mode {
         opts.push(CString::new(":no-video").unwrap());
         opts.push(CString::new(":no-spu").unwrap());
-    } else {
-        opts.push(CString::new(":network-caching=800").unwrap());
-        opts.push(CString::new(":http-reconnect").unwrap());
-        if !is_video_mode {
-            opts.push(CString::new(":no-video").unwrap());
-            opts.push(CString::new(":no-spu").unwrap());
-        }
     }
     opts
 }
@@ -941,7 +924,7 @@ impl VlcEngine {
         is_video_mode: bool,
     ) -> Result<(), String> {
         let c_src = CString::new(source).map_err(|e| e.to_string())?;
-        let media_opts = build_media_options(source, lossless_bypass, is_video_mode);
+        let media_opts = build_media_options(is_video_mode);
         let attach_dsp = should_attach_dsp(lossless_bypass, is_video_mode, self.pcm_bridge.is_some());
         let volume = self.dsp.params().volume_percent.clamp(0, 100);
         self.paused.store(false, Ordering::Release);
@@ -1300,47 +1283,26 @@ mod tests {
     }
 
     #[test]
-    fn media_options_tune_audio_vs_video_and_hls() {
+    fn media_options_buffer_network_playback_and_disable_video_in_audio_mode() {
         let net_audio: Vec<String> =
-            build_media_options("http://127.0.0.1:50000/stream/s1.m4a", false, false)
+            build_media_options(false)
                 .into_iter()
                 .map(|c| c.into_string().unwrap())
                 .collect();
         assert!(net_audio.iter().any(|o| o == ":http-reconnect"));
-        assert!(net_audio.iter().any(|o| o == ":network-caching=250"));
+        assert!(net_audio.iter().any(|o| o == ":network-caching=800"));
         assert!(net_audio.iter().any(|o| o == ":no-video"));
         assert!(net_audio.iter().any(|o| o == ":no-spu"));
 
         let net_video: Vec<String> =
-            build_media_options("https://rr1.googlevideo.com/videoplayback", false, true)
+            build_media_options(true)
                 .into_iter()
                 .map(|c| c.into_string().unwrap())
                 .collect();
         assert!(net_video.iter().any(|o| o == ":network-caching=800"));
         assert!(net_video.iter().any(|o| o == ":http-reconnect"));
         assert!(!net_video.iter().any(|o| o == ":no-video"));
-
-        let net_hls: Vec<String> = build_media_options(
-            "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8",
-            false,
-            false,
-        )
-        .into_iter()
-        .map(|c| c.into_string().unwrap())
-        .collect();
-        assert!(net_hls.iter().any(|o| o == ":network-caching=800"));
-        assert!(net_hls.iter().any(|o| o == ":no-video"));
-
-        let hls_video: Vec<String> = build_media_options(
-            "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8",
-            false,
-            true,
-        )
-        .into_iter()
-        .map(|c| c.into_string().unwrap())
-        .collect();
-        assert!(!hls_video.iter().any(|o| o == ":no-video"));
-        assert!(!hls_video.iter().any(|o| o == ":no-spu"));
+        assert!(!net_video.iter().any(|o| o == ":no-spu"));
     }
 
     #[test]

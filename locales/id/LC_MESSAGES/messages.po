@@ -1124,6 +1124,15 @@ msgstr "Sembunyikan Pembaruan Terbaru"
 msgid "No release notes available."
 msgstr "Catatan rilis tidak tersedia."
 
+msgid "Connection interrupted. Reconnecting…"
+msgstr "Koneksi terputus. Menyambungkan kembali…"
+
+msgid "Connection restored. Playback resumed."
+msgstr "Koneksi pulih. Pemutaran dilanjutkan."
+
+msgid "Playback interrupted. Press Play / Pause to try again."
+msgstr "Pemutaran terputus. Tekan Putar / Jeda untuk mencoba lagi."
+
 msgid "Updates"
 msgstr "Pembaruan"
 

@@ -23,6 +23,8 @@ pub const MAX_RECENT_CACHE_BYTES: usize = MAX_RECENT_CHUNKS * RECENT_CHUNK_BYTES
 pub const MAX_REGISTRATIONS: usize = 16;
 pub const MAX_HEAD_CACHE_ENTRIES: usize = 2;
 const MIN_PARTIAL_CACHE_BYTES: usize = 16 * 1024;
+const MIN_UPSTREAM_CHUNK_BYTES: u64 = 64 * 1024;
+const MAX_UPSTREAM_ATTEMPTS: u8 = 4;
 
 #[derive(Debug, Clone)]
 struct RegisteredStream {
@@ -620,6 +622,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
     let mut pos = start;
     let mut buf = [0u8; 32 * 1024];
     let mut first_upstream = true;
+    let mut upstream_chunk_bytes = NEXT_CHUNK_BYTES;
     while pos <= end {
         // Fast path 1: serve initial bytes immediately from the bounded 2-entry RAM head cache.
         if let Some(head) = state.head_cache_get(&reg.token) {
@@ -651,7 +654,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
         let chunk_size = if first_upstream && pos == 0 {
             FIRST_CHUNK_BYTES
         } else {
-            NEXT_CHUNK_BYTES
+            upstream_chunk_bytes
         };
         first_upstream = false;
         let mut chunk_end = pos.saturating_add(chunk_size - 1).min(end);
@@ -660,11 +663,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
                 chunk_end = next_cached - 1;
             }
         }
-        let expected = chunk_end - pos + 1;
-
         let mut fetched_ok = false;
-        let mut retries = 0u8;
-        while retries < 2 {
+        for attempt in 0..MAX_UPSTREAM_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(250 << (attempt - 1)));
+                // Smaller requests give a slow or intermittent connection a shorter span to fill.
+                upstream_chunk_bytes = (upstream_chunk_bytes / 2).max(MIN_UPSTREAM_CHUNK_BYTES);
+                chunk_end = chunk_end.min(pos.saturating_add(upstream_chunk_bytes - 1));
+            }
+            let expected = chunk_end - pos + 1;
             let range_url = with_range_param(&reg.upstream_url, pos, chunk_end);
             let resp = state
                 .client
@@ -673,14 +680,13 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
                 .send();
             let mut resp = match resp {
                 Ok(r) if r.status().as_u16() == 200 || r.status().as_u16() == 206 => r,
-                _ => {
-                    retries += 1;
-                    continue;
-                }
+                Ok(r) if !r.status().is_server_error()
+                    && !matches!(r.status().as_u16(), 408 | 429) => return,
+                _ => continue,
             };
 
             let capture_head = pos == 0
-                && retries == 0
+                && attempt == 0
                 && expected <= FIRST_CHUNK_BYTES
                 && (expected >= 64 * 1024 || expected == total_len);
             let mut head_capture = if capture_head {
@@ -749,13 +755,14 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
 
             if copied > 0 {
                 pos += copied;
+                if copied < expected {
+                    // Resume at the first unsent byte while keeping the VLC response open.
+                    upstream_chunk_bytes = (copied * 2).clamp(MIN_UPSTREAM_CHUNK_BYTES, NEXT_CHUNK_BYTES);
+                } else if attempt == 0 && expected == upstream_chunk_bytes {
+                    upstream_chunk_bytes = (upstream_chunk_bytes * 2).min(NEXT_CHUNK_BYTES);
+                }
                 fetched_ok = true;
                 break;
-            }
-            if upstream_err {
-                retries += 1;
-            } else {
-                return;
             }
         }
 
@@ -769,6 +776,41 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumes_the_same_response_after_transient_errors_and_a_truncated_body() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_url = format!("http://{}/audio", upstream.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (range, response) in [
+                ("0-11", "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                ("0-11", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                ("0-11", "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nabcd"),
+                ("4-11", "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nefghijkl"),
+            ] {
+                let (mut socket, _) = upstream.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut first_line = String::new();
+                reader.read_line(&mut first_line).unwrap();
+                assert!(first_line.starts_with(&format!("GET /audio?range={range} ")), "{first_line}");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let local = register_stream(upstream_url, 12, "audio/mp4".into(), "test".into()).unwrap();
+        let response = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(8))
+            .build().unwrap()
+            .get(local).send().unwrap().error_for_status().unwrap();
+        assert_eq!(response.bytes().unwrap().as_ref(), b"abcdefghijkl");
+        server.join().unwrap();
+    }
 
     #[test]
     fn parses_valid_and_invalid_http_ranges() {
