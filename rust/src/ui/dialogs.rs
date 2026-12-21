@@ -296,9 +296,12 @@ fn update_eq_status_label(ctx: &EqCtx, enabled: bool, preset_name: &str, preamp:
     set_text(
         ctx.lbl_status,
         &format!(
-            "Equalizer: {} | Preset: {} | Preamp: {}%",
-            if enabled { "On" } else { "Off" },
+            "{}: {} | {}: {} | {}: {}%",
+            t("Equalizer"),
+            if enabled { t("On") } else { t("Off") },
+            t("Preset"),
             preset_name,
+            t("Preamp"),
             preamp
         ),
     );
@@ -573,7 +576,7 @@ pub fn show_equalizer_dialog(parent: HWND, font: HFONT, state: SharedState) {
     );
 
     create_control("STATIC", &t("Preamp (0-200%):"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 16, 48, 130, 22, dlg, 0, font);
-    let sld_preamp = create_control("msctls_trackbar32", "Preamp", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 150, 44, 375, 28, dlg, ID_EQ_PREAMP, font);
+    let sld_preamp = create_control("msctls_trackbar32", &t("Preamp"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 150, 44, 375, 28, dlg, ID_EQ_PREAMP, font);
     trackbar_setup(sld_preamp, 0, 200, preamp);
 
     let mut sliders = Vec::with_capacity(EQUALIZER_BANDS);
@@ -642,12 +645,23 @@ thread_local! {
 
 fn format_spatial_status(enabled: bool, preset: &str, width: i32, room: i32, depth: i32, lossless: bool) -> String {
     if !enabled {
-        return "Spatial: Off".to_string();
+        return t("Spatial: Off");
     }
-    let suffix = if lossless { " (Lossless bypass active)" } else { "" };
+    let suffix = if lossless {
+        format!(" ({})", t("Lossless bypass active"))
+    } else {
+        String::new()
+    };
     format!(
-        "Spatial: {} | Width {}% | Room {}% | Depth {}%{}",
-        preset, width, room, depth, suffix
+        "Spatial: {} | {} {}% | {} {}% | {} {}%{}",
+        preset,
+        t("Width"),
+        width,
+        t("Room"),
+        room,
+        t("Depth"),
+        depth,
+        suffix
     )
 }
 
@@ -734,7 +748,7 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             if on {
                                 nvda::speak(&format!("Spatial: {}", preset));
                             } else {
-                                nvda::speak("Spatial: Off");
+                                nvda::speak(&t("Spatial: Off"));
                             }
                         }
                     }
@@ -791,16 +805,16 @@ pub fn show_spatial_dialog(parent: HWND, font: HFONT, state: SharedState) {
     }
 
     create_control("STATIC", &t("Stereo Width (100-250%):"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 16, 54, 165, 22, dlg, 0, font);
-    let sld_width = create_control("msctls_trackbar32", "Width", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 185, 50, 265, 28, dlg, 303, font);
+    let sld_width = create_control("msctls_trackbar32", &t("Width"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 185, 50, 265, 28, dlg, 303, font);
 
     create_control("STATIC", &t("Room Size (0-100%):"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 16, 92, 165, 22, dlg, 0, font);
-    let sld_room = create_control("msctls_trackbar32", "Room Size", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 185, 88, 265, 28, dlg, 304, font);
+    let sld_room = create_control("msctls_trackbar32", &t("Room Size"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 185, 88, 265, 28, dlg, 304, font);
 
     create_control("STATIC", &t("Depth (0-100%):"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 16, 130, 165, 22, dlg, 0, font);
-    let sld_depth = create_control("msctls_trackbar32", "Depth", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 185, 126, 265, 28, dlg, 305, font);
+    let sld_depth = create_control("msctls_trackbar32", &t("Depth"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 185, 126, 265, 28, dlg, 305, font);
 
     create_control("STATIC", &t("Bass Boost (0-100%):"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 16, 168, 165, 22, dlg, 0, font);
-    let sld_bass = create_control("msctls_trackbar32", "Bass Boost", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 185, 164, 265, 28, dlg, 306, font);
+    let sld_bass = create_control("msctls_trackbar32", &t("Bass Boost"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 185, 164, 265, 28, dlg, 306, font);
 
     let chk_vocal = create_control("BUTTON", &t("Vocal Clarity Mode"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 16, 208, 200, 24, dlg, 307, font);
     let chk_night = create_control("BUTTON", &t("Night Listening Mode"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 16, 238, 200, 24, dlg, 308, font);
@@ -1639,11 +1653,11 @@ unsafe extern "system" fn downloader_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                         if let Some(ctx) = c.borrow().as_ref() {
                             let video_mode = combobox_get_sel(ctx.cmb_type).unwrap_or(0) == 1;
                             let _ = EnableWindow(ctx.cmb_fmt, !video_mode);
-                            nvda::speak(if video_mode {
+                            nvda::speak(&t(if video_mode {
                                 "Download type: Video and Audio"
                             } else {
                                 "Download type: Audio Only"
-                            });
+                            }));
                         }
                     });
                     return LRESULT(0);
@@ -1733,19 +1747,19 @@ unsafe extern "system" fn downloader_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                                     let mut st = ctx.state.lock().unwrap();
                                     if sel < st.downloads.len() {
                                         if st.downloads[sel].state == DownloadState::Running {
-                                            Err("Cannot remove an active download.")
+                                            Err(t("Cannot remove an active download."))
                                         } else {
                                             st.downloads.remove(sel);
                                             Ok(())
                                         }
                                     } else {
-                                        Err("No item selected.")
+                                        Err(t("No item selected."))
                                     }
                                 };
                                 refresh_downloader_ui(ctx);
                                 match removed {
                                     Ok(()) => nvda::speak(&t("Removed selected download item.")),
-                                    Err(msg) => nvda::speak(msg),
+                                    Err(msg) => nvda::speak(&msg),
                                 }
                             }
                         }
@@ -2835,7 +2849,7 @@ fn format_sound_event_row(description: &str, enabled: bool, volume: i32) -> Stri
     format!(
         "{} [{} | {}%]",
         description,
-        if enabled { "On" } else { "Off" },
+        if enabled { t("On") } else { t("Off") },
         volume
     )
 }
@@ -2849,7 +2863,7 @@ fn populate_sound_events_list(ctx: &SoundSettingsCtx, select_idx: usize) {
                 let cfg = st.settings.sound_settings.get(ev.key);
                 let en = cfg.map(|c| c.enabled).unwrap_or(true);
                 let vol = cfg.map(|c| c.volume).unwrap_or(100);
-                format_sound_event_row(ev.description, en, vol)
+                format_sound_event_row(&t(ev.description), en, vol)
             })
             .collect()
     };
@@ -2877,7 +2891,7 @@ fn sync_sound_event_controls(ctx: &SoundSettingsCtx) {
     };
     checkbox_set(ctx.chk_enable, enabled);
     trackbar_set_pos(ctx.sld_vol, volume);
-    set_text(ctx.lbl_vol, &format!("Event Volume: {}%", volume));
+    set_text(ctx.lbl_vol, &format!("{}: {}%", t("Event Volume"), volume));
 }
 
 fn persist_selected_sound_event(ctx: &SoundSettingsCtx, rebuild_list: bool) {
@@ -2887,7 +2901,7 @@ fn persist_selected_sound_event(ctx: &SoundSettingsCtx, rebuild_list: bool) {
     };
     let enabled = checkbox_get(ctx.chk_enable);
     let volume = trackbar_get_pos(ctx.sld_vol).clamp(0, 100);
-    set_text(ctx.lbl_vol, &format!("Event Volume: {}%", volume));
+    set_text(ctx.lbl_vol, &format!("{}: {}%", t("Event Volume"), volume));
     if let Ok(mut st) = ctx.state.lock() {
         st.settings.sound_settings.insert(
             ev.key.to_string(),
@@ -2932,7 +2946,7 @@ unsafe extern "system" fn sound_settings_proc(
                         if let Some(ctx) = c.borrow().as_ref() {
                             persist_selected_sound_event(ctx, true);
                             let on = checkbox_get(ctx.chk_enable);
-                            nvda::speak(if on { "Sound enabled" } else { "Sound disabled" });
+                            nvda::speak(&t(if on { "Sound enabled" } else { "Sound disabled" }));
                         }
                     });
                     return LRESULT(0);
@@ -3060,7 +3074,7 @@ pub fn show_sound_settings_dialog(parent: HWND, font: HFONT, state: SharedState)
     );
     let sld_vol = create_control(
         "msctls_trackbar32",
-        "Event Volume",
+        &t("Event Volume"),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         WINDOW_EX_STYLE(0),
         174,
@@ -3261,7 +3275,7 @@ unsafe extern "system" fn comments_proc(
 
 pub fn show_comments_dialog(parent: HWND, font: HFONT, comments: &[CommentItem]) {
     ensure_dialog_class("TuneviaCommentsDlg", comments_proc);
-    let title = format!("Video Comments ({})", comments.len());
+    let title = format!("{} ({})", t("Video Comments"), comments.len());
     let dlg = create_modal_window(parent, "TuneviaCommentsDlg", &title, 640, 470);
     if dlg.0.is_null() {
         return;
@@ -3407,11 +3421,11 @@ fn is_required_tab(key: &str) -> bool {
 
 fn format_tab_entry_row(key: &str, visible: bool) -> String {
     let status = if is_required_tab(key) {
-        "Required"
+        t("Required")
     } else if visible {
-        "Visible"
+        t("Visible")
     } else {
-        "Hidden"
+        t("Hidden")
     };
     format!("{} [{}]", t(tab_display_name(key)), status)
 }
@@ -3507,8 +3521,8 @@ unsafe extern "system" fn tab_mgmt_proc(
                                         *vis = !*vis;
                                         let label = format!(
                                             "{}: {}",
-                                            tab_display_name(key),
-                                            if *vis { "Visible" } else { "Hidden" }
+                                            t(tab_display_name(key)),
+                                            t(if *vis { "Visible" } else { "Hidden" })
                                         );
                                         refresh_tab_mgmt_ui(ctx, sel);
                                         nvda::speak(&label);
@@ -3835,11 +3849,11 @@ unsafe extern "system" fn onboarding_proc(
                     OB_CTX.with(|c| {
                         if let Some(ctx) = c.borrow().as_ref() {
                             let on = checkbox_get(ctx.chk_sfx);
-                            nvda::speak(if on {
+                            nvda::speak(&t(if on {
                                 "UI sound effects enabled"
                             } else {
                                 "UI sound effects disabled"
-                            });
+                            }));
                         }
                     });
                     return LRESULT(0);

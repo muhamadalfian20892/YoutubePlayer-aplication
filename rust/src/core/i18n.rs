@@ -124,4 +124,58 @@ mod tests {
         let map = parse_mo(&buf).expect("valid mo");
         assert_eq!(map.get("Play").map(String::as_str), Some("Putar"));
     }
+
+    #[test]
+    fn loads_indonesian_mo_catalog_and_translates_ui_strings() {
+        let mo_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("locales")
+            .join("id")
+            .join("LC_MESSAGES")
+            .join("messages.mo");
+        let bytes = fs::read(&mo_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {}", mo_path.display(), e));
+        let map = parse_mo(&bytes).expect("valid Indonesian messages.mo");
+
+        // Menu items (including real 0x09 tab shortcuts and & mnemonics)
+        assert_eq!(map.get("&File").map(String::as_str), Some("&Berkas"));
+        assert_eq!(map.get("&Playback").map(String::as_str), Some("&Pemutaran"));
+        assert_eq!(map.get("&Tools").map(String::as_str), Some("&Alat"));
+        assert_eq!(map.get("&Help").map(String::as_str), Some("&Bantuan"));
+        assert_eq!(
+            map.get("10-Band Equalizer...\tCtrl+E").map(String::as_str),
+            Some("Equalizer 10-Band...\tCtrl+E")
+        );
+        assert_eq!(
+            map.get("Command Palette...\tCtrl+K").map(String::as_str),
+            Some("Palet Perintah...\tCtrl+K")
+        );
+        assert_eq!(
+            map.get("YouTube Downloader...\tCtrl+D").map(String::as_str),
+            Some("Pengunduh YouTube...\tCtrl+D")
+        );
+
+        // Tabs
+        assert_eq!(map.get("Settings").map(String::as_str), Some("Pengaturan"));
+        assert_eq!(map.get("Help").map(String::as_str), Some("Bantuan"));
+        assert_eq!(map.get("Lyrics").map(String::as_str), Some("Lirik"));
+        assert_eq!(map.get("History").map(String::as_str), Some("Riwayat"));
+        assert_eq!(map.get("Favorites").map(String::as_str), Some("Favorit"));
+        assert_eq!(map.get("Audio Player").map(String::as_str), Some("Pemutar Audio"));
+
+        // Dialogs & controls
+        assert_eq!(
+            map.get("10-Band Equalizer").map(String::as_str),
+            Some("Equalizer 10-Band")
+        );
+        assert_eq!(
+            map.get("Enable Equalizer").map(String::as_str),
+            Some("Aktifkan Equalizer")
+        );
+        assert_eq!(map.get("Search").map(String::as_str), Some("Cari"));
+        assert_eq!(map.get("Save Settings").map(String::as_str), Some("Simpan Pengaturan"));
+        assert_eq!(
+            map.get("Language Changed").map(String::as_str),
+            Some("Bahasa Diubah")
+        );
+    }
 }

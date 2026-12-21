@@ -29,11 +29,12 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateAcceleratorTableW, CreateMenu, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyAcceleratorTable, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetClassNameW, GetClientRect, GetCursorPos, GetDlgCtrlID, GetMessageW, GetParent,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, IsDialogMessageW, IsIconic, IsWindow,
-    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetMenu, SetTimer, SetWindowLongW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateAcceleratorW, TranslateMessage, ACCEL,
+    DrawMenuBar, GetClassNameW, GetClientRect, GetCursorPos, GetDlgCtrlID, GetMenu, GetMessageW,
+    GetParent, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsDialogMessageW, IsIconic,
+    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetMenu, SetTimer,
+    SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateAcceleratorW,
+    TranslateMessage, ACCEL,
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
     CB_GETDROPPEDSTATE, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW,
     DLGC_WANTMESSAGE, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, FCONTROL, FSHIFT, FVIRTKEY,
@@ -726,6 +727,7 @@ fn unregister_global_hotkeys(hwnd: HWND) {
 
 fn build_menus(hwnd: HWND) {
     unsafe {
+        let old_menu = GetMenu(hwnd);
         let bar = CreateMenu().unwrap();
 
         let m_file = CreatePopupMenu().unwrap();
@@ -782,6 +784,10 @@ fn build_menus(hwnd: HWND) {
         let _ = AppendMenuW(bar, MF_POPUP, m_help.0 as usize, PCWSTR(wide(&t("&Help")).as_ptr()));
 
         let _ = SetMenu(hwnd, bar);
+        if !old_menu.0.is_null() {
+            let _ = DestroyMenu(old_menu);
+        }
+        let _ = DrawMenuBar(hwnd);
     }
 }
 
@@ -1279,7 +1285,7 @@ fn build_ui(
             "audio_player" => {
                 pl_title = create_control("STATIC", &t("Nothing playing"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 14, 810, 28, p, 0, font);
                 pl_time = create_control("STATIC", "00:00 / 00:00", WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 48, 810, 24, p, 0, font);
-                pl_seek = create_control("msctls_trackbar32", "Playback Position", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 12, 78, 810, 32, p, IDC_PL_SEEK, font);
+                pl_seek = create_control("msctls_trackbar32", &t("Playback Position"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 12, 78, 810, 32, p, IDC_PL_SEEK, font);
                 trackbar_setup(pl_seek, 0, 1000, 0);
 
                 pl_play_pause = create_control("BUTTON", &t("Play / Pause"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 12, 122, 110, 32, p, IDC_PL_PLAY_PAUSE, font);
@@ -1292,7 +1298,7 @@ fn build_ui(
                 create_control("BUTTON", &t("Share"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 678, 122, 85, 32, p, IDC_PL_SHARE, font);
 
                 create_control("STATIC", &t("Volume (0-100%):"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 172, 130, 22, p, 0, font);
-                pl_vol = create_control("msctls_trackbar32", "Volume", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 148, 168, 250, 28, p, IDC_PL_VOL, font);
+                pl_vol = create_control("msctls_trackbar32", &t("Volume"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 148, 168, 250, 28, p, IDC_PL_VOL, font);
                 trackbar_setup(pl_vol, 0, 100, settings.volume);
 
                 create_control("STATIC", &t("Speed:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 410, 172, 55, 22, p, 0, font);
@@ -1308,12 +1314,12 @@ fn build_ui(
 
                 create_control("STATIC", &t("Audio Output Device:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 214, 150, 22, p, 0, font);
                 pl_device = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 168, 210, 447, 180, p, IDC_PL_DEVICE, font);
-                combobox_add(pl_device, "System Default");
+                combobox_add(pl_device, &t("System Default"));
                 combobox_set_sel(pl_device, 0);
 
                 create_control("STATIC", &t("Audio Track:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 12, 254, 150, 22, p, 0, font);
                 pl_audio_track = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 168, 250, 290, 180, p, IDC_PL_AUDIO_TRACK, font);
-                combobox_add(pl_audio_track, "Default");
+                combobox_add(pl_audio_track, &t("Default"));
                 combobox_set_sel(pl_audio_track, 0);
                 create_control("BUTTON", &t("Change Audio Track..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 466, 249, 175, 28, p, IDC_PL_CHANGE_TRACK, font);
 
@@ -1478,7 +1484,7 @@ fn build_ui(
                 }
 
                 set_volume_lbl = create_control("STATIC", &format!("{} ({}%):", t("Volume"), settings.volume), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 52, 175, 22, pg1, 0, font);
-                set_volume = create_control("msctls_trackbar32", "Default Volume", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 190, 48, 260, 28, pg1, IDC_SET_VOLUME, font);
+                set_volume = create_control("msctls_trackbar32", &t("Default Volume"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 190, 48, 260, 28, pg1, IDC_SET_VOLUME, font);
                 trackbar_setup(set_volume, 0, 100, settings.volume);
 
                 create_control("STATIC", &t("Playback Speed:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 92, 175, 22, pg1, 0, font);
@@ -1497,7 +1503,7 @@ fn build_ui(
                 set_pref_audio_lang = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 190, 128, 230, 220, pg1, IDC_SET_PREF_AUDIO_LANG, font);
                 let saved_lang = settings.preferred_audio_language.trim().to_ascii_lowercase();
                 for (i, &(code, label)) in PREFERRED_AUDIO_LANG_OPTIONS.iter().enumerate() {
-                    combobox_add(set_pref_audio_lang, label);
+                    combobox_add(set_pref_audio_lang, &t(label));
                     if code == saved_lang {
                         combobox_set_sel(set_pref_audio_lang, i);
                     }
@@ -1537,7 +1543,7 @@ fn build_ui(
                 checkbox_set(set_night, settings.night_mode_enabled);
 
                 set_bass_lbl = create_control("STATIC", &format!("{} ({}%):", t("Bass Boost"), settings.bass_boost), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 232, 165, 22, pg2, 0, font);
-                set_bass = create_control("msctls_trackbar32", "Bass Boost", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 180, 228, 260, 28, pg2, IDC_SET_BASS, font);
+                set_bass = create_control("msctls_trackbar32", &t("Bass Boost"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 180, 228, 260, 28, pg2, IDC_SET_BASS, font);
                 trackbar_setup(set_bass, 0, 100, settings.bass_boost);
 
                 create_control("BUTTON", &t("Open 10-Band Equalizer..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 274, 210, 30, pg2, IDC_SET_OPEN_EQ, font);
@@ -1575,7 +1581,7 @@ fn build_ui(
                 set_sfx = create_control("BUTTON", &t("Enable UI sound effects"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 12, 340, 24, pg4, IDC_SET_SFX, font);
                 checkbox_set(set_sfx, settings.sound_effects_enabled);
                 set_sfx_vol_lbl = create_control("STATIC", &format!("{} ({}%):", t("Sound Effects Volume"), settings.sound_effects_volume), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 52, 210, 22, pg4, 0, font);
-                set_sfx_vol = create_control("msctls_trackbar32", "Sound Effects Volume", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 224, 48, 250, 28, pg4, IDC_SET_SFX_VOL, font);
+                set_sfx_vol = create_control("msctls_trackbar32", &t("Sound Effects Volume"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 224, 48, 250, 28, pg4, IDC_SET_SFX_VOL, font);
                 trackbar_setup(set_sfx_vol, 0, 100, settings.sound_effects_volume);
                 create_control("BUTTON", &t("Test Sound Effect"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 94, 170, 30, pg4, IDC_SET_SFX_TEST, font);
                 create_control("BUTTON", &t("Per-Event Sound Settings..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 188, 94, 225, 30, pg4, IDC_SET_SFX_EVENTS, font);
@@ -2781,7 +2787,7 @@ impl MainUi {
         let (labels, active_idx) = {
             let st = self.state.lock().unwrap();
             if st.audio_tracks.is_empty() {
-                (vec!["Default".to_string()], 0usize)
+                (vec![t("Default")], 0usize)
             } else {
                 let labels: Vec<String> = st
                     .audio_tracks
@@ -3042,32 +3048,34 @@ impl MainUi {
         let st = self.state.lock().unwrap();
         let s = &st.settings;
         let rep = match s.repeat_mode {
-            REPEAT_MODE_ONE => "One",
-            REPEAT_MODE_ALL => "All",
-            _ => "Off",
+            REPEAT_MODE_ONE => t("One"),
+            REPEAT_MODE_ALL => t("All"),
+            _ => t("Off"),
         };
         let ab = match (st.loop_a_ms, st.loop_b_ms) {
             (Some(a), Some(b)) => format!("A-B {}-{}", format_time_ms(a), format_time_ms(b)),
-            (Some(a), None) => format!("A set at {}", format_time_ms(a)),
-            _ => "A-B Off".to_string(),
+            (Some(a), None) => format!("A: {}", format_time_ms(a)),
+            _ => t("A-B Off"),
         };
+        let on_txt = t("On");
+        let off_txt = t("Off");
         let spatial_label = if s.spatial_audio_enabled {
-            s.spatial_audio_preset.as_str()
+            s.spatial_audio_preset.clone()
         } else {
-            "Off"
+            off_txt.clone()
         };
         let line = format!(
             "Spatial: {} | EQ: {} | Bass: {}% | Vocal: {} | Night: {} | Mono: {} | Lossless: {} | Ducking: {} | Repeat: {} | Shuffle: {} | {}",
             spatial_label,
-            if s.equalizer_enabled { "On" } else { "Off" },
+            if s.equalizer_enabled { &on_txt } else { &off_txt },
             s.bass_boost,
-            if s.vocal_clarity_enabled { "On" } else { "Off" },
-            if s.night_mode_enabled { "On" } else { "Off" },
-            if s.mono_audio { "On" } else { "Off" },
-            if s.lossless_mode { "On" } else { "Off" },
-            if s.nvda_ducking_enabled { "On" } else { "Off" },
+            if s.vocal_clarity_enabled { &on_txt } else { &off_txt },
+            if s.night_mode_enabled { &on_txt } else { &off_txt },
+            if s.mono_audio { &on_txt } else { &off_txt },
+            if s.lossless_mode { &on_txt } else { &off_txt },
+            if s.nvda_ducking_enabled { &on_txt } else { &off_txt },
             rep,
-            if s.shuffle_mode { "On" } else { "Off" },
+            if s.shuffle_mode { &on_txt } else { &off_txt },
             ab
         );
         set_text(self.pl_flags, &line);
@@ -3108,7 +3116,7 @@ impl MainUi {
                         if !self.pl_device.0.is_null() {
                             unsafe {
                                 SendMessageW(self.pl_device, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-                                SendMessageW(self.pl_device, CB_ADDSTRING, WPARAM(0), LPARAM(wide("System Default").as_ptr() as isize));
+                                SendMessageW(self.pl_device, CB_ADDSTRING, WPARAM(0), LPARAM(wide(&t("System Default")).as_ptr() as isize));
                                 for d in &devices {
                                     SendMessageW(self.pl_device, CB_ADDSTRING, WPARAM(0), LPARAM(wide(&d.description).as_ptr() as isize));
                                 }
@@ -3905,29 +3913,29 @@ impl MainUi {
             CMD_EXIT => unsafe { let _ = DestroyWindow(self.hwnd); },
             CMD_COMMAND_PALETTE => {
                 let commands = vec![
-                    (CMD_PLAY_PAUSE, "Playback: Play / Pause (Ctrl+P)".into()),
-                    (CMD_STOP, "Playback: Stop".into()),
-                    (CMD_OPEN_DOWNLOADER, "Tools: Open YouTube Downloader (Ctrl+D)".into()),
-                    (CMD_SEARCH_HISTORY, "Tools: Search History (Ctrl+Shift+H)".into()),
-                    (CMD_CHANGE_AUDIO_TRACK, "Playback: Change Audio Track (Ctrl+Shift+T)".into()),
-                    (CMD_OPEN_EQ, "Audio: Open 10-Band Equalizer (Ctrl+E)".into()),
-                    (CMD_TOGGLE_SPATIAL, "Audio: Toggle Spatial Audio (Ctrl+Shift+S)".into()),
-                    (CMD_OPEN_SPATIAL, "Audio: Spatial Audio & DSP Settings (Ctrl+Shift+E)".into()),
-                    (CMD_TOGGLE_MONO, "Audio: Toggle Mono Audio (Ctrl+M)".into()),
-                    (CMD_TOGGLE_LOSSLESS, "Audio: Toggle Lossless Bit-Perfect Mode (Ctrl+Shift+L)".into()),
-                    (CMD_CYCLE_BASS, "Audio: Cycle Bass Boost (Ctrl+Shift+B)".into()),
-                    (CMD_TOGGLE_VOCAL, "Audio: Toggle Vocal Clarity (Ctrl+Shift+V)".into()),
-                    (CMD_TOGGLE_NIGHT, "Audio: Toggle Night Listening Mode (Ctrl+Shift+N)".into()),
-                    (CMD_TOGGLE_DUCKING, "Audio: Toggle NVDA Audio Ducking (Ctrl+Shift+D)".into()),
-                    (CMD_TOGGLE_AB_LOOP, "Playback: Set / Clear A-B Loop (Ctrl+Shift+A)".into()),
-                    (CMD_SLEEP_TIMER, "Playback: Open Sleep Timer (Ctrl+Shift+Z)".into()),
-                    (CMD_OPEN_QUEUE, "Playback: Open Up-Next Queue (Ctrl+Shift+Q)".into()),
-                    (CMD_OPEN_CHAPTERS, "Playback: Open Chapters List (Ctrl+H)".into()),
-                    (CMD_ADD_BOOKMARK, "Playback: Add Bookmark (Ctrl+B)".into()),
-                    (CMD_OPEN_BOOKMARKS, "Playback: Open Bookmarks List".into()),
-                    (CMD_VIDEO_WINDOW, "Playback: Open Video Player Window".into()),
-                    (CMD_CHECK_UPDATES, "Help: Check for Updates".into()),
-                    (CMD_UPDATE_YTDLP, "Tools: Update yt-dlp Component".into()),
+                    (CMD_PLAY_PAUSE, t("Playback: Play / Pause (Ctrl+P)")),
+                    (CMD_STOP, t("Playback: Stop")),
+                    (CMD_OPEN_DOWNLOADER, t("Tools: Open YouTube Downloader (Ctrl+D)")),
+                    (CMD_SEARCH_HISTORY, t("Tools: Search History (Ctrl+Shift+H)")),
+                    (CMD_CHANGE_AUDIO_TRACK, t("Playback: Change Audio Track (Ctrl+Shift+T)")),
+                    (CMD_OPEN_EQ, t("Audio: Open 10-Band Equalizer (Ctrl+E)")),
+                    (CMD_TOGGLE_SPATIAL, t("Audio: Toggle Spatial Audio (Ctrl+Shift+S)")),
+                    (CMD_OPEN_SPATIAL, t("Audio: Spatial Audio & DSP Settings (Ctrl+Shift+E)")),
+                    (CMD_TOGGLE_MONO, t("Audio: Toggle Mono Audio (Ctrl+M)")),
+                    (CMD_TOGGLE_LOSSLESS, t("Audio: Toggle Lossless Bit-Perfect Mode (Ctrl+Shift+L)")),
+                    (CMD_CYCLE_BASS, t("Audio: Cycle Bass Boost (Ctrl+Shift+B)")),
+                    (CMD_TOGGLE_VOCAL, t("Audio: Toggle Vocal Clarity (Ctrl+Shift+V)")),
+                    (CMD_TOGGLE_NIGHT, t("Audio: Toggle Night Listening Mode (Ctrl+Shift+N)")),
+                    (CMD_TOGGLE_DUCKING, t("Audio: Toggle NVDA Audio Ducking (Ctrl+Shift+D)")),
+                    (CMD_TOGGLE_AB_LOOP, t("Playback: Set / Clear A-B Loop (Ctrl+Shift+A)")),
+                    (CMD_SLEEP_TIMER, t("Playback: Open Sleep Timer (Ctrl+Shift+Z)")),
+                    (CMD_OPEN_QUEUE, t("Playback: Open Up-Next Queue (Ctrl+Shift+Q)")),
+                    (CMD_OPEN_CHAPTERS, t("Playback: Open Chapters List (Ctrl+H)")),
+                    (CMD_ADD_BOOKMARK, t("Playback: Add Bookmark (Ctrl+B)")),
+                    (CMD_OPEN_BOOKMARKS, t("Playback: Open Bookmarks List")),
+                    (CMD_VIDEO_WINDOW, t("Playback: Open Video Player Window")),
+                    (CMD_CHECK_UPDATES, t("Help: Check for Updates")),
+                    (CMD_UPDATE_YTDLP, t("Tools: Update yt-dlp Component")),
                 ];
                 if let Some(chosen) = show_command_palette(self.hwnd, self.font, commands) {
                     self.handle_command(chosen);
@@ -4085,7 +4093,7 @@ impl MainUi {
                     }
                 };
                 self.refresh_player_flags();
-                nvda::speak(label);
+                nvda::speak(&t(label));
             }
             CMD_TOGGLE_SHUFFLE => {
                 let on = {
@@ -4095,7 +4103,7 @@ impl MainUi {
                     st.settings.shuffle_mode
                 };
                 self.refresh_player_flags();
-                nvda::speak(if on { "Shuffle On" } else { "Shuffle Off" });
+                nvda::speak(&t(if on { "Shuffle On" } else { "Shuffle Off" }));
             }
             CMD_TOGGLE_MONO => {
                 let on = {
@@ -4106,7 +4114,7 @@ impl MainUi {
                     st.settings.mono_audio
                 };
                 self.refresh_player_flags();
-                nvda::speak(if on { "Mono Audio On" } else { "Mono Audio Off" });
+                nvda::speak(&t(if on { "Mono Audio On" } else { "Mono Audio Off" }));
             }
             CMD_TOGGLE_SPATIAL => {
                 let (on, preset, lossless) = {
@@ -4181,7 +4189,7 @@ impl MainUi {
                     st.settings.vocal_clarity_enabled
                 };
                 self.refresh_player_flags();
-                nvda::speak(if on { "Vocal Clarity On" } else { "Vocal Clarity Off" });
+                nvda::speak(&t(if on { "Vocal Clarity On" } else { "Vocal Clarity Off" }));
             }
             CMD_TOGGLE_NIGHT => {
                 let on = {
@@ -4192,7 +4200,7 @@ impl MainUi {
                     st.settings.night_mode_enabled
                 };
                 self.refresh_player_flags();
-                nvda::speak(if on { "Night Listening Mode On" } else { "Night Listening Mode Off" });
+                nvda::speak(&t(if on { "Night Listening Mode On" } else { "Night Listening Mode Off" }));
             }
             CMD_TOGGLE_DUCKING => {
                 let on = {
@@ -4204,7 +4212,7 @@ impl MainUi {
                     on
                 };
                 self.refresh_player_flags();
-                nvda::speak(if on { "NVDA Audio Ducking On" } else { "NVDA Audio Ducking Off" });
+                nvda::speak(&t(if on { "NVDA Audio Ducking On" } else { "NVDA Audio Ducking Off" }));
             }
             CMD_TOGGLE_AB_LOOP => {
                 let msg = {
@@ -4222,7 +4230,7 @@ impl MainUi {
                         _ => {
                             st.loop_a_ms = None;
                             st.loop_b_ms = None;
-                            "A-B loop cleared".to_string()
+                            t("A-B loop cleared")
                         }
                     }
                 };
@@ -4231,12 +4239,12 @@ impl MainUi {
             }
             CMD_SLEEP_TIMER => {
                 let opts = vec![
-                    "Off".to_string(),
-                    "15 minutes".to_string(),
-                    "30 minutes".to_string(),
-                    "45 minutes".to_string(),
-                    "60 minutes".to_string(),
-                    "End of current track".to_string(),
+                    t("Off"),
+                    t("15 minutes"),
+                    t("30 minutes"),
+                    t("45 minutes"),
+                    t("60 minutes"),
+                    t("End of current track"),
                 ];
                 if let Some(sel) = show_list_picker(self.hwnd, self.font, &t("Sleep Timer"), &t("Choose when to pause playback:"), &opts) {
                     {
@@ -4255,7 +4263,7 @@ impl MainUi {
                             _ => None,
                         };
                     }
-                    nvda::speak(&format!("Sleep timer: {}", opts[sel]));
+                    nvda::speak(&format!("{}: {}", t("Sleep Timer"), opts[sel]));
                 }
             }
             CMD_OPEN_QUEUE => {
@@ -4593,42 +4601,49 @@ impl MainUi {
                 }
             }
             CMD_SHOW_SHORTCUTS => {
-                let shortcuts = "\
-Global Hotkeys (from anywhere):\n\
-Alt+Shift+P: Play / Pause\n\
-Alt+Shift+Left / Right: Rewind / Fast Forward\n\
-Alt+Shift+Up / Down: Volume Up / Down\n\
-Alt+Shift+N / B: Next / Previous Track\n\
-Alt+Shift+W: Show / Hide Tunevia\n\n\
-Local Shortcuts:\n\
-Ctrl+K: Command Palette\n\
-Ctrl+D: YouTube Downloader\n\
-Ctrl+Shift+H: Search History\n\
-Ctrl+Shift+T: Change Audio Track\n\
-Ctrl+P: Play / Pause\n\
-Ctrl+E: 10-Band Equalizer\n\
-Ctrl+Shift+S / Ctrl+Shift+E: Toggle / Open Spatial Audio Settings\n\
-Ctrl+M: Toggle Mono Audio\n\
-Ctrl+Shift+L: Toggle Lossless Bit-Perfect Mode\n\
-Ctrl+Shift+B: Cycle Bass Boost\n\
-Ctrl+Shift+V: Toggle Vocal Clarity\n\
-Ctrl+Shift+N: Toggle Night Listening Mode\n\
-Ctrl+Shift+D: Toggle NVDA Audio Ducking\n\
-Ctrl+Shift+A: Set / Clear A-B Loop\n\
-Ctrl+Shift+Z: Sleep Timer\n\
-Ctrl+Shift+Q: Up-Next Queue\n\
-Ctrl+B: Add Bookmark\n\
-Ctrl+H / Ctrl+[ / Ctrl+]: Chapters\n\
-Ctrl+1 .. Ctrl+9: Switch Tabs";
-                show_text_viewer(self.hwnd, self.font, &t("Keyboard Shortcuts"), shortcuts);
+                let shortcuts = [
+                    t("Global Hotkeys (from anywhere):"),
+                    t("Alt+Shift+P: Play / Pause"),
+                    t("Alt+Shift+Left / Right: Rewind / Fast Forward"),
+                    t("Alt+Shift+Up / Down: Volume Up / Down"),
+                    t("Alt+Shift+N / B: Next / Previous Track"),
+                    t("Alt+Shift+W: Show / Hide Tunevia"),
+                    String::new(),
+                    t("Local Shortcuts:"),
+                    t("Ctrl+K: Command Palette"),
+                    t("Ctrl+D: YouTube Downloader"),
+                    t("Ctrl+Shift+H: Search History"),
+                    t("Ctrl+Shift+T: Change Audio Track"),
+                    t("Ctrl+P: Play / Pause"),
+                    t("Ctrl+E: 10-Band Equalizer"),
+                    t("Ctrl+Shift+S / Ctrl+Shift+E: Toggle / Open Spatial Audio Settings"),
+                    t("Ctrl+M: Toggle Mono Audio"),
+                    t("Ctrl+Shift+L: Toggle Lossless Bit-Perfect Mode"),
+                    t("Ctrl+Shift+B: Cycle Bass Boost"),
+                    t("Ctrl+Shift+V: Toggle Vocal Clarity"),
+                    t("Ctrl+Shift+N: Toggle Night Listening Mode"),
+                    t("Ctrl+Shift+D: Toggle NVDA Audio Ducking"),
+                    t("Ctrl+Shift+A: Set / Clear A-B Loop"),
+                    t("Ctrl+Shift+Z: Sleep Timer"),
+                    t("Ctrl+Shift+Q: Up-Next Queue"),
+                    t("Ctrl+B: Add Bookmark"),
+                    t("Ctrl+H / Ctrl+[ / Ctrl+]: Chapters"),
+                    t("Ctrl+1 .. Ctrl+9: Switch Tabs"),
+                ]
+                .join("\n");
+                show_text_viewer(self.hwnd, self.font, &t("Keyboard Shortcuts"), &shortcuts);
             }
             CMD_SHOW_ABOUT => {
                 show_info(
                     self.hwnd,
                     &t("About Tunevia"),
                     &format!(
-                        "{} v{}\nBy {}\n\nAccessible YouTube audio player built for keyboard-first navigation and NVDA screen reader users.",
-                        APP_NAME, APP_VERSION, APP_AUTHOR
+                        "{} v{}\n{} {}\n\n{}",
+                        APP_NAME,
+                        APP_VERSION,
+                        t("By"),
+                        APP_AUTHOR,
+                        t("Accessible YouTube audio player built for keyboard-first navigation and NVDA screen reader users.")
                     ),
                 );
             }
@@ -4782,11 +4797,11 @@ Ctrl+1 .. Ctrl+9: Switch Tabs";
                     save_settings(&st.settings);
                 }
                 checkbox_set(self.set_autoplay, checked);
-                nvda::speak(if checked {
+                nvda::speak(&t(if checked {
                     "Autoplay Next Track On"
                 } else {
                     "Autoplay Next Track Off"
-                });
+                }));
             }
             IDC_PL_AUDIO_TRACK if code == 1 => {
                 if let Some(sel) = combobox_get_sel(self.pl_audio_track) {
@@ -4815,7 +4830,7 @@ Ctrl+1 .. Ctrl+9: Switch Tabs";
                         vlc.set_audio_device_with_name("", "");
                     }
                     save_settings(&st.settings);
-                    Some("System Default".to_string())
+                    Some(t("System Default"))
                 } else if sel > 0 {
                     let mut st = self.state.lock().unwrap();
                     if let Some(dev) = st.audio_devices.get((sel - 1) as usize).cloned() {
@@ -5195,11 +5210,11 @@ Ctrl+1 .. Ctrl+9: Switch Tabs";
                         set_text(self.lyr_artist, "");
                     }
                 }
-                nvda::speak(if checked {
+                nvda::speak(&t(if checked {
                     "Artist field disabled. Searching by song title only."
                 } else {
                     "Artist field enabled."
-                });
+                }));
             }
             IDC_LYR_AUTO_FETCH => {
                 let checked = checkbox_get(self.lyr_auto_fetch);
@@ -5209,11 +5224,11 @@ Ctrl+1 .. Ctrl+9: Switch Tabs";
                     save_settings(&st.settings);
                 }
                 checkbox_set(self.set_auto_lyrics, checked);
-                nvda::speak(if checked {
+                nvda::speak(&t(if checked {
                     "Auto-fetch lyrics enabled"
                 } else {
                     "Auto-fetch lyrics disabled"
-                });
+                }));
             }
             IDC_LYR_SEARCH => {
                 self.search_lyrics_from_ui();
@@ -5348,7 +5363,8 @@ Ctrl+1 .. Ctrl+9: Switch Tabs";
                     unregister_global_hotkeys(self.hwnd);
                 }
                 self.sync_settings_to_ui();
-                let msg = format!("Applied {} preset. Restart Tunevia to apply tab changes.", label);
+                let msg = t("Applied preset: {preset}. Restart Tunevia to apply tab changes.")
+                    .replace("{preset}", &t(label));
                 self.set_status(&msg);
                 nvda::speak(&msg);
             }
@@ -5819,11 +5835,11 @@ Ctrl+1 .. Ctrl+9: Switch Tabs";
         }
         checkbox_set(self.set_lossless, lossless);
         self.refresh_player_flags();
-        nvda::speak(if lossless {
+        nvda::speak(&t(if lossless {
             "Lossless Bit-Perfect Mode On"
         } else {
             "Lossless Mode Off"
-        });
+        }));
     }
 
     fn save_settings_from_ui(&self, announce: bool) {
@@ -5846,11 +5862,15 @@ Ctrl+1 .. Ctrl+9: Switch Tabs";
 
         let top;
         let global_hk_enabled;
+        let mut language_changed = false;
         {
             let mut st = self.state.lock().unwrap();
             if let Some((code, _)) = AVAILABLE_LANGUAGES.get(lang_idx) {
-                st.settings.language = (*code).to_string();
-                i18n::set_language(code);
+                if st.settings.language != *code {
+                    language_changed = true;
+                    st.settings.language = (*code).to_string();
+                    i18n::set_language(code);
+                }
             }
             st.settings.theme = if theme_idx == 1 { THEME_DARK.into() } else { THEME_LIGHT.into() };
             self.is_dark.set(theme_idx == 1);
@@ -5927,7 +5947,7 @@ Ctrl+1 .. Ctrl+9: Switch Tabs";
                 remove_tray(self.hwnd);
                 st.tray_active = false;
             }
-            if announce {
+            if announce || language_changed {
                 save_settings(&st.settings);
             } else {
                 save_settings_debounced(&st.settings);
@@ -5965,7 +5985,13 @@ Ctrl+1 .. Ctrl+9: Switch Tabs";
             }
         }
         self.refresh_player_flags();
-        if announce {
+        if language_changed {
+            build_menus(self.hwnd);
+            let msg = t("Language updated. Menu bar refreshed; please restart Tunevia to apply the new language to all tabs and controls.");
+            self.set_status(&msg);
+            nvda::speak(&msg);
+            show_info(self.hwnd, &t("Language Changed"), &msg);
+        } else if announce {
             self.set_status(&t("Settings saved."));
             nvda::speak(&t("Settings saved"));
         }
