@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -12,11 +12,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_DELETE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    IsDialogMessageW, PostMessageW, RegisterClassW, SendMessageW, ShowWindow, TranslateMessage,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, GetMessageW,
+    GetWindowLongPtrW, IsDialogMessageW, IsWindowVisible, PostMessageW, RegisterClassW, SendMessageW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
-    ES_MULTILINE, ES_READONLY, LBS_NOTIFY, LBS_WANTKEYBOARDINPUT, MSG, SW_SHOW, WINDOW_EX_STYLE,
+    ES_MULTILINE, ES_READONLY, GWLP_USERDATA, LBS_NOTIFY, LBS_WANTKEYBOARDINPUT, MSG, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HSCROLL, WM_VKEYTOITEM, WNDCLASSW,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
     WS_VISIBLE, WS_VSCROLL,
@@ -947,6 +949,94 @@ pub fn show_list_picker(parent: HWND, font: HFONT, title: &str, prompt: &str, it
     run_modal_loop(parent, dlg);
 
     PICKER_CTX.with(|c| c.borrow_mut().take().and_then(|ctx| ctx.selected))
+}
+
+// --- Update available ---
+
+const ID_UPDATE_NOTES_TOGGLE: isize = 410;
+const ID_UPDATE_NOTES_LABEL: isize = 411;
+const ID_UPDATE_NOTES: isize = 412;
+const UPDATE_PROMPT_WIDTH: i32 = 332;
+const UPDATE_PROMPT_HEIGHT: i32 = 182;
+
+unsafe extern "system" fn update_prompt_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => match (wparam.0 & 0xFFFF) as isize {
+            ID_OK => {
+                let accepted = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Cell<bool>;
+                if let Some(accepted) = accepted.as_ref() {
+                    accepted.set(true);
+                }
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            ID_CANCEL => {
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            ID_UPDATE_NOTES_TOGGLE => {
+                if let (Ok(toggle), Ok(label), Ok(notes)) = (
+                    GetDlgItem(hwnd, ID_UPDATE_NOTES_TOGGLE as i32),
+                    GetDlgItem(hwnd, ID_UPDATE_NOTES_LABEL as i32),
+                    GetDlgItem(hwnd, ID_UPDATE_NOTES as i32),
+                ) {
+                    let expand = !IsWindowVisible(notes).as_bool();
+                    let (width, height, visibility, caption) = if expand {
+                        (620, 300, SW_SHOW, t("Hide What's New"))
+                    } else {
+                        (UPDATE_PROMPT_WIDTH, UPDATE_PROMPT_HEIGHT, SW_HIDE, t("Show What's New in This Update"))
+                    };
+                    if !expand {
+                        let _ = SetFocus(toggle);
+                    }
+                    let _ = ShowWindow(label, visibility);
+                    let _ = ShowWindow(notes, visibility);
+                    let _ = SetWindowPos(hwnd, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    set_text(toggle, &caption);
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        },
+        WM_DESTROY => {
+            let _ = PostMessageW(None, windows::Win32::UI::WindowsAndMessaging::WM_NULL, WPARAM(0), LPARAM(0));
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn show_update_prompt(parent: HWND, font: HFONT, message: &str, notes: &str) -> bool {
+    let class = "TuneviaUpdatePromptDlg";
+    ensure_dialog_class(class, update_prompt_proc);
+    let dlg = create_modal_window(
+        parent, class, &t("Tunevia Update Available"), UPDATE_PROMPT_WIDTH, UPDATE_PROMPT_HEIGHT,
+    );
+    if dlg.0.is_null() {
+        return false;
+    }
+
+    let accepted = Cell::new(false);
+    // The modal loop returns after the dialog is destroyed, so this cell outlives its window procedure.
+    unsafe { SetWindowLongPtrW(dlg, GWLP_USERDATA, &accepted as *const Cell<bool> as isize); }
+    create_control("STATIC", message, WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 14, 14, 290, 42, dlg, 0, font);
+    create_control("BUTTON", &t("&Update Now"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), 14, 62, 140, 30, dlg, ID_OK, font);
+    create_control("BUTTON", &t("Update &Later"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 164, 62, 140, 30, dlg, ID_CANCEL, font);
+    create_control("BUTTON", &t("Show What's New in This Update"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 14, 102, 290, 30, dlg, ID_UPDATE_NOTES_TOGGLE, font);
+    create_control("STATIC", &t("What's New"), WS_CHILD, WINDOW_EX_STYLE(0), 318, 14, 272, 20, dlg, ID_UPDATE_NOTES_LABEL, font);
+    let notes = if notes.trim().is_empty() {
+        t("No release notes available.")
+    } else {
+        notes.replace("\r\n", "\n").replace('\n', "\r\n")
+    };
+    let edit = create_control(
+        "EDIT", &notes, WS_CHILD | WS_TABSTOP | WS_BORDER | WS_VSCROLL
+            | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
+        WINDOW_EX_STYLE(0), 318, 36, 272, 205, dlg, ID_UPDATE_NOTES, font,
+    );
+    subclass_readonly_multiline_edit(edit);
+    run_modal_loop(parent, dlg);
+    accepted.get()
 }
 
 // --- Read-Only Accessible Text Viewer (Comments, Readme, Shortcuts) ---

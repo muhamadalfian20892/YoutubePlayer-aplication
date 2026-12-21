@@ -55,7 +55,7 @@ use super::dialogs::{
     show_comments_dialog, show_downloader_dialog, show_equalizer_dialog, show_input_dialog,
     show_list_picker, show_onboarding_dialog, show_queue_manager_dialog,
     show_search_history_dialog, show_sound_settings_dialog, show_spatial_dialog,
-    show_tab_management_dialog, show_text_viewer, SearchHistoryAction,
+    show_tab_management_dialog, show_text_viewer, show_update_prompt, SearchHistoryAction,
 };
 use super::state::{extract_download_milestone, AppState, DownloadState, SharedState, UiEvent};
 use super::win32_helpers::{
@@ -3569,12 +3569,8 @@ impl MainUi {
                 }
                 UiEvent::UpdateChecked { result, silent } => match result.status {
                     UpdateStatus::Available => {
-                        let prompt = format!(
-                            "{}\n\nRelease notes:\n{}\n\nDownload and install this update now?",
-                            result.user_message, result.notes
-                        );
                         nvda::speak(&result.user_message);
-                        if ask_yes_no(self.hwnd, &t("Tunevia Update Available"), &prompt) {
+                        if show_update_prompt(self.hwnd, self.font, &result.user_message, &result.notes) {
                             if result.download_url.is_empty() || result.asset_name.is_empty() {
                                 open_url_in_browser(UPDATE_RELEASES_PAGE_URL);
                             } else {

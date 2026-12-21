@@ -1112,6 +1112,18 @@ msgstr "&Perbarui Sekarang"
 msgid "&Later"
 msgstr "&Nanti"
 
+msgid "Update &Later"
+msgstr "Perbarui &Nanti"
+
+msgid "Show What's New in This Update"
+msgstr "Tampilkan Pembaruan Terbaru"
+
+msgid "Hide What's New"
+msgstr "Sembunyikan Pembaruan Terbaru"
+
+msgid "No release notes available."
+msgstr "Catatan rilis tidak tersedia."
+
 msgid "Updates"
 msgstr "Pembaruan"
 
