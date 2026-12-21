@@ -2298,14 +2298,21 @@ impl MainUi {
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            let mut merged = innertube::fetch_playlist_items(DISCOVERY_CHARTS_URL).unwrap_or_default();
+            let charts = innertube::fetch_top_charts("ZZ");
+            let charts_failed = charts.is_err();
+            let mut merged = charts.unwrap_or_default();
             let mut seen: HashSet<String> = merged.iter().map(|t| t.url.clone()).collect();
             for item in innertube::fetch_playlist_items(DISCOVERY_NEW_RELEASES_URL).unwrap_or_default() {
                 if seen.insert(item.url.clone()) {
                     merged.push(item);
                 }
             }
-            Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::DiscoveryDone(merged));
+            let event = if charts_failed && merged.is_empty() {
+                UiEvent::DiscoveryChartsFailed
+            } else {
+                UiEvent::DiscoveryDone(merged)
+            };
+            Self::post_event_from_bg(hwnd_raw, &tx, event);
         });
     }
 
@@ -3257,12 +3264,40 @@ impl MainUi {
                     }
                     self.state.lock().unwrap().related_videos = items;
                 }
+                UiEvent::DiscoveryChartCountries(countries) => {
+                    let labels: Vec<_> = countries.iter().map(|(_, label)| label.clone()).collect();
+                    if let Some(index) = show_list_picker(
+                        self.hwnd,
+                        self.font,
+                        &t("Top Charts"),
+                        &t("Select a country:"),
+                        &labels,
+                    ) {
+                        let country = countries[index].0.clone();
+                        set_text(self.disc_status, &t("Loading discovery playlist..."));
+                        let tx = self.tx.clone();
+                        let hwnd_raw = self.hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            let event = match innertube::fetch_top_charts(&country) {
+                                Ok(items) => UiEvent::DiscoveryDone(items),
+                                Err(_) => UiEvent::DiscoveryChartsFailed,
+                            };
+                            Self::post_event_from_bg(hwnd_raw, &tx, event);
+                        });
+                    }
+                }
+                UiEvent::DiscoveryChartsFailed => {
+                    let msg = t("Could not load Top Charts. Try again.");
+                    set_text(self.disc_status, &msg);
+                    nvda::speak(&msg);
+                }
                 UiEvent::DiscoveryDone(items) => {
                     listbox_clear(self.disc_list);
                     for it in &items {
                         listbox_add(self.disc_list, &format!("{} - {}", it.title, it.uploader));
                     }
-                    let msg = format!("Loaded {} discovery tracks.", items.len());
+                    let msg = t("Loaded {count} discovery tracks.")
+                        .replace("{count}", &items.len().to_string());
                     set_text(self.disc_status, &msg);
                     nvda::speak(&msg);
                     self.state.lock().unwrap().discovery_items = items;
@@ -4673,18 +4708,26 @@ impl MainUi {
             IDC_YT_DOWNLOADER_BTN => self.handle_command(CMD_OPEN_DOWNLOADER),
             IDC_YT_HISTORY_BTN => self.handle_command(CMD_SEARCH_HISTORY),
             IDC_YT_SUGGEST_BTN => self.open_suggestions_picker(),
-            IDC_DISC_CHARTS_BTN | IDC_DISC_NEW_BTN => {
+            IDC_DISC_CHARTS_BTN => {
+                let language = i18n::current_language();
+                let tx = self.tx.clone();
+                let hwnd_raw = self.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let event = match innertube::fetch_chart_countries(&language) {
+                        Ok(countries) => UiEvent::DiscoveryChartCountries(countries),
+                        Err(_) => UiEvent::DiscoveryChartsFailed,
+                    };
+                    Self::post_event_from_bg(hwnd_raw, &tx, event);
+                });
+            }
+            IDC_DISC_NEW_BTN => {
                 self.discovery_loaded.set(true);
-                let url = if id == IDC_DISC_CHARTS_BTN {
-                    DISCOVERY_CHARTS_URL
-                } else {
-                    DISCOVERY_NEW_RELEASES_URL
-                };
                 set_text(self.disc_status, &t("Loading discovery playlist..."));
                 let tx = self.tx.clone();
                 let hwnd_raw = self.hwnd.0 as isize;
                 std::thread::spawn(move || {
-                    let items = innertube::fetch_playlist_items(url).unwrap_or_default();
+                    let items = innertube::fetch_playlist_items(DISCOVERY_NEW_RELEASES_URL)
+                        .unwrap_or_default();
                     Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::DiscoveryDone(items));
                 });
             }

@@ -23,6 +23,8 @@ pub enum UiEvent {
     SearchError(String),
     RelatedDone(Vec<TrackItem>),
     DiscoveryDone(Vec<TrackItem>),
+    DiscoveryChartCountries(Vec<(String, String)>),
+    DiscoveryChartsFailed,
     RadarDone(Vec<TrackItem>),
     StreamResolved {
         track: TrackItem,

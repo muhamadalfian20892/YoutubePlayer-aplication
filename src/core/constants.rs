@@ -102,8 +102,6 @@ pub const SPATIAL_AUDIO_PRESETS: &[(&str, i32, i32, i32)] = &[
     ("Ultra Wide", 225, 45, 55),
 ];
 
-pub const DISCOVERY_CHARTS_URL: &str =
-    "https://www.youtube.com/playlist?list=PL4fGSI1pDJn6t3TXLGiiJdD-sZbrG3tG0";
 pub const DISCOVERY_NEW_RELEASES_URL: &str =
     "https://www.youtube.com/playlist?list=PL4fGSI1pDJn5kI81J1dP15Uuk7wReDkVl";
 

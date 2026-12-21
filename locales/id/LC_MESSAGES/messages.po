@@ -3044,3 +3044,15 @@ msgstr "Pembaruan yt-dlp"
 
 msgid "yt-dlp Update Error"
 msgstr "Kesalahan Pembaruan yt-dlp"
+
+msgid "Top Charts"
+msgstr "Tangga Musik Teratas"
+
+msgid "Select a country:"
+msgstr "Pilih negara:"
+
+msgid "Could not load Top Charts. Try again."
+msgstr "Tangga musik gagal dimuat. Coba lagi."
+
+msgid "Loaded {count} discovery tracks."
+msgstr "{count} lagu Discovery dimuat."

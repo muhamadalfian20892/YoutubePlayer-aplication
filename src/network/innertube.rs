@@ -1733,6 +1733,104 @@ pub fn fetch_channel_videos(channel_id: &str) -> Result<Vec<TrackItem>, String> 
     fetch_channel_videos_paged(channel_id, None).map(|(items, _)| items)
 }
 
+fn browse_ytmusic(browse_id: &str, language: &str, country: Option<&str>) -> Result<Value, String> {
+    let mut payload = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": "1.20240101.01.00",
+                "hl": language,
+                "gl": "US"
+            }
+        },
+        "browseId": browse_id
+    });
+    if let Some(country) = country {
+        payload["formData"] = json!({ "selectedValues": [country] });
+    }
+    post_json_with_retry(
+        http_client()?,
+        "https://music.youtube.com/youtubei/v1/browse",
+        &[("Origin", "https://music.youtube.com")],
+        &payload,
+        "music browse",
+    )
+}
+
+pub fn fetch_top_charts(country: &str) -> Result<Vec<TrackItem>, String> {
+    let charts = browse_ytmusic("FEmusic_charts", "en", Some(country))?;
+    let browse_id = video_chart_id(&charts)
+        .ok_or_else(|| "Video chart playlist missing from YouTube Music".to_string())?;
+    let playlist = browse_ytmusic(browse_id, "en", None)?;
+    let items = parse_ytmusic_response(&playlist);
+    if items.is_empty() {
+        return Err("YouTube Music chart returned no playable tracks".to_string());
+    }
+    Ok(items)
+}
+
+fn chart_sections(charts: &Value) -> Option<&Vec<Value>> {
+    charts
+        .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")?
+        .as_array()
+}
+
+fn video_chart_id(charts: &Value) -> Option<&str> {
+    let cards = chart_sections(charts)?.iter().find_map(|section| {
+        let shelf = section.get("musicCarouselShelfRenderer")?;
+        let title = shelf.pointer("/header/musicCarouselShelfBasicHeaderRenderer/title")?;
+        if runs_text(title) != "Video charts" {
+            return None;
+        }
+        shelf.get("contents")?.as_array()
+    })?;
+    for prefix in ["Trending ", "Daily Top Music Videos", "Top 100 Music Videos"] {
+        if let Some(id) = cards.iter().find_map(|card| {
+            let card = card.get("musicTwoRowItemRenderer")?;
+            if !runs_text(card.get("title")?).starts_with(prefix) {
+                return None;
+            }
+            card.pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(Value::as_str)
+                .filter(|id| id.starts_with("VL") && id.len() > 2)
+        }) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+pub fn fetch_chart_countries(language: &str) -> Result<Vec<(String, String)>, String> {
+    let charts = browse_ytmusic("FEmusic_charts", language, Some("ZZ"))?;
+    let countries = chart_countries(&charts).filter(|countries| !countries.is_empty());
+    countries.ok_or_else(|| "Chart country menu missing from YouTube Music".to_string())
+}
+
+fn chart_countries(charts: &Value) -> Option<Vec<(String, String)>> {
+    let options = chart_sections(charts)?.iter().find_map(|section| {
+        section.pointer("/musicShelfRenderer/subheaders/0/musicSideAlignedItemRenderer/startItems/0/musicSortFilterButtonRenderer/menu/musicMultiSelectMenuRenderer/options")?.as_array()
+    })?;
+    let mutations = charts
+        .pointer("/frameworkUpdates/entityBatchUpdate/mutations")?
+        .as_array()?;
+    let codes: std::collections::HashMap<_, _> = mutations.iter().filter_map(|mutation| {
+        let choice = mutation.pointer("/payload/musicFormBooleanChoice")?;
+        Some((mutation.get("entityKey")?.as_str()?, choice.get("opaqueToken")?.as_str()?))
+    }).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut countries: Vec<_> = options.iter().filter_map(|option| {
+        let item = option.get("musicMultiSelectMenuItemRenderer")?;
+        let code = codes.get(item.get("formItemEntityKey")?.as_str()?)?;
+        let label = runs_text(item.get("title")?);
+        (!label.is_empty() && seen.insert(*code)).then(|| (code.to_string(), label))
+    }).collect();
+    if let Some(index) = countries.iter().position(|(code, _)| code == "ZZ") {
+        let global = countries.remove(index);
+        countries.insert(0, global);
+    }
+    Some(countries)
+}
+
 pub fn fetch_playlist_items(playlist_url_or_id: &str) -> Result<Vec<TrackItem>, String> {
     let list_id = if let Some(idx) = playlist_url_or_id.find("list=") {
         playlist_url_or_id[idx + 5..]
@@ -2031,6 +2129,40 @@ fn collect_video_renderers(val: &Value, out: &mut Vec<TrackItem>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_prefers_country_trending_and_uses_current_playlist_ids() {
+        let chart_card = |title: &str, id: &str| json!({
+            "musicTwoRowItemRenderer": {
+                "title": {"runs": [{"text": title}]},
+                "navigationEndpoint": {"browseEndpoint": {"browseId": id}}
+            }
+        });
+        let daily = chart_card("Daily Top Music Videos - Global", "VLPLcurrentDaily");
+        let trending = chart_card("Trending 20 Indonesia", "VLOLAKcurrentTrending");
+        let live = chart_card("Top 100 Live Performances - Japan", "VLPLlive");
+        let charts = |cards: Vec<Value>| json!({
+            "contents": {"singleColumnBrowseResultsRenderer": {"tabs": [{
+                "tabRenderer": {"content": {"sectionListRenderer": {"contents": [{
+                    "musicCarouselShelfRenderer": {
+                        "header": {"musicCarouselShelfBasicHeaderRenderer": {
+                            "title": {"runs": [{"text": "Video charts"}]}
+                        }},
+                        "contents": cards
+                    }
+                }]}}}
+            }]}}
+        });
+        assert_eq!(
+            video_chart_id(&charts(vec![live.clone(), daily.clone(), trending])),
+            Some("VLOLAKcurrentTrending")
+        );
+        assert_eq!(
+            video_chart_id(&charts(vec![live.clone(), daily])),
+            Some("VLPLcurrentDaily")
+        );
+        assert_eq!(video_chart_id(&charts(vec![live])), None);
+    }
 
     #[test]
     fn parses_innertube_search_json() {
