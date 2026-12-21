@@ -118,6 +118,8 @@ struct VlcApi {
     libvlc_media_player_set_pause: Option<FnMpSetPause>,
     libvlc_media_player_stop: FnMpStop,
     libvlc_media_player_is_playing: FnMpIsPlaying,
+    libvlc_media_player_is_seekable: FnMpIsPlaying,
+    libvlc_media_player_has_vout: unsafe extern "C" fn(*mut c_void) -> u32,
     libvlc_media_player_get_state: FnMpGetState,
     libvlc_media_player_get_time: FnMpGetTime,
     libvlc_media_player_set_time: FnMpSetTime,
@@ -504,6 +506,8 @@ impl VlcEngine {
                     .map(|f| *f),
                 libvlc_media_player_stop: sym!(libvlc_media_player_stop, FnMpStop),
                 libvlc_media_player_is_playing: sym!(libvlc_media_player_is_playing, FnMpIsPlaying),
+                libvlc_media_player_is_seekable: sym!(libvlc_media_player_is_seekable, FnMpIsPlaying),
+                libvlc_media_player_has_vout: sym!(libvlc_media_player_has_vout, unsafe extern "C" fn(*mut c_void) -> u32),
                 libvlc_media_player_get_state: sym!(libvlc_media_player_get_state, FnMpGetState),
                 libvlc_media_player_get_time: sym!(libvlc_media_player_get_time, FnMpGetTime),
                 libvlc_media_player_set_time: sym!(libvlc_media_player_set_time, FnMpSetTime),
@@ -1085,6 +1089,16 @@ impl VlcEngine {
             b.winmm.reset();
         }
         let _ = self.cmd_tx.send(VlcControlCmd::Seek(target));
+    }
+
+    pub fn video_output_is_ready(&self) -> bool {
+        let player = self.active_player.read().unwrap_or_else(|e| e.into_inner());
+        unsafe { (self.api.libvlc_media_player_has_vout)(player.0) > 0 }
+    }
+
+    pub fn is_seekable(&self) -> bool {
+        let player = self.active_player.read().unwrap_or_else(|e| e.into_inner());
+        unsafe { (self.api.libvlc_media_player_is_seekable)(player.0) != 0 }
     }
 
     pub fn get_length_ms(&self) -> i64 {

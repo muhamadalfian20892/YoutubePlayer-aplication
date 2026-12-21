@@ -647,6 +647,9 @@ fn run_yt_dlp_resolve(
     if use_js_runtime {
         append_js_runtime_args(&mut cmd, include_remote_components);
     }
+    if video_mode {
+        cmd.args(["--socket-timeout", "10", "--retries", "1", "--extractor-retries", "1"]);
+    }
     if let Some(ea) = extractor_args {
         cmd.arg("--extractor-args").arg(ea);
     }
@@ -881,9 +884,11 @@ pub fn resolve_stream_with_lang(
         // Fast pure-Rust InnerTube resolution for YouTube audio AND video playback.
         if is_youtube_url(url) || url.trim().len() == 11 {
             if video_mode {
-                if let Ok(resolved) = resolve_youtube_video_fast_cached(url) {
-                    cache_resolved(cache_key.clone(), &resolved);
-                    return Ok(resolved);
+                if prefer_high_bitrate {
+                    if let Ok(resolved) = resolve_youtube_video_fast_cached(url) {
+                        cache_resolved(cache_key.clone(), &resolved);
+                        return Ok(resolved);
+                    }
                 }
             } else if let Ok(resolved) =
                 resolve_youtube_audio_fast_cached(url, prefer_high_bitrate, &lang_key)
@@ -894,14 +899,18 @@ pub fn resolve_stream_with_lang(
 
         let exe = ensure_or_update_yt_dlp(false)?;
         let fmt = if video_mode {
-            "best[ext=mp4][height<=360]/best[height<=360]/best[ext=mp4]/best"
+            if prefer_high_bitrate {
+                "best[protocol=https][ext=mp4][height<=360]/best[height<=360]/best"
+            } else {
+                "best[height<=240]/best[height<=360]/best"
+            }
         } else if prefer_high_bitrate {
             "bestaudio[abr>=128]/bestaudio/best"
         } else {
             "bestaudio[abr<=96]/bestaudio/best"
         };
         let fallback_fmt = if video_mode {
-            "best[ext=mp4]/best"
+            fmt
         } else {
             "bestaudio/best"
         };

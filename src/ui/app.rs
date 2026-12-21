@@ -2632,6 +2632,7 @@ impl MainUi {
             st.streamguard_last_retry = None;
             st.pending_stream_resume_ms = resume_ms;
             st.video_progress_at = None;
+            st.video_resume_target = None;
             st.current_stream_url = None;
             st.last_known_pos_ms = resume_ms;
             st.last_known_len_ms = 0;
@@ -3334,7 +3335,11 @@ impl MainUi {
                     video_mode,
                 } => {
                     if video_mode != self.video_hwnd.get().is_some()
-                        || self.state.lock().unwrap().current_track.as_ref().is_none_or(|current| current.url != track.url)
+                        || {
+                            let st = self.state.lock().unwrap();
+                            (video_mode && st.is_track_ended)
+                                || st.current_track.as_ref().is_none_or(|current| current.url != track.url)
+                        }
                     {
                         continue;
                     }
@@ -3394,6 +3399,7 @@ impl MainUi {
                         if video_mode {
                             st.video_progress_at = Some(Instant::now());
                             st.last_known_pos_ms = start_ms;
+                            st.video_resume_target = (start_ms > 1500).then_some((start_ms, None));
                         }
                         if let Some(vlc) = st.vlc.as_mut() {
                             if video_mode {
@@ -3686,20 +3692,37 @@ impl MainUi {
 
         {
             let mut st = self.state.lock().unwrap();
-            let (pos, len, pstate) = match &st.vlc {
-                Some(vlc) => (vlc.get_time_ms(), vlc.get_length_ms(), vlc.state()),
+            let (pos, len, pstate, video_ready) = match &st.vlc {
+                Some(vlc) => (vlc.get_time_ms(), vlc.get_length_ms(), vlc.state(),
+                    video_open && vlc.video_output_is_ready()),
                 None => return,
             };
 
+            if let Some((target, requested)) = st.video_resume_target {
+                if video_ready && pstate == PlayerState::Playing {
+                    if pos >= target - 1000 && requested.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                        st.video_resume_target = None;
+                        st.video_progress_at = Some(Instant::now());
+                    } else if pos < target - 1000 && requested.is_none() {
+                        if let Some(vlc) = &st.vlc {
+                            if vlc.is_seekable() {
+                                vlc.set_time_ms(target);
+                                st.video_resume_target = Some((target, Some(Instant::now())));
+                            }
+                        }
+                    }
+                }
+            }
             if video_open && st.video_progress_at.is_some()
-                && (pstate == PlayerState::Paused || (pstate == PlayerState::Playing && pos > st.last_known_pos_ms))
+                && (pstate == PlayerState::Paused || (video_ready && pstate == PlayerState::Playing
+                    && st.video_resume_target.is_none() && pos > st.last_known_pos_ms))
             {
                 st.video_progress_at = Some(Instant::now());
             }
             if pos >= 0 && len > 0 && st.current_stream_url.is_some()
                 && matches!(pstate, PlayerState::Playing | PlayerState::Paused | PlayerState::Buffering)
             {
-                if st.streamguard_last_retry.is_none_or(|(at, resume)| {
+                if st.video_resume_target.is_none() && st.streamguard_last_retry.is_none_or(|(at, resume)| {
                     at.elapsed() >= Duration::from_secs(3) || pos >= resume.saturating_sub(1500)
                 }) {
                     st.last_known_pos_ms = pos;
@@ -3712,11 +3735,12 @@ impl MainUi {
                     st.streamguard_retries = 0;
                     st.streamguard_last_retry = None;
                 }
-                let pct = ((pos as f64 / len as f64) * 1000.0).clamp(0.0, 1000.0) as isize;
+                let display_pos = st.video_resume_target.map(|(target, _)| target).unwrap_or(pos);
+                let pct = ((display_pos as f64 / len as f64) * 1000.0).clamp(0.0, 1000.0) as isize;
                 unsafe {
                     SendMessageW(self.pl_seek, TBM_SETPOS, WPARAM(1), LPARAM(pct));
                 }
-                set_text(self.pl_time, &format!("{} / {}", format_time_ms(pos), format_time_ms(len)));
+                set_text(self.pl_time, &format!("{} / {}", format_time_ms(display_pos), format_time_ms(len)));
 
                 if st.settings.remember_playback_position && pos > 5000 {
                     if let Some(url) = st.current_track.as_ref().map(|t| t.url.clone()) {
@@ -3793,6 +3817,14 @@ impl MainUi {
             let video_stalled = video_open
                 && pstate != PlayerState::Paused
                 && st.video_progress_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(25));
+            if video_open && self.url_refresh_in_flight.get()
+                && st.video_progress_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(50))
+            {
+                self.url_refresh_in_flight.set(false);
+                st.video_progress_at = None;
+                st.is_track_ended = true;
+                streamguard_failed = true;
+            }
             if (matches!(pstate, PlayerState::Ended | PlayerState::Error) || video_stalled)
                 && !st.is_track_ended && st.current_stream_url.is_some()
             {
@@ -3813,6 +3845,7 @@ impl MainUi {
                             st.streamguard_last_retry = Some((Instant::now(), st.last_known_pos_ms));
                             if video_open {
                                 st.video_progress_at = Some(Instant::now());
+                                st.video_resume_target = (st.last_known_pos_ms > 1500).then_some((st.last_known_pos_ms, None));
                             }
                             streamguard_recover = true;
                         } else {
@@ -3879,7 +3912,7 @@ impl MainUi {
             self.set_status(&message);
             nvda::speak(&message);
         } else if streamguard_recover {
-            let (url, track, resume_ms, lossless, prefer_hi, cookies, preferred_lang, user_agent) = {
+            let (url, track, resume_ms, lossless, prefer_hi, cookies, preferred_lang, user_agent, use_lower_video) = {
                 let st = self.state.lock().unwrap();
                 (
                     st.current_stream_url.clone(),
@@ -3890,11 +3923,12 @@ impl MainUi {
                     st.settings.effective_cookies_path(),
                     st.settings.preferred_audio_language.clone(),
                     st.current_stream_user_agent.clone(),
+                    video_open && st.streamguard_retries == 1,
                 )
             };
             if let Some(u) = url {
-                if stream_proxy::extract_token_from_proxy_url(&u).is_some()
-                    && !stream_proxy::is_proxy_url_registered(&u)
+                if use_lower_video || (stream_proxy::extract_token_from_proxy_url(&u).is_some()
+                    && !stream_proxy::is_proxy_url_registered(&u))
                 {
                     if let Some(tr) = track {
                         self.url_refresh_in_flight.set(true);
@@ -3905,7 +3939,7 @@ impl MainUi {
                             match ytdlp::resolve_stream_with_lang(
                                 &tr.url,
                                 cookies.as_deref(),
-                                prefer_hi,
+                                prefer_hi && !video_open,
                                 video_open,
                                 &preferred_lang,
                             ) {
@@ -4070,20 +4104,26 @@ impl MainUi {
                 self.sync_settings_to_ui();
             }
             CMD_PLAY_PAUSE => {
+                let video_mode = self.video_hwnd.get().is_some();
                 let replay_track = {
                     let mut st = self.state.lock().unwrap();
                     if st.is_track_ended {
                         st.is_track_ended = false;
-                        st.current_track.clone()
+                        let resume = if video_mode && (st.streamguard_retries >= 3 || st.video_resume_target.is_some()) {
+                            st.last_known_pos_ms
+                        } else {
+                            0
+                        };
+                        st.current_track.clone().map(|track| (track, resume))
                     } else {
                         None
                     }
                 };
-                if let Some(track) = replay_track {
+                if let Some((track, resume)) = replay_track {
                     if !self.pl_play_pause.0.is_null() {
                         set_text(self.pl_play_pause, &t("Play / Pause"));
                     }
-                    self.play_track(track, false);
+                    self.play_track_at(track, video_mode, resume);
                     return;
                 }
                 let msg = {
@@ -4106,8 +4146,9 @@ impl MainUi {
             CMD_STOP => {
                 let stopped = {
                     let mut st = self.state.lock().unwrap();
-                    st.is_track_ended = false;
+                    st.is_track_ended = self.video_hwnd.get().is_some() && self.url_refresh_in_flight.replace(false);
                     st.video_progress_at = None;
+                    st.video_resume_target = None;
                     if let Some(vlc) = &st.vlc {
                         vlc.stop();
                         true
