@@ -3155,7 +3155,12 @@ impl MainUi {
                                     uploader: "Tunevia QA".into(),
                                     url: upstream,
                                     duration: 14,
-                                    ..TrackItem::default()
+                                    id: "qa".into(),
+                                    duration_string: "0:14".into(),
+                                    channel_id: String::new(),
+                                    channel_url: String::new(),
+                                    timestamp: String::new(),
+                                    source: "youtube".into(),
                                 },
                                 stream_url,
                                 chapters: Vec::new(),
