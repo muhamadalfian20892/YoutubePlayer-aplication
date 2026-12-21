@@ -404,7 +404,9 @@ pub fn parse_http_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
 
 fn extension_for_mime(mime: &str) -> &'static str {
     let low = mime.to_ascii_lowercase();
-    if low.contains("mp4") || low.contains("aac") || low.contains("m4a") {
+    if low.starts_with("video/mp4") {
+        "mp4"
+    } else if low.contains("mp4") || low.contains("aac") || low.contains("m4a") {
         "m4a"
     } else if low.contains("webm") || low.contains("opus") {
         "webm"

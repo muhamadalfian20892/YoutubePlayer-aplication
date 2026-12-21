@@ -35,6 +35,7 @@ pub struct ChapterInfo {
 #[derive(Debug, Clone)]
 pub struct ResolvedStream {
     pub stream_url: String,
+    pub video_audio_url: Option<String>,
     pub title: String,
     pub uploader: String,
     pub duration_secs: u64,
@@ -523,7 +524,9 @@ fn parse_resolved_stream(val: &Value, video_mode: bool) -> Result<ResolvedStream
                             .find(|f| has_audio_codec(f) && f.get("url").and_then(|u| u.as_str()).is_some())
                             .or_else(|| arr.first())
                     } else {
-                        arr.first()
+                        arr.iter().find(|f| {
+                            f.get("vcodec").and_then(Value::as_str).is_some_and(|codec| codec != "none")
+                        })
                     }
                 })
                 .and_then(|f| f.get("url"))
@@ -570,6 +573,15 @@ fn parse_resolved_stream(val: &Value, video_mode: bool) -> Result<ResolvedStream
 
     Ok(ResolvedStream {
         stream_url,
+        video_audio_url: if video_mode {
+            val.get("requested_formats").and_then(Value::as_array).and_then(|formats| {
+                formats.iter().find(|format| {
+                    has_audio_codec(format) && format.get("vcodec").and_then(Value::as_str) == Some("none")
+                })
+            }).and_then(|format| format.get("url")).and_then(Value::as_str).map(str::to_owned)
+        } else {
+            None
+        },
         title,
         uploader,
         duration_secs,
@@ -675,26 +687,33 @@ fn run_yt_dlp_resolve(
         return Err("Stream URL rejected HTTP playback".to_string());
     }
     if video_mode {
-        let size = val.get("filesize").and_then(Value::as_u64).or_else(|| {
-            reqwest::Url::parse(&resolved.stream_url).ok()?
-                .query_pairs().find(|(key, _)| key == "clen")?.1.parse().ok()
-        });
-        if stream_proxy::is_proxyable_youtube_stream(&resolved.stream_url, size) {
-            if let Ok(local_url) = stream_proxy::register_stream(
-                resolved.stream_url.clone(),
-                size.unwrap_or(0),
-                if val.get("ext").and_then(Value::as_str) == Some("webm") {
-                    "video/webm".to_string()
-                } else {
-                    "video/mp4".to_string()
-                },
-                resolved.user_agent.clone(),
-            ) {
-                resolved.stream_url = local_url;
+        if let Some(audio) = resolved.video_audio_url.as_deref() {
+            if !probe_stream_url(audio, &resolved.user_agent) {
+                return Err("The video audio stream could not be opened".to_string());
             }
+            resolved.video_audio_url = Some(proxy_video_component(&val, audio, "audio", &resolved.user_agent));
         }
+        resolved.stream_url = proxy_video_component(&val, &resolved.stream_url, "video", &resolved.user_agent);
     }
     Ok(resolved)
+}
+
+fn proxy_video_component(metadata: &Value, url: &str, kind: &str, user_agent: &str) -> String {
+    let format = metadata.get("requested_formats").and_then(Value::as_array)
+        .and_then(|formats| formats.iter().find(|f| f.get("url").and_then(Value::as_str) == Some(url)))
+        .unwrap_or(metadata);
+    let size = format.get("filesize").and_then(Value::as_u64).or_else(|| {
+        reqwest::Url::parse(url).ok()?.query_pairs().find(|(key, _)| key == "clen")?.1.parse().ok()
+    });
+    if stream_proxy::is_proxyable_youtube_stream(url, size) {
+        let container = if format.get("ext").and_then(Value::as_str) == Some("webm") { "webm" } else { "mp4" };
+        if let Ok(local_url) = stream_proxy::register_stream(
+            url.to_string(), size.unwrap_or(0), format!("{kind}/{container}"), user_agent.to_string(),
+        ) {
+            return local_url;
+        }
+    }
+    url.to_string()
 }
 
 fn get_cached_stream(cache_key: &str) -> Option<ResolvedStream> {
@@ -703,9 +722,10 @@ fn get_cached_stream(cache_key: &str) -> Option<ResolvedStream> {
     if hit.fetched_at.elapsed() >= TURBOSTREAM_TTL {
         return None;
     }
-    if stream_proxy::extract_token_from_proxy_url(&hit.stream_url).is_some()
-        && !stream_proxy::is_proxy_url_registered(&hit.stream_url)
-    {
+    if std::iter::once(hit.stream_url.as_str()).chain(hit.video_audio_url.as_deref()).any(|source| {
+        stream_proxy::extract_token_from_proxy_url(source).is_some()
+            && !stream_proxy::is_proxy_url_registered(source)
+    }) {
         return None;
     }
     Some(hit.clone())
@@ -799,6 +819,7 @@ fn resolve_youtube_audio_fast_cached(
         };
 
         let resolved = ResolvedStream {
+            video_audio_url: None,
             stream_url,
             title: fast.title,
             uploader: fast.uploader,
@@ -848,6 +869,7 @@ fn resolve_youtube_video_fast_cached(url: &str) -> Result<ResolvedStream, String
             fast.stream_url
         };
         let resolved = ResolvedStream {
+            video_audio_url: None,
             stream_url,
             title: fast.title,
             uploader: fast.uploader,
@@ -902,7 +924,7 @@ pub fn resolve_stream_with_lang(
             if prefer_high_bitrate {
                 "best[protocol=https][ext=mp4][height<=360]/best[height<=360]/best"
             } else {
-                "best[height<=240]/best[height<=360]/best"
+                "bestvideo[height<=240][ext=mp4]+bestaudio[ext=m4a][abr<=64]/bestvideo[height<=240]+bestaudio[abr<=64]/best[height<=240]"
             }
         } else if prefer_high_bitrate {
             "bestaudio[abr>=128]/bestaudio/best"
@@ -1262,6 +1284,8 @@ mod tests {
 
         let video = parse_resolved_stream(&val, true).expect("should parse video");
         assert_eq!(video.stream_url, "https://example.invalid/video.mp4");
+        assert_eq!(video.video_audio_url.as_deref(), Some("https://example.invalid/audio.webm"));
+        assert!(audio.video_audio_url.is_none());
     }
 
     #[test]

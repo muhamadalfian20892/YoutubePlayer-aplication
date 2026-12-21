@@ -120,6 +120,7 @@ struct VlcApi {
     libvlc_media_player_is_playing: FnMpIsPlaying,
     libvlc_media_player_is_seekable: FnMpIsPlaying,
     libvlc_media_player_has_vout: unsafe extern "C" fn(*mut c_void) -> u32,
+    libvlc_media_slaves_add: unsafe extern "C" fn(*mut c_void, c_int, u32, *const c_char) -> c_int,
     libvlc_media_player_get_state: FnMpGetState,
     libvlc_media_player_get_time: FnMpGetTime,
     libvlc_media_player_set_time: FnMpSetTime,
@@ -354,6 +355,7 @@ enum VlcControlCmd {
     SetHwnd(usize),
     LoadAndPlay {
         source: CString,
+        video_audio: Option<CString>,
         media_opts: Vec<CString>,
         attach_dsp: bool,
         is_video_mode: bool,
@@ -508,6 +510,7 @@ impl VlcEngine {
                 libvlc_media_player_is_playing: sym!(libvlc_media_player_is_playing, FnMpIsPlaying),
                 libvlc_media_player_is_seekable: sym!(libvlc_media_player_is_seekable, FnMpIsPlaying),
                 libvlc_media_player_has_vout: sym!(libvlc_media_player_has_vout, unsafe extern "C" fn(*mut c_void) -> u32),
+                libvlc_media_slaves_add: sym!(libvlc_media_slaves_add, unsafe extern "C" fn(*mut c_void, c_int, u32, *const c_char) -> c_int),
                 libvlc_media_player_get_state: sym!(libvlc_media_player_get_state, FnMpGetState),
                 libvlc_media_player_get_time: sym!(libvlc_media_player_get_time, FnMpGetTime),
                 libvlc_media_player_set_time: sym!(libvlc_media_player_set_time, FnMpSetTime),
@@ -694,6 +697,7 @@ impl VlcEngine {
                         },
                         VlcControlCmd::LoadAndPlay {
                             source,
+                            video_audio,
                             media_opts,
                             attach_dsp,
                             is_video_mode,
@@ -711,6 +715,10 @@ impl VlcEngine {
                             unsafe {
                                 for opt in &media_opts {
                                     (worker_api.libvlc_media_add_option)(media, opt.as_ptr());
+                                }
+                                if let Some(audio) = video_audio {
+                                    const AUDIO_SLAVE: c_int = 1;
+                                    let _ = (worker_api.libvlc_media_slaves_add)(media, AUDIO_SLAVE, 4, audio.as_ptr());
                                 }
                             }
                             // If a Seek was queued immediately after LoadAndPlay (e.g. audio track switch
@@ -927,7 +935,7 @@ impl VlcEngine {
         lossless_bypass: bool,
         is_video_mode: bool,
     ) -> Result<(), String> {
-        self.load_and_play_at(source, lossless_bypass, is_video_mode, 0, "")
+        self.load_and_play_at(source, lossless_bypass, is_video_mode, 0, "", None)
     }
 
     pub fn load_and_play_at(
@@ -937,8 +945,10 @@ impl VlcEngine {
         is_video_mode: bool,
         start_ms: i64,
         user_agent: &str,
+        video_audio: Option<&str>,
     ) -> Result<(), String> {
         let c_src = CString::new(source).map_err(|e| e.to_string())?;
+        let video_audio = video_audio.map(CString::new).transpose().map_err(|e| e.to_string())?;
         let mut media_opts = build_media_options(is_video_mode);
         if start_ms > 0 {
             media_opts.push(CString::new(format!(":start-time={:.3}", start_ms as f64 / 1000.0)).unwrap());
@@ -964,6 +974,7 @@ impl VlcEngine {
         self.cmd_tx
             .send(VlcControlCmd::LoadAndPlay {
                 source: c_src,
+                video_audio,
                 media_opts,
                 attach_dsp,
                 is_video_mode,

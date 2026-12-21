@@ -2216,6 +2216,7 @@ impl MainUi {
                             UiEvent::StreamResolved {
                                 track,
                                 stream_url: resolved.stream_url,
+                                video_audio_url: resolved.video_audio_url,
                                 chapters: resolved.chapters,
                                 audio_tracks: resolved.audio_tracks,
                                 active_audio_track_id: resolved.active_audio_track_id,
@@ -2633,6 +2634,7 @@ impl MainUi {
             st.pending_stream_resume_ms = resume_ms;
             st.video_progress_at = None;
             st.video_resume_target = None;
+            st.current_video_audio_url = None;
             st.current_stream_url = None;
             st.last_known_pos_ms = resume_ms;
             st.last_known_len_ms = 0;
@@ -2671,7 +2673,7 @@ impl MainUi {
             match ytdlp::resolve_stream_with_lang(
                 &track_clone.url,
                 cookies.as_deref(),
-                prefer_hi,
+                prefer_hi || video_mode,
                 video_mode,
                 &lang_for_resolve,
             ) {
@@ -2692,6 +2694,7 @@ impl MainUi {
                         UiEvent::StreamResolved {
                             track: updated,
                             stream_url: resolved.stream_url,
+                            video_audio_url: resolved.video_audio_url,
                             chapters: resolved.chapters,
                             audio_tracks: resolved.audio_tracks,
                             active_audio_track_id: resolved.active_audio_track_id,
@@ -3328,6 +3331,7 @@ impl MainUi {
                 UiEvent::StreamResolved {
                     track,
                     stream_url,
+                    video_audio_url,
                     chapters,
                     audio_tracks,
                     active_audio_track_id,
@@ -3375,6 +3379,7 @@ impl MainUi {
                         };
                         st.current_track = Some(track.clone());
                         st.current_stream_url = Some(stream_url.clone());
+                        st.current_video_audio_url = video_audio_url.clone();
                         st.active_stream_raw_url = Some(raw_url);
                         st.active_stream_source_label = source_label;
                         st.is_track_ended = false;
@@ -3409,7 +3414,7 @@ impl MainUi {
                             } else {
                                 vlc.set_hwnd(std::ptr::null_mut());
                             }
-                            let r = vlc.load_and_play_at(&stream_url, lossless, video_mode, start_ms, &user_agent);
+                            let r = vlc.load_and_play_at(&stream_url, lossless, video_mode, start_ms, &user_agent, video_audio_url.as_deref());
                             if r.is_ok() && !is_silent_refresh {
                                     st.streamguard_last_retry = Some((Instant::now(), start_ms));
                             }
@@ -3889,6 +3894,7 @@ impl MainUi {
                             UiEvent::StreamResolved {
                                 track: tr,
                                 stream_url: resolved.stream_url,
+                                video_audio_url: resolved.video_audio_url,
                                 chapters: resolved.chapters,
                                 audio_tracks: resolved.audio_tracks,
                                 active_audio_track_id: resolved.active_audio_track_id,
@@ -3912,7 +3918,7 @@ impl MainUi {
             self.set_status(&message);
             nvda::speak(&message);
         } else if streamguard_recover {
-            let (url, track, resume_ms, lossless, prefer_hi, cookies, preferred_lang, user_agent, use_lower_video) = {
+            let (url, track, resume_ms, lossless, prefer_hi, cookies, preferred_lang, user_agent, use_lower_video, video_audio_url) = {
                 let st = self.state.lock().unwrap();
                 (
                     st.current_stream_url.clone(),
@@ -3924,11 +3930,15 @@ impl MainUi {
                     st.settings.preferred_audio_language.clone(),
                     st.current_stream_user_agent.clone(),
                     video_open && st.streamguard_retries == 1,
+                    st.current_video_audio_url.clone(),
                 )
             };
             if let Some(u) = url {
-                if use_lower_video || (stream_proxy::extract_token_from_proxy_url(&u).is_some()
-                    && !stream_proxy::is_proxy_url_registered(&u))
+                if use_lower_video
+                    || std::iter::once(u.as_str()).chain(video_audio_url.as_deref()).any(|source| {
+                        stream_proxy::extract_token_from_proxy_url(source).is_some()
+                            && !stream_proxy::is_proxy_url_registered(source)
+                    })
                 {
                     if let Some(tr) = track {
                         self.url_refresh_in_flight.set(true);
@@ -3949,6 +3959,7 @@ impl MainUi {
                                     UiEvent::StreamResolved {
                                         track: tr,
                                         stream_url: resolved.stream_url,
+                                        video_audio_url: resolved.video_audio_url,
                                         chapters: resolved.chapters,
                                         audio_tracks: resolved.audio_tracks,
                                         active_audio_track_id: resolved.active_audio_track_id,
@@ -3965,7 +3976,7 @@ impl MainUi {
                     {
                         let mut st = self.state.lock().unwrap();
                         if let Some(vlc) = st.vlc.as_mut() {
-                            let _ = vlc.load_and_play_at(&u, lossless, video_open, resume_ms, &user_agent);
+                            let _ = vlc.load_and_play_at(&u, lossless, video_open, resume_ms, &user_agent, video_audio_url.as_deref());
                         }
                     }
                     self.set_status(&t("Connection interrupted. Reconnecting…"));
@@ -5983,18 +5994,15 @@ impl MainUi {
                     .filter(|&p| p > 0)
                     .unwrap_or(st.last_known_pos_ms)
                     .max(0);
-                let use_dsp = !lossless && !video_mode;
+                let agent = st.current_stream_user_agent.clone();
+                let video_audio = st.current_video_audio_url.clone();
                 if let Some(vlc) = st.vlc.as_mut() {
                     if video_mode {
                         if let Some(vh) = self.video_hwnd.get() {
                             vlc.set_hwnd(vh.0);
                         }
                     }
-                    if vlc.load_and_play(&stream_url, use_dsp, lossless, video_mode).is_ok()
-                        && pos_ms > 0
-                    {
-                        vlc.set_time_ms(pos_ms);
-                    }
+                    let _ = vlc.load_and_play_at(&stream_url, lossless, video_mode, pos_ms, &agent, video_audio.as_deref());
                 }
             }
             st.sync_dsp_from_settings();

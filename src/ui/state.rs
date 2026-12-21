@@ -29,6 +29,7 @@ pub enum UiEvent {
     StreamResolved {
         track: TrackItem,
         stream_url: String,
+        video_audio_url: Option<String>,
         chapters: Vec<ChapterInfo>,
         audio_tracks: Vec<AudioTrackOption>,
         active_audio_track_id: String,
@@ -154,6 +155,7 @@ pub struct AppState {
     pub pending_stream_resume_ms: i64,
     pub video_progress_at: Option<Instant>,
     pub video_resume_target: Option<(i64, Option<Instant>)>,
+    pub current_video_audio_url: Option<String>,
     pub last_clipboard_url: String,
 
     pub search_results: Vec<TrackItem>,
@@ -208,6 +210,7 @@ impl AppState {
             pending_stream_resume_ms: 0,
             video_progress_at: None,
             video_resume_target: None,
+            current_video_audio_url: None,
             last_clipboard_url: String::new(),
             search_results: Vec::new(),
             search_continuation: None,
