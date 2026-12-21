@@ -158,3 +158,157 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     }
     haystack.windows(needle.len()).position(|w| w == needle)
 }
+
+/// Safely removes a legacy PyInstaller `_internal/` directory left behind after
+/// upgrading from Tunevia 1.7.x to 2.0.0+.
+///
+/// Only deletes `_internal/` when:
+/// 1. `base_dir/_internal` exists and is a real directory (not a symlink).
+/// 2. New root resources (`libs/libvlc.dll`, `locales/id/LC_MESSAGES/messages.mo`,
+///    and `sound/startup.mp3`) already exist directly under `base_dir`.
+/// 3. At least 2 PyInstaller/Python Tunevia fingerprints exist inside `_internal/`.
+pub fn cleanup_legacy_pyinstaller_internal_in(base_dir: &Path) -> bool {
+    let internal_dir = base_dir.join("_internal");
+    let Ok(meta) = fs::symlink_metadata(&internal_dir) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+
+    let required_root_files = [
+        base_dir.join("libs").join("libvlc.dll"),
+        base_dir
+            .join("locales")
+            .join("id")
+            .join("LC_MESSAGES")
+            .join("messages.mo"),
+        base_dir.join("sound").join("startup.mp3"),
+    ];
+    if !required_root_files.iter().all(|p| p.is_file()) {
+        return false;
+    }
+
+    let mut fingerprints = 0usize;
+    if internal_dir.join("base_library.zip").is_file() {
+        fingerprints += 1;
+    }
+    for dir_name in ["wx", "yt_dlp", "pygame", "certifi"] {
+        if internal_dir.join(dir_name).is_dir() {
+            fingerprints += 1;
+        }
+    }
+    let has_python3_dll = fs::read_dir(&internal_dir)
+        .ok()
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                let path = entry.path();
+                if !path.is_file() {
+                    return false;
+                }
+                entry
+                    .file_name()
+                    .to_str()
+                    .map(|name| {
+                        let low = name.to_ascii_lowercase();
+                        low.starts_with("python3") && low.ends_with(".dll")
+                    })
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if has_python3_dll {
+        fingerprints += 1;
+    }
+    if fingerprints < 2 {
+        return false;
+    }
+
+    fs::remove_dir_all(&internal_dir).is_ok()
+}
+
+pub fn cleanup_legacy_pyinstaller_internal() -> bool {
+    cleanup_legacy_pyinstaller_internal_in(&exe_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tunevia_paths_test_{}_{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn populate_new_root_resources(base: &Path) {
+        fs::create_dir_all(base.join("libs")).unwrap();
+        fs::write(base.join("libs").join("libvlc.dll"), b"vlc").unwrap();
+        fs::create_dir_all(base.join("locales").join("id").join("LC_MESSAGES")).unwrap();
+        fs::write(
+            base.join("locales")
+                .join("id")
+                .join("LC_MESSAGES")
+                .join("messages.mo"),
+            b"mo",
+        )
+        .unwrap();
+        fs::create_dir_all(base.join("sound")).unwrap();
+        fs::write(base.join("sound").join("startup.mp3"), b"mp3").unwrap();
+    }
+
+    #[test]
+    fn removes_genuine_pyinstaller_internal_when_new_root_resources_exist() {
+        let base = make_temp_dir("removes_genuine");
+        populate_new_root_resources(&base);
+
+        let internal = base.join("_internal");
+        fs::create_dir_all(internal.join("wx")).unwrap();
+        fs::write(internal.join("base_library.zip"), b"zip").unwrap();
+        fs::write(internal.join("python312.dll"), b"py").unwrap();
+
+        assert!(cleanup_legacy_pyinstaller_internal_in(&base));
+        assert!(!internal.exists());
+        assert!(base.join("libs").join("libvlc.dll").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refuses_to_delete_internal_when_root_libvlc_is_missing() {
+        let base = make_temp_dir("missing_libvlc");
+        populate_new_root_resources(&base);
+        fs::remove_file(base.join("libs").join("libvlc.dll")).unwrap();
+
+        let internal = base.join("_internal");
+        fs::create_dir_all(internal.join("wx")).unwrap();
+        fs::write(internal.join("base_library.zip"), b"zip").unwrap();
+        fs::write(internal.join("python312.dll"), b"py").unwrap();
+
+        assert!(!cleanup_legacy_pyinstaller_internal_in(&base));
+        assert!(internal.is_dir());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refuses_to_delete_internal_without_pyinstaller_fingerprints() {
+        let base = make_temp_dir("user_folder");
+        populate_new_root_resources(&base);
+
+        let internal = base.join("_internal");
+        fs::create_dir_all(&internal).unwrap();
+        fs::write(internal.join("notes.txt"), b"personal data").unwrap();
+
+        assert!(!cleanup_legacy_pyinstaller_internal_in(&base));
+        assert!(internal.is_dir());
+        assert!(internal.join("notes.txt").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

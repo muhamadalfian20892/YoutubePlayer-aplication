@@ -105,6 +105,57 @@ pub fn sanitize_release_notes(body: &str, max_len: usize) -> String {
     }
 }
 
+fn pick_release_asset(assets: &[GitHubAsset]) -> Option<(&GitHubAsset, Option<String>)> {
+    let mut sha_map = std::collections::HashMap::new();
+    let mut valid_assets: Vec<&GitHubAsset> = Vec::new();
+    for a in assets {
+        if a.name.trim().is_empty() || a.browser_download_url.trim().is_empty() {
+            continue;
+        }
+        let low = a.name.to_ascii_lowercase();
+        if let Some(base) = low.strip_suffix(".sha256") {
+            sha_map.insert(base.to_string(), a.browser_download_url.clone());
+        } else {
+            valid_assets.push(a);
+        }
+    }
+
+    let chosen: &GitHubAsset = valid_assets
+        .iter()
+        .copied()
+        .find(|a| {
+            let low = a.name.to_ascii_lowercase();
+            low.ends_with(".zip") && low.contains("tunevia") && low.contains("win")
+        })
+        .or_else(|| {
+            valid_assets.iter().copied().find(|a| {
+                let low = a.name.to_ascii_lowercase();
+                low.ends_with(".zip") && (low.contains("tunevia") || low.contains("win"))
+            })
+        })
+        .or_else(|| {
+            valid_assets
+                .iter()
+                .copied()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
+        })
+        .or_else(|| {
+            valid_assets.iter().copied().find(|a| {
+                let low = a.name.to_ascii_lowercase();
+                low.ends_with(".exe") && low.contains("tunevia")
+            })
+        })
+        .or_else(|| {
+            valid_assets
+                .iter()
+                .copied()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        })?;
+
+    let sha256_url = sha_map.get(&chosen.name.to_ascii_lowercase()).cloned();
+    Some((chosen, sha256_url))
+}
+
 pub fn check_for_update() -> UpdateCheckResult {
     let client = match Client::builder()
         .timeout(Duration::from_secs(10))
@@ -136,26 +187,12 @@ pub fn check_for_update() -> UpdateCheckResult {
     let notes = sanitize_release_notes(rel.body.as_deref().unwrap_or(""), 1200);
 
     if is_newer_version(&latest, APP_VERSION) {
-        let mut sha_map = std::collections::HashMap::new();
-        for a in &rel.assets {
-            let low = a.name.to_ascii_lowercase();
-            if let Some(base) = low.strip_suffix(".sha256") {
-                sha_map.insert(base.to_string(), a.browser_download_url.clone());
-            }
-        }
-        let chosen = rel
-            .assets
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".zip") && a.name.to_ascii_lowercase().contains("tunevia"))
-            .or_else(|| rel.assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".zip")))
-            .or_else(|| rel.assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".exe")));
-
-        let (download_url, asset_name, asset_size, sha256_url) = match chosen {
-            Some(a) => (
+        let (download_url, asset_name, asset_size, sha256_url) = match pick_release_asset(&rel.assets) {
+            Some((a, sha_url)) => (
                 a.browser_download_url.clone(),
                 a.name.clone(),
                 a.size,
-                sha_map.get(&a.name.to_ascii_lowercase()).cloned(),
+                sha_url,
             ),
             None => (
                 UPDATE_RELEASES_PAGE_URL.to_string(),
@@ -459,7 +496,7 @@ fn build_staged_update_batch_script(
         "    timeout /t 1 /nobreak >nul".to_string(),
         "    goto waitloop".to_string(),
         ")".to_string(),
-        "robocopy \"%SRC_DIR%\" \"%APP_DIR%\" /E /IS /IT /R:5 /W:1 /XF portable.dat portable.txt youtube_player_settings.json www.youtube.com_cookies.txt cookies.txt /XD data >nul".to_string(),
+        "robocopy \"%SRC_DIR%\" \"%APP_DIR%\" /E /IS /IT /R:5 /W:1 /XF portable.dat portable.txt youtube_player_settings.json playlists.json www.youtube.com_cookies.txt cookies.txt /XD data >nul".to_string(),
         "start \"\" \"%TARGET_EXE%\"".to_string(),
         "del \"%PKG_FILE%\" >nul 2>&1".to_string(),
         "rmdir /s /q \"%STAGE_ROOT%\" >nul 2>&1".to_string(),
@@ -477,6 +514,19 @@ fn is_dir_writable(target_dir: &Path) -> bool {
         }
         Err(_) => false,
     }
+}
+
+fn unwrap_single_root_dir(source_dir: &Path, exe_name: &str) -> PathBuf {
+    if let Ok(entries) = fs::read_dir(source_dir) {
+        let items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        if items.len() == 1
+            && items[0].is_dir()
+            && (items[0].join(exe_name).is_file() || items[0].join("Tunevia.exe").is_file())
+        {
+            return items[0].clone();
+        }
+    }
+    source_dir.to_path_buf()
 }
 
 /// Extracts a verified update archive safely into a temp staging directory and launches
@@ -498,7 +548,7 @@ pub fn launch_staged_update_installer(package_path: &Path, app_dir: &Path) -> Re
     if stage_root.exists() {
         let _ = fs::remove_dir_all(&stage_root);
     }
-    let mut source_dir = stage_root.join("payload");
+    let source_dir = stage_root.join("payload");
     safe_extract_zip(package_path, &source_dir)
         .map_err(|e| format!("Could not extract update archive: {}", e))?;
 
@@ -509,12 +559,7 @@ pub fn launch_staged_update_installer(package_path: &Path, app_dir: &Path) -> Re
         .unwrap_or_else(|| "Tunevia.exe".to_string());
 
     // Unwrap a single top-level wrapper folder (e.g. Tunevia/Tunevia.exe) if present.
-    if let Ok(entries) = fs::read_dir(&source_dir) {
-        let items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        if items.len() == 1 && items[0].is_dir() && items[0].join(&exe_name).is_file() {
-            source_dir = items[0].clone();
-        }
-    }
+    let source_dir = unwrap_single_root_dir(&source_dir, &exe_name);
 
     let bat_path = std::env::temp_dir().join(format!("apply_tunevia_update_{}.bat", pid));
     let script = build_staged_update_batch_script(
@@ -596,8 +641,102 @@ mod tests {
         .expect("should build script");
         assert!(script.contains("set \"APP_DIR=C:\\Apps\\Tunevia 100%%\""));
         assert!(script.contains("PID eq 4242"));
-        assert!(script.contains("robocopy \"%SRC_DIR%\" \"%APP_DIR%\""));
+        assert!(script.contains(
+            "robocopy \"%SRC_DIR%\" \"%APP_DIR%\" /E /IS /IT /R:5 /W:1 /XF portable.dat portable.txt youtube_player_settings.json playlists.json www.youtube.com_cookies.txt cookies.txt /XD data >nul"
+        ));
         assert!(script.contains("start \"\" \"%TARGET_EXE%\""));
+        assert!(script.contains("del \"%PKG_FILE%\" >nul 2>&1"));
+        assert!(script.contains("rmdir /s /q \"%STAGE_ROOT%\" >nul 2>&1"));
+    }
+
+    #[test]
+    fn prefers_windows_zip_over_setup_exe_and_matches_sha256() {
+        let assets = vec![
+            GitHubAsset {
+                name: "Tunevia-v2.0.0-Setup.exe".to_string(),
+                browser_download_url: "https://example.invalid/Tunevia-v2.0.0-Setup.exe".to_string(),
+                size: 50_000_000,
+            },
+            GitHubAsset {
+                name: "Tunevia-v2.0.0-Setup.exe.sha256".to_string(),
+                browser_download_url: "https://example.invalid/Tunevia-v2.0.0-Setup.exe.sha256".to_string(),
+                size: 96,
+            },
+            GitHubAsset {
+                name: "extra-bundle.zip".to_string(),
+                browser_download_url: "https://example.invalid/extra-bundle.zip".to_string(),
+                size: 1_000,
+            },
+            GitHubAsset {
+                name: "Tunevia-v2.0.0-Windows.zip".to_string(),
+                browser_download_url: "https://example.invalid/Tunevia-v2.0.0-Windows.zip".to_string(),
+                size: 60_000_000,
+            },
+            GitHubAsset {
+                name: "Tunevia-v2.0.0-Windows.zip.sha256".to_string(),
+                browser_download_url: "https://example.invalid/Tunevia-v2.0.0-Windows.zip.sha256".to_string(),
+                size: 98,
+            },
+        ];
+
+        let (chosen, sha_url) = pick_release_asset(&assets).expect("should pick windows zip");
+        assert_eq!(chosen.name, "Tunevia-v2.0.0-Windows.zip");
+        assert_eq!(chosen.size, 60_000_000);
+        assert_eq!(
+            sha_url.as_deref(),
+            Some("https://example.invalid/Tunevia-v2.0.0-Windows.zip.sha256")
+        );
+    }
+
+    #[test]
+    fn falls_back_to_tunevia_exe_with_case_insensitive_sha256() {
+        let assets = vec![
+            GitHubAsset {
+                name: "helper.exe".to_string(),
+                browser_download_url: "https://example.invalid/helper.exe".to_string(),
+                size: 100_000,
+            },
+            GitHubAsset {
+                name: "Tunevia-v2.0.0-Setup.exe".to_string(),
+                browser_download_url: "https://example.invalid/Tunevia-v2.0.0-Setup.exe".to_string(),
+                size: 50_000_000,
+            },
+            GitHubAsset {
+                name: "TUNEVIA-V2.0.0-SETUP.EXE.SHA256".to_string(),
+                browser_download_url: "https://example.invalid/Tunevia-v2.0.0-Setup.exe.sha256".to_string(),
+                size: 96,
+            },
+        ];
+
+        let (chosen, sha_url) = pick_release_asset(&assets).expect("should fall back to tunevia exe");
+        assert_eq!(chosen.name, "Tunevia-v2.0.0-Setup.exe");
+        assert_eq!(
+            sha_url.as_deref(),
+            Some("https://example.invalid/Tunevia-v2.0.0-Setup.exe.sha256")
+        );
+
+        let sha_only = vec![GitHubAsset {
+            name: "Tunevia-v2.0.0-Setup.exe.sha256".to_string(),
+            browser_download_url: "https://example.invalid/Tunevia-v2.0.0-Setup.exe.sha256".to_string(),
+            size: 96,
+        }];
+        assert!(pick_release_asset(&sha_only).is_none());
+    }
+
+    #[test]
+    fn unwraps_single_top_level_tunevia_folder() {
+        let root = std::env::temp_dir().join(format!("tunevia_unwrap_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let wrapped = root.join("Tunevia");
+        fs::create_dir_all(&wrapped).unwrap();
+        fs::write(wrapped.join("Tunevia.exe"), b"MZ").unwrap();
+
+        assert_eq!(unwrap_single_root_dir(&root, "Tunevia.exe"), wrapped);
+
+        // Flat layout stays unchanged.
+        assert_eq!(unwrap_single_root_dir(&wrapped, "Tunevia.exe"), wrapped);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

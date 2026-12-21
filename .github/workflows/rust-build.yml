@@ -38,12 +38,16 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target x86_64-pc-windows-msvc
 
+      # Full release bundles (ZIP + Inno Setup installer) are packaged locally via
+      # rust/build_release.ps1 (see rust/RELEASE.md) because rust/libs/ is gitignored.
       - name: Stage release artifact
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path artifact | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/Tunevia.exe artifact/Tunevia.exe
-          Get-FileHash artifact/Tunevia.exe -Algorithm SHA256 | Out-File artifact/Tunevia.exe.sha256
+          $hash = (Get-FileHash artifact/Tunevia.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "artifact/Tunevia.exe.sha256"), "$hash  Tunevia.exe`n", $utf8NoBom)
 
       - name: Upload Tunevia.exe artifact
         uses: actions/upload-artifact@v4

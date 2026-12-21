@@ -576,6 +576,11 @@ pub fn run_app() -> Result<(), String> {
         SetTimer(hwnd, TIMER_CLIPBOARD_ID, 2000, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
+
+    // Remove leftover 1.7.5 PyInstaller _internal/ directory off the UI thread after upgrade.
+    std::thread::spawn(|| {
+        let _ = paths::cleanup_legacy_pyinstaller_internal();
+    });
     if let Some(ui_rc) = current_ui() {
         ui_rc.on_resize();
         if let Some(&first_panel) = ui_rc.tab_panels.first() {
