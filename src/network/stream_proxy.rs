@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
 
@@ -24,7 +24,9 @@ pub const MAX_REGISTRATIONS: usize = 16;
 pub const MAX_HEAD_CACHE_ENTRIES: usize = 2;
 const MIN_PARTIAL_CACHE_BYTES: usize = 16 * 1024;
 const MIN_UPSTREAM_CHUNK_BYTES: u64 = 64 * 1024;
-const MAX_UPSTREAM_ATTEMPTS: u8 = 4;
+const MAX_UPSTREAM_ATTEMPTS: u8 = 7;
+const UPSTREAM_RETRY_BUDGET: Duration = Duration::from_secs(35);
+const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 struct RegisteredStream {
@@ -291,7 +293,7 @@ fn ensure_proxy() -> Result<&'static Arc<ProxyState>, String> {
         .port();
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(20))
+        .timeout(UPSTREAM_REQUEST_TIMEOUT)
         .pool_max_idle_per_host(4)
         .build()
         .map_err(|e| format!("Failed to build stream proxy HTTP client: {}", e))?;
@@ -664,18 +666,28 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
             }
         }
         let mut fetched_ok = false;
+        let started = Instant::now();
         for attempt in 0..MAX_UPSTREAM_ATTEMPTS {
             if attempt > 0 {
-                std::thread::sleep(Duration::from_millis(250 << (attempt - 1)));
+                let delay = Duration::from_millis(250 << (attempt - 1).min(3));
+                if started.elapsed().saturating_add(delay) >= UPSTREAM_RETRY_BUDGET {
+                    break;
+                }
+                std::thread::sleep(delay);
                 // Smaller requests give a slow or intermittent connection a shorter span to fill.
                 upstream_chunk_bytes = (upstream_chunk_bytes / 2).max(MIN_UPSTREAM_CHUNK_BYTES);
                 chunk_end = chunk_end.min(pos.saturating_add(upstream_chunk_bytes - 1));
+            }
+            let remaining = UPSTREAM_RETRY_BUDGET.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
             }
             let expected = chunk_end - pos + 1;
             let range_url = with_range_param(&reg.upstream_url, pos, chunk_end);
             let resp = state
                 .client
                 .get(&range_url)
+                .timeout(remaining.min(UPSTREAM_REQUEST_TIMEOUT))
                 .header("User-Agent", &reg.user_agent)
                 .send();
             let mut resp = match resp {
@@ -786,6 +798,10 @@ mod tests {
                 ("0-11", "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
                 ("0-11", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
                 ("0-11", "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nabcd"),
+                ("4-11", "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                ("4-11", "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                ("4-11", "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                ("4-11", "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
                 ("4-11", "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nefghijkl"),
             ] {
                 let (mut socket, _) = upstream.accept().unwrap();
@@ -805,7 +821,7 @@ mod tests {
         let local = register_stream(upstream_url, 12, "audio/mp4".into(), "test".into()).unwrap();
         let response = Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(12))
             .build().unwrap()
             .get(local).send().unwrap().error_for_status().unwrap();
         assert_eq!(response.bytes().unwrap().as_ref(), b"abcdefghijkl");
