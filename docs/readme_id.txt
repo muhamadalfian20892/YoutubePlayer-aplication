@@ -1,197 +1,191 @@
 T U N E V I A
 =============
 
-Versi: 1.7.5
+Versi: 2.0.0
 Penulis: Muhammad Alfian (Technokers Lab)
 
 
 HALO DAN SELAMAT DATANG
 -----------------------
-Hai semuanya. Aku Muhammad Alfian, orang yang ngabisin terlalu banyak waktu luang buat ngoding proyek ini. Makasih banget udah download Tunevia. Aku pengen luangin waktu buat bener-bener ngejelasin program ini tuh apa, kenapa aku repot-repot bikin, dan gimana cara kerja semua hal di dalemnya.
+Hai semuanya. Aku Muhammad Alfian, orang yang ngabisin terlalu banyak waktu luang buat ngoding proyek ini. Makasih banget udah download Tunevia. Aku pengen luangin waktu buat bener-bener ngejelasin program ini tuh apa, kenapa aku bikin, dan gimana cara kerja semua fitur di dalemnya.
 
-Aku ini tunanetra, dan aku bergantung banget sama pembaca layar (screen reader) yang namanya NVDA buat pake komputer tiap hari. Awalnya aku bikin Tunevia karena aku mulai ngerasa sebel banget pake web browser biasa cuma buat dengerin YouTube. Browser tuh makan RAM gede banget, tab-nya suka ilang kalau kita buka banyak halaman sekaligus, dan jujur aja, tampilan web itu ibarat mimpi buruk buat pengguna pembaca layar kalau kita cuma pengen dengerin musik di latar belakang sambil kerja.
+Aku ini tunanetra, dan tiap hari aku bergantung banget sama pembaca layar (screen reader) NVDA buat pake komputer. Awalnya aku bikin Tunevia karena sebel banget pake web browser biasa cuma buat dengerin YouTube. Browser makan RAM gede banget, tab-nya gampang ilang kalau buka banyak halaman sekaligus, dan tampilan web itu bikin pusing pengguna pembaca layar kalau kita cuma pengen dengerin musik di latar belakang sambil kerja.
 
-Jadi, aku mutusin buat bikin program desktop khusus sendiri. Tujuannya simpel: bikin sesuatu yang nyambung langsung ke YouTube dan YouTube Music, loadingnya secepat kilat, muter audio tanpa perlu muat file video yang berat kecuali kalau emang diminta, dan 100 persen bisa diakses cuma modal keyboard doang.
+Jadi aku mutusin buat bikin program desktop sendiri. Tujuannya simpel: nyambung langsung ke YouTube dan YouTube Music, loading cepet, muter audio tanpa muat video berat kecuali kalau memang diminta, dan 100 persen nyaman dipakai cuma modal keyboard.
 
-File readme ini bakal panjang banget karena aku mau ngejelasin setiap jengkal dari program ini ke kalian. Nggak ada ringkasan singkat di sini. Aku pengen kalian tau persis tiap tombol fungsinya buat apa dan gimana sistemnya kerja di balik layar.
+File readme ini memang sengaja panjang karena aku pengen kalian tau persis fungsi tiap bagian dan gimana semuanya bekerja di balik layar.
 
 
 SEBELUM MULAI: PERSIAPAN (SETUP)
 --------------------------------
-Sebelum kita masuk ke bagian yang seru-seru, kalian harus mastiin programnya beneran bisa jalan. Tunevia ini dibangun pake bahasa Python, tapi dia butuh beberapa bantuan dari luar buat ngelakuin tugas-tugas beratnya.
+Tunevia 2.0.0 adalah aplikasi desktop Windows native yang berdiri sendiri, jadi kalian nggak perlu lagi instal Python atau runtime tambahan apa pun. Pemakaian RAM-nya biasanya cuma sekitar 20 sampai 38 MB aja waktu lagi muter lagu.
 
-Pertama, Tunevia pake VLC Media Player buat muter suaranya. VLC itu kokoh banget dan bisa nanganin hampir semua format audio yang ada. Kabar baiknya, kalian nggak perlu repot-repot nginstal VLC di komputer kalian! Aku udah nyediain file VLC yang dibutuhin langsung di dalem folder 'libs' di program ini. Jadi program ini bener-bener portabel dan siap jalan.
+Pertama, Tunevia memakai mesin VLC Media Player buat decode audio dan video. Kalian nggak perlu instal VLC di komputer karena file VLC yang dibutuhkan udah ada di dalem folder 'libs' tepat di sebelah Tunevia.exe.
 
-Kedua, kalau kalian ngejalanin ini dari source code mentahnya (bukan dari file executable yang udah jadi), kalian harus nginstal library Python-nya dulu. Buka command prompt atau terminal di dalem folder Tunevia terus ketik perintah: pip install -r requirements.txt. Ini bakal nginstal hal-hal kayak wxPython buat tampilannya dan python-vlc.
+Kedua, pemutaran audio YouTube biasa sekarang jalan lewat mesin streaming langsung bawaan Tunevia dengan chunked buffering lokal. Artinya kalian nggak perlu nunggu proses yt-dlp atau Node muter-muter dulu tiap kali mau puter lagu, jadi lagu biasanya udah mulai bunyi dalam waktu kurang dari satu detik.
 
-Terakhir, ada alat yang namanya yt-dlp. Ini adalah mesin ajaib yang dipake Tunevia buat ngobrol sama YouTube, nyari video, dan nge-download file. Masalahnya, YouTube itu terus-terusan ngubah kode website mereka, yang bikin alat semacam ini sering rusak. Gara-gara itu, kalian nggak perlu pusing nginstal yt-dlp sendiri. Tiap kali kalian buka Tunevia, dia bakal diem-diem ngecek internet buat nyari tau apa ada versi yt-dlp yang lebih baru, dan otomatis nge-downloadin buat kalian. Jadi kalau kalian ngerasa ada jeda dikit pas pertama kali buka aplikasi, nah itu dia lagi sibuk update.
+Ketiga, Tunevia tetap memakai yt-dlp (bersama ffmpeg.exe di folder 'libs') buat jendela Downloader dan sebagai cadangan otomatis kalau ada video tertentu yang butuh penanganan ekstra. Kalian nggak usah instal yt-dlp sendiri; Tunevia bakal otomatis mengunduh yt-dlp.exe saat dibutuhkan.
+
+Terakhir, kalau kalian pengen Tunevia jadi sepenuhnya portabel (misalnya disimpan di flashdisk atau satu folder khusus), bikin aja file kosong bernama 'portable.dat' atau 'portable.txt' di sebelah Tunevia.exe. Nanti semua pengaturan, riwayat, favorit, dan playlist disimpan di folder lokal 'data', bukan di '%APPDATA%\tunevia'.
 
 
 TAMPILAN UTAMA
 --------------
-Pas kalian buka Tunevia, kalian bakal liat tampilan Windows klasik. Aku nggak mau bikin sesuatu yang terlalu mencolok atau bikin bingung. Di bagian paling atas, ada deretan tab. Kalian bisa klik tab ini pake mouse, atau kalau kalian lebih suka pake keyboard, kalian bisa tahan tombol Control terus tekan angka 1 sampe 0 (`Ctrl + 1` sampe `Ctrl + 9`, dan `Ctrl + 0` buat tab ke-10) buat lompat antar tab secara instan.
+Waktu buka Tunevia, kalian bakal ketemu tampilan Windows klasik yang rapi dengan 9 tab di bagian atas. Kalian bisa klik tab pakai mouse, atau tahan Control lalu tekan angka 1 sampai 9 (`Ctrl + 1` sampai `Ctrl + 9`) buat lompat langsung antar tab.
 
-Yuk kita bahas satu-satu setiap tab dan apa aja yang bisa kalian lakuin di dalemnya.
+Pas pertama kali jalanin Tunevia, ada dialog Onboarding supaya kalian bisa milih preset awal (seperti Recommended Settings, Music Player, Music + Discovery, atau Power User) sekaligus milih apakah efek suara UI mau dinyalain atau dimatiin. Semua pilihan ini tetap bisa diubah kapan aja di tab Pengaturan.
+
+Yuk kita bahas satu per satu semua 9 tab yang ada.
 
 
 TAB 1: PENCARIAN YOUTUBE (Ctrl + 1)
 -----------------------------------
-Ini adalah titik awal kalian. Di bagian atas tab ini ada kotak teks yang gede. Ini adalah kolom pencarian kalian. Kalian bisa ngetik judul lagu, podcast, atau nama artis di sini. Tapi kalian juga bisa langsung paste link YouTube kalau kebetulan dikirimin temen. Kalian bahkan bisa paste link keseluruhan YouTube Playlist, dan aplikasinya bakal ngerti.
+Ini titik awal kalian. Di bagian atas ada kolom pencarian. Kalian bisa ketik judul lagu, podcast, atau nama artis, tempel link YouTube langsung, tempel link satu YouTube Playlist penuh buat muat seluruh isinya, atau ketik `@handle` channel buat jelajah video dari channel tersebut (lengkap dengan tombol Load More buat muat video lebih lama).
 
-Pas kalian tekan Enter, program bakal ngehubungin YouTube dan narik daftar hasilnya. Area di bawah kolom pencarian bakal penuh sama hasil ini. Aku udah ngedesain daftarnya biar gampang dibaca. Tiap baris bakal ngasih tau judul lengkap videonya, durasinya secara pasti, dan nama channel yang nge-upload.
+Tunevia juga menyimpan Search History supaya pencarian lama gampang dibuka lagi, dan kalian bisa nyalain Live Search Suggestions di Pengaturan kalau mau saran otomatis sambil ngetik.
 
-Kalau kalian klik kanan di item mana aja di daftar ini, bakal muncul menu dengan banyak pilihan:
-- Play Audio: Ini bakal langsung muat audio dari video itu ke player dan mulai muterin lagunya.
-- Add to Queue: Kalau kalian lagi dengerin lagu lain, opsi ini bakal masukin lagunya ke antrean buat diputer selanjutnya.
-- Download: Ini bakal ngirim videonya ke alat Downloader, yang bakal aku jelasin nanti.
-- Add to Favorites: Ini bakal nyimpen lagunya ke tab Favorit kalian biar nggak ilang.
-- View videos by this uploader: Ini shortcut yang asik banget. Kalau kalian nemu channel yang kalian suka, klik ini, dan Tunevia bakal otomatis nyari ulang khusus buat nampilin video dari channel itu aja.
-- Start Radio: Kalau kalian klik ini, Tunevia bakal muter lagunya, terus dia bakal otomatis nyari lagu-lagu yang mirip dan muterin terus tanpa henti. Berasa kayak punya stasiun radio pribadi.
-- Copy Link: Cuma buat nge-copy URL YouTube-nya ke clipboard kalian.
+Pas tekan Enter, daftar di bawah terisi hasil pencarian yang menampilkan judul lengkap, durasi, dan nama channel. Tekan Enter di item mana aja buat langsung memutar lagunya.
 
-Oh ya, aku juga bikin sistem cache di pencariannya. Kalau kalian nyari "Linkin Park", terus NYARI hal lain, terus nyari "Linkin Park" lagi di sesi yang sama, hasilnya bakal muncul seketika karena aplikasinya inget hasil pencarian sebelumnya.
+Tekan tombol Applications, `Shift + F10`, atau klik kanan di item mana aja buat buka menu konteks native:
+- Play Audio: Langsung memuat audio dan memutar lagu.
+- Add to Queue: Memasukkan lagu ke antrean Up-Next Queue.
+- Download with Downloader: Mengirim video ke jendela Downloader.
+- Add to Favorites: Menyimpan lagu ke tab Favorit.
+- Add to Local Playlist: Memasukkan lagu langsung ke salah satu playlist lokal kalian di dalam Favorit.
+- View videos by this uploader: Membuka daftar unggahan dari channel tersebut.
+- Start Radio: Memutar lagu lalu otomatis nyari lagu-lagu mirip buat diputar terus-terusan.
+- Copy Link: Menyalin URL YouTube ke clipboard.
+
+Hasil pencarian juga di-cache selama sesi berjalan, jadi kalau nyari kata yang sama lagi, hasilnya muncul seketika.
 
 
 TAB 2: DISCOVERY (Ctrl + 2)
 ---------------------------
-Kadang kalian cuma pengen tau apa yang lagi populer sekarang tanpa harus mikir mau nyari apa. Pas kalian buka tab ini, Tunevia bakal otomatis memuat dua daftar berdampingan: "Trending Songs (Global)" dan "New Releases", lengkap sama tombol Refresh di bagian atas buat muat ulang kapan aja.
+Kalau lagi bingung mau nyari apa, buka tab Discovery. Tunevia memuat dua daftar berdampingan: "Trending Songs (Global)" dan "New Releases", lengkap dengan tombol Refresh di atas.
 
-Cara kerjanya persis kayak daftar hasil pencarian. Kalian bisa klik ganda atau tekan Enter buat muter lagunya, atau klik kanan buat masukin ke antrean atau favorit.
+Tekan Enter buat muter lagunya, atau buka menu konteks pakai Applications, `Shift + F10`, atau klik kanan buat masukin ke antrean, favorit, playlist lokal, atau downloader.
 
 
 TAB 3: RADAR (Ctrl + 3)
 -----------------------
-Ini fitur yang aku banggain banget. Fitur ini dibikin buat ngebantu kalian nemuin musik baru murni berdasarkan apa yang sebenernya kalian suka, tanpa pake algoritma pelacakan yang ngeselin.
+Radar bantu kalian nemuin musik baru murni dari riwayat dengerin kalian sendiri di Tunevia, tanpa perlu login atau pelacakan akun.
 
-Di tab ini, ada satu tombol gede tulisannya "Scan". Pas kalian klik, program bakal ngeliat riwayat lagu yang baru-baru ini kalian puter di dalem Tunevia. Dia bakal ngambil beberapa lagu itu, nanya ke YouTube video apa aja yang berkaitan sama lagu-lagu itu, terus nyusun daftar yang panjang. Bagian paling pinternya adalah dia otomatis nyaring dan ngebuang lagu-lagu yang udah pernah kalian dengerin.
-
-Jadi, kalian bakal dapet daftar rekomendasi baru yang bener-bener disesuaikan sama mood kalian belakangan ini. Butuh waktu beberapa detik emang buat proses scan-nya karena dia harus nyilangin banyak data, tapi hasilnya bener-bener sepadan.
+Klik tombol "Scan", lalu Tunevia bakal memeriksa beberapa artis dan lagu dari riwayat putar terbaru kalian, mencari lagu terkait dari YouTube, dan otomatis menyaring lagu yang sudah pernah kalian putar.
 
 
 TAB 4: AUDIO PLAYER (Ctrl + 4)
 ------------------------------
-Ini adalah pusat buat pengalaman dengerin musik kalian.
-Di bagian paling atas tab ini, ada area teks status. Ini ngasih tau judul pasti dari apa yang lagi diputer, nama channelnya, dan jumlah view-nya.
+Ini pusat kontrol pemutaran kalian. Di bagian atas ada kotak status yang nampilin judul lagu yang sedang diputar, nama channel, dan info pemutaran.
 
-Di bawahnya, kalian punya dua slider horizontal. Yang panjang itu Seek Bar. Kalian bisa klik di mana aja di garis itu buat lompat ke tengah lagu. Yang lebih pendek itu kontrol Volume kalian. Kalau kalian pake keyboard, kalian bisa pake panah kiri dan kanan buat skip maju mundur di lagunya, dan panah atas bawah buat ngubah volume. Kalau kalian pengen tau sisa waktu lagunya, tekan aja huruf 'T' di keyboard, dan program bakal ngomongin waktunya keras-keras.
+Di bawahnya ada Seek Bar dan slider Volume, disusul tombol Play/Pause, Stop, Previous Track, dan Next Track.
 
-Di bawah slider ada tombol-tombol utama: Play/Pause, Stop, Previous Track (Lagu Sebelumnya), dan Next Track (Lagu Berikutnya).
+Waktu berada di tab Audio Player, pintasan satu tombol bikin kontrol keyboard kerasa ngebut:
+- Spasi: Play atau Pause.
+- Panah Kiri / Kanan: Mundur atau maju sesuai interval seek. Seek ini didukung sliding cache 2 MB, jadi lompat ke depan atau belakang kerasa langsung nyaut.
+- Panah Atas / Bawah: Naikin atau turunin volume.
+- Angka 0 sampai 9: Lompat langsung ke posisi 0% sampai 90% dari durasi lagu.
+- T: Membacakan waktu saat ini dan total durasi lewat NVDA.
+- I: Membacakan info stream lengkap seperti codec, bitrate, sample rate, dan efek audio yang aktif.
 
-Tapi di bawah tombol-tombol itu ada grid yang isinya alat-alat canggih:
-- Playback Speed: Slider yang bisa ngelambatin audio sampe kecepatan 0.25x atau dicepetin sampe dua kali lipat. Cocok banget buat dengerin podcast yang panjang.
-- Equalizer: Kalau kalian tekan Ctrl+E atau klik tombol ini, jendela baru bakal kebuka isinya audio equalizer 10-band. Kalian bisa ngatur bass, treble, dan nyimpen preset buatan sendiri. Ada slider Pre-amp (0 sampe 200 persen, dipetakan halus ke -12 dB sampe +12 dB; 100 persen adalah 0 dB normal).
-- Audio Track: Kadang video YouTube punya beberapa trek bahasa. Kalau ada, tombol ini bisa diklik biar kalian bisa milih mau dengerin bahasa yang mana.
-- Mode Lossless (Ctrl + Shift + L): Mengaktifkan stream bitrate puncak / Lossless di YouTube maupun file lokal (FLAC/WAV/AIFF/ALAC dll. lewat Ctrl + O) secara seamless tanpa jeda suara mati, sambil tetap menjaga Spatial Audio, Equalizer, dan seluruh efek DSP aktif secara real-time.
-- Toggle Shuffle (Ctrl + S) dan Repeat (Ctrl + R): Ngacak playlist atau gonta-ganti mode ulang (Off / Satu Lagu / Semua).
-- Mono Audio (Ctrl + M): Tombol buat maksa audio jadi satu saluran (mono). Ini berguna banget kalau kalian cuma pake earphone sebelah atau kalau videonya punya mixing stereo yang berantakan.
-- Spatial Audio: Tekan Ctrl+Shift+S buat menyalakan atau mematikan Spatial Audio secara cepat, atau tekan Ctrl+Shift+E buat membuka jendela pengaturannya. Kalian bisa memperlebar panggung suara dan memberi kesan ruang lewat lima preset (Subtle Air, Studio Wide, Concert Hall, 3D Headphones, Ultra Wide) atau mengatur slider Soundstage Width (100-250%), Room Size (0-100%), dan 3D Depth (0-100%) dengan pemrosesan float 32-bit yang jernih.
-- Efek DSP Tambahan: Atur Bass Boost (Ctrl + Shift + B), nyalakan Vocal Clarity (Ctrl + Shift + V), Night Listening Mode (Ctrl + Shift + N), serta Screen Reader Audio Ducking NVDA (Ctrl + Shift + D).
-- Utilitas Pemutaran: Atur A-B Loop (Ctrl + Shift + A), Sleep Timer (Ctrl + Shift + Z), antrean Up-Next Queue (Ctrl + Shift + Q), navigasi Chapter (Ctrl + H, Ctrl + [ / ]), atau tekan I buat mendengar info codec dan status stream lengkap.
-- Bookmarks: Kalau kalian tekan Ctrl+B pas lagi dengerin lagu, bakal muncul jendela buat kalian ngetik catatan kecil. Ini nyimpen cap waktu (timestamp) persis di detik itu. Nanti, kalian bisa buka bookmark kalian dan langsung lompat ke momen lucu di podcast atau solo gitar favorit kalian.
-
-Ada juga tombol yang namanya "Show Video". Secara default, Tunevia cuma muter audionya aja buat nghemat kuota internet dan memori komputer kalian. Tapi kalau kalian emang pengen nonton video musiknya, klik ini, dan jendela kecil yang simpel bakal muncul nampilin videonya.
+Di bawah tombol utama ada alat-alat audio dan pemutaran:
+- Playback Speed: Atur kecepatan putar mulai dari 0.25x sampai 2.0x.
+- Audio Output Device: Pilih perangkat speaker atau headphone Windows mana yang mau dipakai Tunevia buat mengeluarkan suara.
+- Equalizer (Ctrl + E): Membuka Equalizer 10-band bawaan yang berjalan real-time di 48 kHz. Kalian bisa pilih preset bawaan, simpan atau hapus preset sendiri, dan atur slider Pre-amp (0 sampai 200 persen, dipetakan ke -12 dB sampai +12 dB dengan 100 persen di 0 dB). Perubahan langsung terasa sekitar 40 sampai 60 ms tepat sebelum suara keluar tanpa perlu memutus lagu atau bikin waktu durasi lompat-lompat.
+- Audio Track: Kalau video YouTube punya beberapa trek bahasa (mendukung 13 bahasa atau lebih), tombol ini bisa dipakai buat ganti bahasa secara langsung. Kalian juga bisa mengatur Preferred Audio Language di Pengaturan (kosongkan kalau mau selalu muter bahasa asli videonya).
+- Mode Lossless (Ctrl + Shift + L): Mengaktifkan audio YouTube bitrate tinggi dan jalur Lossless Bit-Perfect bypass yang bersih kalau kalian mau suara mentah tanpa diproses efek.
+- Shuffle (Ctrl + S) dan Repeat (Ctrl + R): Acak urutan putar atau ganti mode ulang (Off, Repeat One, Repeat All).
+- Mono Audio (Ctrl + M): Menggabungkan stereo jadi satu saluran mono.
+- Spatial Audio (Ctrl + Shift + S buat toggle, Ctrl + Shift + E buat pengaturan): Memperlebar panggung suara dan memberi ruang secara real-time di 48 kHz pakai lima preset (Subtle Air, Studio Wide, Concert Hall, 3D Headphones, Ultra Wide) atau geser sendiri slider Width (100-250%), Room Size (0-100%), dan 3D Depth (0-100%).
+- Efek DSP Tambahan: Atur Bass Boost (Ctrl + Shift + B), nyalain Vocal Clarity (Ctrl + Shift + V), Night Listening Mode (Ctrl + Shift + N), dan Smart NVDA Audio Ducking (Ctrl + Shift + D) supaya volume musik pelan otomatis saat NVDA berbicara.
+- Utilitas Pemutaran: Atur A-B Loop (Ctrl + Shift + A), Sleep Timer dengan fade-out (Ctrl + Shift + Z), kelola antrean di Up-Next Queue Manager (Ctrl + Shift + Q), navigasi Chapter (Ctrl + H, Ctrl + [ / Ctrl + ]), atau buka Bookmarks Manager (Ctrl + B) buat nyimpen dan lompat balik ke momen penting dengan catatan.
+- Show Video: Bawaannya Tunevia cuma muter audio buat hemat kuota dan RAM. Klik Show Video kalau kalian pengen nonton videonya di jendela Video Player terpisah, lalu tutup jendelanya buat balik bersih ke mode audio saja.
 
 
 TAB 5: HISTORY (Ctrl + 5)
 -------------------------
-Tiap hal yang kalian puter di Tunevia bakal terekam di sini jadi kalian nggak bakal pernah kehilangan jejak lagu yang enak.
-Karena daftar ini bisa jadi panjang banget, aku naruh kolom pencarian tepat di bagian atas tab History. Kalian tinggal ketik satu kata, dan daftarnya langsung tersaring nyocokin apa yang kalian ketik. Kalian bisa klik kanan item di sini buat muter lagunya lagi. Ada juga tombol buat nge-export seluruh riwayat kalian jadi file playlist (kayak file .m3u) buat di-backup.
+Setiap lagu yang kalian putar tercatat di History. Di bagian atas ada kotak cari dan filter supaya kalian tinggal ketik sebagian judul atau nama channel dan daftarnya langsung menyempit. Tekan Enter buat muter ulang, tekan `Ctrl + C` atau pakai menu konteks buat salin link, atau ekspor riwayat jadi file playlist `.m3u` atau `.pls`.
 
 
 TAB 6: FAVORIT (Ctrl + 6)
 -------------------------
-Ini koleksi pribadi kalian. Tiap kali kalian klik kanan lagu di tab Search, Discovery, atau Radar terus milih "Add to Favorites", lagunya bakal masuk ke sini. Fungsinya sama persis kayak daftar-daftar yang lain.
+Tab Favorit sekarang memuat lagu favorit kalian sekaligus pengelolaan Local Playlists.
+
+Di dalam tab ini, kalian bisa bikin playlist lokal baru, mengganti namanya, menghapus playlist, mengatur ulang urutan lagu di dalamnya, menghapus item tertentu, atau memutar seluruh isi playlist sekaligus. Kalian juga bisa menambahkan lagu ke playlist lokal mana aja langsung dari menu konteks di tab Pencarian, Discovery, Radar, atau History.
 
 
 TAB 7: LIRIK (Ctrl + 7) - TOLONG BACA BAGIAN INI
 ------------------------------------------------
-Oke, aku harus ngebahas tab Lirik ini secara mendetail, karena aku harus jujur banget soal kelemahan sistem otomatisasinya saat ini.
+Tab Lirik berisi kotak teks read-only yang lebar buat baca lirik nyaman dengan NVDA (dan tombol Tab bisa langsung keluar dari kotak teks ini dengan rapi kapan saja). Di bagian bawah ada kotak pencarian manual yang memakai LRCLIB. Kalian bisa mencari lirik cukup dengan judul lagu saja tanpa wajib mengisi nama artis, walaupun mengisi artis tetap membantu kalau judul lagunya umum. Kalian juga bisa menyimpan lirik ke file teks.
 
-Tab ini sebagian besar isinya kotak teks GEDE tempat kalian bisa baca lirik. Di bagian bawah, ada tempat kalian bisa ngetik judul lagu dan artis secara manual, klik Search, dan aplikasinya bakal nyari liriknya dari Genius.com. Kalian juga bisa nge-save liriknya ke file teks di komputer kalian.
+Di Pengaturan, ada opsi "Auto-fetch lyrics". Kalau dinyalakan, Tunevia otomatis nyari lirik tiap kali lagu mulai diputar.
 
-Nah, di tab Settings, ada opsi yang namanya "Auto-fetch lyrics". Idenya adalah pas lagu mulai diputer, kalian nggak usah ngapa-ngapain. Tunevia bakal otomatis nyari liriknya dan masukin ke dalem kotak teks itu.
-
-Tapi ini letak masalahnya: sistem otomatisasinya itu buta dan jujur aja lumayan ngawur. Tunevia tuh sebenernya nggak tau apakah video YouTube yang lagi kalian puter itu beneran video musik atau cuma orang ngomong doang. Pas video mulai, aplikasinya cuma ngambil judul videonya, nyoba ngehapus kata-kata umum kayak "(Official Music Video)", dan ngelempar sisa teksnya ke API Genius buat dicari.
-
-Kalau kalian lagi dengerin "Coldplay - Numb", fitur ini jalan sempurna. Tapi coba bayangin kalian lagi dengerin video esai 45 menit soal sejarah Romawi, atau tutorial cara benerin wastafel bocor. Tunevia nggak peduli. Dia bakal ngambil judul "Cara benerin wastafel bocor", ngirim itu ke Genius, dan nyari liriknya secara buta. Karena database Genius itu gede banget, kadang dia nemuin kecocokan sama lagu rap indie antah berantah yang kebetulan punya kata "wastafel" di judulnya. Tiba-tiba, kalian lagi nyoba dengerin tutorial ledeng, tapi tab liriknya malah penuh sama lirik lagu aneh yang sama sekali nggak nyambung.
-
-Dan yang bikin sebel, dia bakal terus-terusan nyari. Tiap kali video baru diputer, dia nyari lagi. Dia nggak peduli itu lagu, vlog, atau berita. Kalau kalian pake Tunevia buat dengerin campuran antara musik dan video orang ngomong, fitur ini bakal bikin kesel banget dengan cepet. Udah buang-buang kuota internet, nampilin teks ngawur pula.
-
-Saran jujur dari aku? Kalau kalian lebih sering dengerin podcast atau video YouTube acak, mending MATIIN aja pengaturan Auto-fetch ini. Biarin aja mati. Pas kalian bener-bener lagi muter lagu dan pengen nyanyi, tinggal buka tab Lirik dan pake kotak pencarian manual di bawah. Caranya jauh lebih nggak bikin emosi. Mungkin ke depannya aku bakal coba bikin sistemnya lebih pinter buat deteksi ini beneran musik atau bukan, tapi buat sekarang, ya begitulah adanya.
+Cuma perlu diingat, sistem otomatis ini belum tentu selalu tahu apakah video YouTube yang lagi diputar itu beneran lagu atau cuma orang ngobrol. Kalau kalian sering dengerin podcast, tutorial, atau video esai, Tunevia bakal tetap mencoba mencari judul video itu. Saran jujur dariku: kalau kalian lebih sering dengerin video non-musik, biarkan Auto-fetch MATI dan pakai kotak pencarian manual pas lagi pengen baca lirik lagu.
 
 
-TAB 8: STATS (Ctrl + 8)
-------------------------
-Ini panel kecil yang asik. Dia nyatet kebiasaan dengerin musik kalian seiring waktu. Dia bakal nampilin daftar artis teratas kalian dan lagu yang paling sering kalian putar, serta total durasi mendengarkan musik dan video yang beneran tercatat.
-
-
-TAB 9: PENGATURAN (Ctrl + 9)
+TAB 8: PENGATURAN (Ctrl + 8)
 ----------------------------
-Ini PENGATURAN yang dikelompokkan rapi di sidebar (Feature Manager, Search Settings, Playback Settings, Appearance & Behavior, Accessibility, Authentication, Customization, dan Tab Management):
-
-- Feature Manager & Preset: Nyalain atau matiin fitur serta tab opsional kapan aja, atau pilih preset (Recommended, Music Player, Music + Discovery, Power User).
-- Aksesibilitas & Umum: Ganti bahasa aplikasi, Always on Top, Minimize to System Tray, pantau link Clipboard, dan atur tingkat pengumuman NVDA (Off, Quiet, Default, Verbose).
-- Pencarian, Pemutaran & Downloader: Pilih mode pencarian (YouTube / YouTube Music), interval seek, SponsorBlock, Audio Normalization, bahasa trek audio pilihan, autentikasi cookies.txt, batas ambil komentar (Comment Fetch Limit), serta urutan dan visibilitas tab.
-
-
-TAB 10: BANTUAN (Ctrl + 0)
---------------------------
-Ini cuma penampil teks bawaan yang ngedata semua pintasan keyboard (shortcut) dan ngasih pengingat singkat soal cara kerja fitur-fiturnya.
+Pengaturan dikelompokkan rapi di sidebar sebelah kiri supaya gampang dicari:
+- Feature Manager dan Preset Onboarding: Nyalain atau matiin fitur serta tab opsional kapan aja, atau terapkan ulang preset.
+- Tab Management: Atur tab mana saja yang tampil dan ubah urutannya sesuai selera.
+- Per-Event Sound Settings: Atur volume efek suara utama serta nyalain, matiin, atau atur volume masing-masing dari ke-12 suara antarmuka.
+- Aksesibilitas dan Umum: Ganti bahasa Inggris atau Indonesia, atur tingkat pengumuman NVDA (Off, Quiet, Default, Verbose), pilih tema Terang atau Gelap, nyalain Always on Top, Minimize to System Tray, atau pantau link Clipboard.
+- Pencarian, Pemutaran, dan Downloader: Pilih mode pencarian (YouTube atau YouTube Music), nyalain Live Search Suggestions, atur interval seek, aktifkan SponsorBlock otomatis, Audio Normalization, bahasa trek audio pilihan, muat file `cookies.txt` buat video yang dibatasi usia, serta atur batas ambil komentar (Comment Fetch Limit).
 
 
-JENDELA DOWNLOADER
-------------------
-Tunevia itu bukan cuma player; dia punya mesin download yang kuat di dalemnya. Kalian bisa buka jendela Downloader lewat tombol Downloader di tab Pencarian YouTube, menu konteks item ("Download with Downloader"), menu bar, atau Command Palette (Ctrl + K -> Downloader).
+TAB 9: BANTUAN (Ctrl + 9)
+-------------------------
+Penampil panduan pengguna dan daftar pintasan keyboard langsung di dalam aplikasi, dilengkapi menu buat buka Readme lengkap, baca Changelog, cek pembaruan lewat installer Update bawaan, serta info Tentang Aplikasi.
 
-Bagian paling mantap dari downloader ini adalah dia nanganin antrean (queue) dan batch. Kalian bisa nambahin URL satu per satu atau klik Add Links buat paste maupun impor banyak URL sekaligus dari file `.txt`.
 
-Kalian bisa milih format Audio Only (MP3/M4A/Opus/WAV/FLAC) atau Video beserta resolusinya, ngatur folder tujuan, pause/resume antrean, atau klik Cancel Download kapan aja kalau mau batalin download yang lagi jalan.
+JENDELA DOWNLOADER (Ctrl + D)
+-----------------------------
+Buka Downloader lewat `Ctrl + D`, tombol Downloader di tab Pencarian YouTube, menu konteks lagu ("Download with Downloader"), menu bar, atau Command Palette.
+
+Downloader mendukung antrean dan unduhan massal (batch). Tambah URL satu per satu atau klik Add Links buat paste banyak link sekaligus maupun impor dari file `.txt`. Pilih Audio Only (MP3, M4A, Opus, WAV, atau FLAC) atau Video sesuai resolusi yang diinginkan, pilih folder tujuan, klik Open Folder buat langsung buka folder hasil unduhan, jeda atau lanjutkan antrean, atau klik Cancel Download kapan aja kalau mau batalin unduhan yang sedang jalan.
 
 
 COMMAND PALETTE (Ctrl + K)
 --------------------------
-Kalau kalian suka kerja cepet dan males ngelepas tangan dari keyboard buat megang mouse, kalian bakal suka banget sama fitur ini. Tekan Ctrl+K di mana aja di dalem program. Kotak pencarian kecil bakal muncul di tengah layar.
-
-Ini adalah kolom pencarian buat ngetik perintah (aksi). Alih-alih ngobrak-ngabrik pengaturan buat nyari tombol dark mode, kalian tinggal tekan Ctrl+K, ketik kata "dark", dan tekan enter. Aplikasinya langsung berubah jadi dark mode. Kalian bisa ngetik "shuffle" buat nyalain mode acak, "down" buat buka downloader, atau "clear" buat ngehapus cache pencarian kalian. Fitur ini bener-bener ngebut banget kalau kalian udah terbiasa.
+Tekan `Ctrl + K` di mana aja di dalam Tunevia buat membuka daftar aksi yang bisa dicari. Ketik "dark" buat ganti tema, "shuffle" buat acak lagu, "sound" buat Sound Settings, "queue" buat Up-Next Queue, "down" buat Downloader, atau "update" buat cek pembaruan, lalu tekan Enter.
 
 
 GLOBAL HOTKEYS (PINTASAN GLOBAL)
 --------------------------------
-Kadang kalian lagi ngetik dokumen atau main game, terus ada lagu yang kelewat kenceng, atau kalian cuma pengen nge-skip lagunya. Kalian harusnya nggak perlu alt-tab keluar dari game kalian cuma buat ganti lagu.
-
-Gara-gara itu, Tunevia mendaftarkan Global Hotkeys ke sistem Windows. Artinya, kalian bisa ngontrol musiknya dari mana aja di komputer kalian, asalkan Tunevia lagi jalan di latar belakang.
-- Alt + Shift + P: Buat Play atau Pause musiknya.
-- Alt + Shift + N: Skip ke lagu Berikutnya (Next).
-- Alt + Shift + B: Balik ke lagu Sebelumnya (Previous).
+Kontrol Tunevia dari mana aja di Windows saat aplikasi jalan di latar belakang:
+- Alt + Shift + P: Play atau Pause.
+- Alt + Shift + N: Lagu berikutnya (Next).
+- Alt + Shift + B: Lagu sebelumnya (Previous).
 - Alt + Shift + W: Menampilkan atau menyembunyikan jendela Tunevia.
-- Alt + Shift + Panah Atas: Naikin volume.
-- Alt + Shift + Panah Bawah: Nurunin volume.
-- Alt + Shift + Panah Kiri/Kanan: Mundurin atau majuin lagu yang lagi diputer.
+- Alt + Shift + Panah Atas / Bawah: Naikin atau turunin volume.
+- Alt + Shift + Panah Kiri / Kanan: Mundur atau maju di lagu yang sedang diputar.
+
+Pintasan ini juga bisa diubah sendiri di Pengaturan.
+
+
+SYSTEM TRAY
+-----------
+Kalau Minimize to System Tray aktif, Tunevia duduk rapi di area notifikasi Windows. Klik kanan ikon tray buat buka menu cepat: buka lagi jendela, Play/Pause, lompat ke Next atau Previous, atau keluar dari Tunevia.
 
 
 PENAMPIL KOMENTAR VIDEO
 -----------------------
-Kadang bagian paling seru dari video YouTube itu ya baca komentarnya sambil dengerin audionya. Aku nambahin fitur buat ini. Pas lagu lagi diputer di tab Audio Player, kalian bisa buka jendela khusus buat liat komentar. Fitur ini ngebuang semua grafis website yang berat dan cuma ngasih kalian daftar teks bersih isinya omongan orang-orang, jumlahnya disesuaikan sama limit yang kalian atur di settings tadi.
+Waktu video lagi diputar, kalian bisa buka jendela Komentar Video buat baca komentar dalam bentuk daftar teks bersih tanpa grafis website yang berat. Tekan Enter di komentar mana aja buat baca atau salin teks lengkapnya.
 
 
-CATATAN SOAL BUG DAN KELAKUAN ANEH
-----------------------------------
-Aku ngebangun aplikasi ini di waktu luangku, jadi ya nggak sempurna-sempurna amat. Ada beberapa hal yang harus kalian tau.
-
-Kadang kalian nyoba muter video terus videonya nge-skip atau ada tulisan gagal (failed). 90 persen kasus kayak gini kejadian karena videonya dibatasi usia (Age-Restricted) sama YouTube. YouTube ngeharusin kalian login ke akun buat buktiin umur kalian buat nonton video semacam itu. Karena Tunevia nggak punya layar login, YouTube ngeblokir aplikasinya buat baca file videonya. Sebenernya ada jalan pintas buat ngakalin ini pake file "cookies.txt" dari browser kalian, yang bisa dimasukin lewat tab Settings, tapi prosesnya agak teknis.
-
-Terus, inget kan sama omonganku soal tab Lirik tadi. Kalau dia mulai ngasih hasil yang gila dan nggak nyambung, langsung aja matiin fitur auto-fetch-nya.
+CATATAN SOAL BUG DAN VIDEO BATASAN USIA
+---------------------------------------
+Aku bikin Tunevia di waktu luang, jadi kalau ada video YouTube yang gagal diputar atau ke-skip, sebagian besar penyebabnya karena video itu dibatasi usia (Age-Restricted) atau butuh login. Karena Tunevia tidak punya layar login YouTube, YouTube memblokir akses tanpa akun untuk video seperti itu. Kalian bisa mengakalinya dengan mengekspor file `cookies.txt` dari browser lalu memilihnya di tab Pengaturan.
 
 
 KONTAK DAN OPEN SOURCE
 ----------------------
-Tunevia ini sepenuhnya open source (sumber terbuka). Aku nggak nyari duit dari sini; aku cuma pengen bikin alat yang bikin dengerin musik jadi lebih gampang buat semua orang, terutama buat temen-temen kayak aku yang butuh screen reader buat navigasi PC mereka. Kalau kalian ngerti cara ngoding pake Python dan pengen liat gimana aku bikin integrasi VLC atau nyambungin mesin suara NVDA-nya, silakan aja liat kodenya. Kalian bebas ngemodifikasi, ngeberesin kesalahan-kesalahanku, atau nambahin fitur buatan kalian sendiri.
+Tunevia sepenuhnya open source. Aku bikin aplikasi ini supaya dengerin YouTube jadi cepat, ringan, dan benar-benar nyaman buat semua orang, terutama temen-temen tunanetra dan low-vision yang mengandalkan NVDA serta keyboard. Kalau kalian bisa ngoding dan pengen ngulik cara kerja mesin audio, streaming YouTube, atau integrasi NVDA-nya, semua kodenya terbuka buat dilihat, diubah, dan dikembangkan bareng.
 
-Kalau kalian nemu bug yang bikin programnya rusak, atau kalau kalian punya ide fitur yang keren banget yang belum kepikiran sama aku, tolong banget hubungi aku. Aku selalu berusaha bikin aplikasi ini jadi lebih baik.
+Kalau nemu bug atau punya ide fitur baru, langsung aja hubungi aku:
 
-Kalian bisa email aku di: hafiyanajah@gmail.com
-Atau kalian bisa nemuin aku di GitHub di: muhamadalfian20892
+Email: hafiyanajah@gmail.com
+GitHub: muhamadalfian20892
 
-Makasih banyak udah mau nyobain Tunevia. Aku harap kalian bisa nikmatin dengerin musik pake aplikasi ini sama kayak aku nikmatin proses bikinnya.
+Makasih banyak udah nyobain Tunevia. Semoga kalian betah dengerin musik pakai aplikasi ini sama kayak aku menikmati proses bikinnya.
 
 - Muhammad Alfian (Technokers Lab)

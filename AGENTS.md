@@ -1,6 +1,6 @@
 # Tunevia agent guide
 
-This guide explains how the native Windows codebase in `rust/` is structured, which invariants must stay intact, and how to build or verify changes safely.
+This guide explains how the native Windows codebase in the repository root is structured (with the archived Python v1.x codebase kept in `legacy/`), which invariants must stay intact, and how to build or verify changes safely.
 
 ## Project layout
 
@@ -57,13 +57,13 @@ When distributing `Tunevia.exe`, place these siblings next to the executable (or
 Run unit tests:
 
 ```powershell
-cargo test --manifest-path rust/Cargo.toml
+cargo test
 ```
 
 Build the Windows release binary:
 
 ```powershell
-cargo build --release --manifest-path rust/Cargo.toml
+cargo build --release
 ```
 
 GitHub Actions compiles and tests on `windows-latest` via `.github/workflows/rust-build.yml` and uploads `Tunevia.exe` as a workflow artifact.

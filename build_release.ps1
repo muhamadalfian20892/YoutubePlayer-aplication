@@ -3,15 +3,15 @@
     Stages and packages Tunevia Windows release artifacts (.zip, Inno Setup .exe, and .sha256 files).
 .DESCRIPTION
     Windows PowerShell 5.1 compatible release packaging script for Tunevia.
-    Produces four release artifacts inside rust\dist\:
+    Produces four release artifacts inside dist\:
       - Tunevia-v<Version>-Windows.zip
       - Tunevia-v<Version>-Windows.zip.sha256
       - Tunevia-v<Version>-Setup.exe
       - Tunevia-v<Version>-Setup.exe.sha256
 .PARAMETER Version
-    Release version string (e.g. "2.0.0"). Defaults to the version in rust\Cargo.toml.
+    Release version string (e.g. "2.0.0"). Defaults to the version in Cargo.toml.
 .PARAMETER ExePath
-    Optional explicit path to Tunevia.exe. Defaults to rust\Tunevia.exe, then rust\dist\Tunevia.exe.
+    Optional explicit path to Tunevia.exe. Defaults to Tunevia.exe, then dist\Tunevia.exe.
 .PARAMETER SkipInstaller
     Skip compiling the Inno Setup installer (produces only the portable/auto-updater ZIP and its SHA-256).
 #>
@@ -163,7 +163,7 @@ $changelogDir = Join-Path $RustRoot "changelog"
 
 $missing = New-Object System.Collections.Generic.List[string]
 if ($null -eq $resolvedExe) {
-    $missing.Add("rust\Tunevia.exe (or rust\dist\Tunevia.exe)")
+    $missing.Add("Tunevia.exe (or dist\Tunevia.exe)")
 }
 
 $requiredLibFiles = @(
@@ -175,27 +175,27 @@ $requiredLibFiles = @(
 foreach ($libFile in $requiredLibFiles) {
     $full = Join-Path $libsDir $libFile
     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
-        $missing.Add("rust\libs\$libFile")
+        $missing.Add("libs\$libFile")
     }
 }
 
 if (-not (Test-Path -LiteralPath $pluginsDir -PathType Container)) {
-    $missing.Add("rust\libs\plugins\")
+    $missing.Add("libs\plugins\")
 } else {
     $pluginCount = (Get-ChildItem -LiteralPath $pluginsDir -Recurse -File | Measure-Object).Count
     if ($pluginCount -eq 0) {
-        $missing.Add("rust\libs\plugins\ (directory is empty)")
+        $missing.Add("libs\plugins\ (directory is empty)")
     }
 }
 
 if (-not (Test-Path -LiteralPath $idMoPath -PathType Leaf)) {
-    $missing.Add("rust\locales\id\LC_MESSAGES\messages.mo")
+    $missing.Add("locales\id\LC_MESSAGES\messages.mo")
 }
 
 foreach ($dirCheck in @(
-    @{ Path = $soundDir; Label = "rust\sound\" },
-    @{ Path = $docsDir; Label = "rust\docs\" },
-    @{ Path = $changelogDir; Label = "rust\changelog\" }
+    @{ Path = $soundDir; Label = "sound\" },
+    @{ Path = $docsDir; Label = "docs\" },
+    @{ Path = $changelogDir; Label = "changelog\" }
 )) {
     if (-not (Test-Path -LiteralPath $dirCheck.Path -PathType Container)) {
         $missing.Add($dirCheck.Label)
@@ -208,7 +208,7 @@ foreach ($dirCheck in @(
 }
 
 if (-not $SkipInstaller -and -not (Test-Path -LiteralPath $IssPath -PathType Leaf)) {
-    $missing.Add("rust\installer\Tunevia.iss")
+    $missing.Add("installer\Tunevia.iss")
 }
 
 if ($missing.Count -gt 0) {
@@ -218,7 +218,7 @@ if ($missing.Count -gt 0) {
 
 Write-Host "Using binary: $resolvedExe"
 
-# 3. Stage a clean runtime bundle under rust\dist\release_stage\Tunevia\
+# 3. Stage a clean runtime bundle under dist\release_stage\Tunevia\
 if (-not (Test-Path -LiteralPath $DistDir)) {
     New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 }

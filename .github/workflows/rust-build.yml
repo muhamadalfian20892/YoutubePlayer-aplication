@@ -1,23 +1,28 @@
-name: Build Tunevia Rust (Windows)
+name: Build Tunevia (Windows)
 
 on:
   push:
-    branches: [rust-migration, main]
+    branches: [main, rust-migration]
     paths:
-      - "rust/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "tunevia.manifest"
+      - "src/**"
       - ".github/workflows/rust-build.yml"
   pull_request:
     paths:
-      - "rust/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "tunevia.manifest"
+      - "src/**"
       - ".github/workflows/rust-build.yml"
   workflow_dispatch:
 
 jobs:
   build-windows:
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,8 +34,6 @@ jobs:
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
 
       - name: Run unit tests
         run: cargo test --verbose
@@ -39,7 +42,7 @@ jobs:
         run: cargo build --release --target x86_64-pc-windows-msvc
 
       # Full release bundles (ZIP + Inno Setup installer) are packaged locally via
-      # rust/build_release.ps1 (see rust/RELEASE.md) because rust/libs/ is gitignored.
+      # build_release.ps1 (see RELEASE.md) because libs/ binaries are gitignored.
       - name: Stage release artifact
         shell: pwsh
         run: |
@@ -54,6 +57,6 @@ jobs:
         with:
           name: Tunevia-Rust-Windows-x64
           path: |
-            rust/artifact/Tunevia.exe
-            rust/artifact/Tunevia.exe.sha256
+            artifact/Tunevia.exe
+            artifact/Tunevia.exe.sha256
           retention-days: 30

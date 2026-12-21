@@ -4,7 +4,7 @@ This guide covers how Tunevia 2.0.0 release packages are built, how upgrades fro
 
 ## Release artifacts
 
-Each public release includes four files generated in `rust\dist\`:
+Each public release includes four files generated in `dist\`:
 
 - `Tunevia-v2.0.0-Setup.exe`: Inno Setup 6 installer for new installations and manual upgrades.
 - `Tunevia-v2.0.0-Setup.exe.sha256`: SHA-256 checksum for the installer.
@@ -31,10 +31,10 @@ When Tunevia 2.0.0 starts after an in-app upgrade from 1.7.5, it detects and rem
 
 Make sure the following items are present on the Windows build machine before packaging:
 
-1. A release build of `Tunevia.exe` placed at `rust\Tunevia.exe` or `rust\dist\Tunevia.exe`. Build it locally with `cargo build --release --manifest-path rust\Cargo.toml` or download the `Tunevia-Rust-Windows-x64` artifact from `.github/workflows/rust-build.yml`.
-2. Runtime libraries in `rust\libs\`: `libvlc.dll`, `libvlccore.dll`, `nvdaControllerClient64.dll`, `ffmpeg.exe`, and `rust\libs\plugins\`.
-3. Compiled translation catalog at `rust\locales\id\LC_MESSAGES\messages.mo`.
-4. Application assets in `rust\sound\`, `rust\docs\`, and `rust\changelog\`.
+1. A release build of `Tunevia.exe` placed at `Tunevia.exe` or `dist\Tunevia.exe`. Build it locally with `cargo build --release` or download the `Tunevia-Rust-Windows-x64` artifact from `.github/workflows/rust-build.yml`.
+2. Runtime libraries in `libs\`: `libvlc.dll`, `libvlccore.dll`, `nvdaControllerClient64.dll`, `ffmpeg.exe`, and `libs\plugins\`.
+3. Compiled translation catalog at `locales\id\LC_MESSAGES\messages.mo`.
+4. Application assets in `sound\`, `docs\`, and `changelog\`.
 5. Inno Setup 6 installed at `C:\Program Files (x86)\Inno Setup 6\ISCC.exe` (or `iscc` available on `PATH`).
 6. GitHub CLI (`gh`) authenticated with release permissions for publishing.
 
@@ -43,29 +43,29 @@ Make sure the following items are present on the Windows build machine before pa
 Run the packager from the repository root in Windows PowerShell:
 
 ```powershell
-.\rust\build_release.ps1
+.\build_release.ps1
 ```
 
-By default the script reads the version from `rust\Cargo.toml`. You can override the version or point to a specific binary if needed:
+By default the script reads the version from `Cargo.toml`. You can override the version or point to a specific binary if needed:
 
 ```powershell
-.\rust\build_release.ps1 -Version "2.0.0" -ExePath ".\rust\dist\Tunevia.exe"
+.\build_release.ps1 -Version "2.0.0" -ExePath ".\dist\Tunevia.exe"
 ```
 
-The script validates all required runtime files, stages a clean copy under `rust\dist\release_stage\Tunevia\` (excluding `libs\bass\`, `.po` source files, logs, settings, cookies, and `data\`), builds `Tunevia-v2.0.0-Windows.zip`, compiles `Tunevia-v2.0.0-Setup.exe`, generates both `.sha256` files, and prints a summary table with sizes and hashes.
+The script validates all required runtime files, stages a clean copy under `dist\release_stage\Tunevia\` (excluding `libs\bass\`, `.po` source files, logs, settings, cookies, and `data\`), builds `Tunevia-v2.0.0-Windows.zip`, compiles `Tunevia-v2.0.0-Setup.exe`, generates both `.sha256` files, and prints a summary table with sizes and hashes.
 
 ## Publishing to GitHub Releases
 
-After verifying the four artifacts in `rust\dist\`, publish the release with `gh`:
+After verifying the four artifacts in `dist\`, publish the release with `gh` (using the current version's section from `docs\changelog_en.txt` as release notes):
 
 ```powershell
 gh release create v2.0.0 `
-  .\rust\dist\Tunevia-v2.0.0-Setup.exe `
-  .\rust\dist\Tunevia-v2.0.0-Setup.exe.sha256 `
-  .\rust\dist\Tunevia-v2.0.0-Windows.zip `
-  .\rust\dist\Tunevia-v2.0.0-Windows.zip.sha256 `
+  .\dist\Tunevia-v2.0.0-Setup.exe `
+  .\dist\Tunevia-v2.0.0-Setup.exe.sha256 `
+  .\dist\Tunevia-v2.0.0-Windows.zip `
+  .\dist\Tunevia-v2.0.0-Windows.zip.sha256 `
   --title "Tunevia v2.0.0" `
-  --notes-file .\rust\docs\changelog_en.txt
+  --notes-file .\release_notes_v2.0.0.txt
 ```
 
 Attach all four files in the same release. Leaving out the `.zip` asset forces existing 1.7.5 users onto the manual installer instead of the in-app swapper, and leaving out `.sha256` files disables checksum verification during download.
@@ -75,10 +75,10 @@ Attach all four files in the same release. Leaving out the `.zip` asset forces e
 Before publishing a tag, run these quick checks on the generated files:
 
 ```powershell
-Get-Content .\rust\dist\Tunevia-v2.0.0-Windows.zip.sha256
-Get-Content .\rust\dist\Tunevia-v2.0.0-Setup.exe.sha256
-(Get-FileHash .\rust\dist\Tunevia-v2.0.0-Windows.zip -Algorithm SHA256).Hash.ToLower()
-(Get-FileHash .\rust\dist\Tunevia-v2.0.0-Setup.exe -Algorithm SHA256).Hash.ToLower()
+Get-Content .\dist\Tunevia-v2.0.0-Windows.zip.sha256
+Get-Content .\dist\Tunevia-v2.0.0-Setup.exe.sha256
+(Get-FileHash .\dist\Tunevia-v2.0.0-Windows.zip -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\dist\Tunevia-v2.0.0-Setup.exe -Algorithm SHA256).Hash.ToLower()
 ```
 
 Confirm that a silent install to a temporary folder succeeds and exits with code 0, that `Tunevia.exe` launches cleanly from the installed path, and that `unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART` removes the installation cleanly.
