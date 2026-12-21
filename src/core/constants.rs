@@ -3,7 +3,7 @@ pub const APP_AUTHOR: &str = "Technokers Lab";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const UPDATE_RELEASE_API_URL: &str =
-    "https://api.github.com/repos/muhamadalfian20892/YoutubePlayer-aplication/releases/latest";
+    "http://127.0.0.1:48797/releases/latest";
 pub const UPDATE_RELEASES_PAGE_URL: &str =
     "https://github.com/muhamadalfian20892/YoutubePlayer-aplication/releases/latest";
 
