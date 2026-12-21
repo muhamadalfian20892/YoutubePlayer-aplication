@@ -478,7 +478,7 @@ fn probe_client() -> Option<&'static Client> {
 
 /// Checks that an HTTP(S) fallback stream URL is reachable using a bounded 16 KiB probe
 /// (never open-ended `Range: bytes=0-` which triggers YouTube GVS throttling).
-fn probe_stream_url(url: &str) -> bool {
+fn probe_stream_url(url: &str, user_agent: &str) -> bool {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return true;
     }
@@ -490,6 +490,7 @@ fn probe_stream_url(url: &str) -> bool {
     } else {
         client.get(url).header("Range", "bytes=0-16383")
     };
+    let req = if user_agent.is_empty() { req } else { req.header("User-Agent", user_agent) };
     match req.send() {
         Ok(resp) => {
             let code = resp.status().as_u16();
@@ -507,6 +508,9 @@ fn has_audio_codec(fmt: &Value) -> bool {
 }
 
 fn parse_resolved_stream(val: &Value, video_mode: bool) -> Result<ResolvedStream, String> {
+    if video_mode && val.get("vcodec").and_then(Value::as_str) == Some("none") {
+        return Err("The resolved stream does not contain video".to_string());
+    }
     let stream_url = val
         .get("url")
         .and_then(|v| v.as_str())
@@ -573,7 +577,10 @@ fn parse_resolved_stream(val: &Value, video_mode: bool) -> Result<ResolvedStream
         fetched_at: Instant::now(),
         audio_tracks: Vec::new(),
         active_audio_track_id: String::new(),
-        user_agent: String::new(),
+        user_agent: val.pointer("/http_headers/User-Agent")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -660,7 +667,31 @@ fn run_yt_dlp_resolve(
 
     let val: Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("Failed to parse yt-dlp metadata: {}", e))?;
-    parse_resolved_stream(&val, video_mode)
+    let mut resolved = parse_resolved_stream(&val, video_mode)?;
+    if !probe_stream_url(&resolved.stream_url, &resolved.user_agent) {
+        return Err("Stream URL rejected HTTP playback".to_string());
+    }
+    if video_mode {
+        let size = val.get("filesize").and_then(Value::as_u64).or_else(|| {
+            reqwest::Url::parse(&resolved.stream_url).ok()?
+                .query_pairs().find(|(key, _)| key == "clen")?.1.parse().ok()
+        });
+        if stream_proxy::is_proxyable_youtube_stream(&resolved.stream_url, size) {
+            if let Ok(local_url) = stream_proxy::register_stream(
+                resolved.stream_url.clone(),
+                size.unwrap_or(0),
+                if val.get("ext").and_then(Value::as_str) == Some("webm") {
+                    "video/webm".to_string()
+                } else {
+                    "video/mp4".to_string()
+                },
+                resolved.user_agent.clone(),
+            ) {
+                resolved.stream_url = local_url;
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 fn get_cached_stream(cache_key: &str) -> Option<ResolvedStream> {
@@ -863,7 +894,7 @@ pub fn resolve_stream_with_lang(
 
         let exe = ensure_or_update_yt_dlp(false)?;
         let fmt = if video_mode {
-            "best[ext=mp4]/best"
+            "best[ext=mp4][height<=360]/best[height<=360]/best[ext=mp4]/best"
         } else if prefer_high_bitrate {
             "bestaudio[abr>=128]/bestaudio/best"
         } else {
@@ -889,11 +920,8 @@ pub fn resolve_stream_with_lang(
                 attempt.include_remote_components,
             ) {
                 Ok(resolved) => {
-                    if probe_stream_url(&resolved.stream_url) {
-                        cache_resolved(cache_key.clone(), &resolved);
-                        return Ok(resolved);
-                    }
-                    last_err = Some("Stream URL rejected HTTP playback (403 Forbidden)".to_string());
+                    cache_resolved(cache_key.clone(), &resolved);
+                    return Ok(resolved);
                 }
                 Err(e) => {
                     last_err = Some(e);
@@ -907,10 +935,8 @@ pub fn resolve_stream_with_lang(
                 if let Ok(resolved) =
                     run_yt_dlp_resolve(&fresh_exe, url, fmt, cookies, None, video_mode, true, true)
                 {
-                    if probe_stream_url(&resolved.stream_url) {
-                        cache_resolved(cache_key.clone(), &resolved);
-                        return Ok(resolved);
-                    }
+                    cache_resolved(cache_key.clone(), &resolved);
+                    return Ok(resolved);
                 }
             }
         }
@@ -1227,6 +1253,18 @@ mod tests {
 
         let video = parse_resolved_stream(&val, true).expect("should parse video");
         assert_eq!(video.stream_url, "https://example.invalid/video.mp4");
+    }
+
+    #[test]
+    fn video_fallback_rejects_audio_only_and_preserves_user_agent() {
+        let audio = json!({"url": "https://example.invalid/audio.m4a", "vcodec": "none"});
+        assert!(parse_resolved_stream(&audio, true).is_err());
+        let video = json!({
+            "url": "https://example.invalid/video.mp4",
+            "vcodec": "avc1",
+            "http_headers": {"User-Agent": "Fixture Browser"}
+        });
+        assert_eq!(parse_resolved_stream(&video, true).unwrap().user_agent, "Fixture Browser");
     }
 
     #[test]

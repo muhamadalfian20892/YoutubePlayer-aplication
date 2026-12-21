@@ -151,6 +151,8 @@ pub struct AppState {
     pub last_known_len_ms: i64,
     pub streamguard_retries: u8,
     pub streamguard_last_retry: Option<(Instant, i64)>,
+    pub pending_stream_resume_ms: i64,
+    pub video_progress_at: Option<Instant>,
     pub last_clipboard_url: String,
 
     pub search_results: Vec<TrackItem>,
@@ -202,6 +204,8 @@ impl AppState {
             last_known_len_ms: 0,
             streamguard_retries: 0,
             streamguard_last_retry: None,
+            pending_stream_resume_ms: 0,
+            video_progress_at: None,
             last_clipboard_url: String::new(),
             search_results: Vec::new(),
             search_continuation: None,

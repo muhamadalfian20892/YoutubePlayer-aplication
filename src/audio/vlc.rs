@@ -419,7 +419,7 @@ fn build_vlc_init_args() -> Vec<CString> {
 
 fn build_media_options(is_video_mode: bool) -> Vec<CString> {
     let mut opts = vec![
-        CString::new(":network-caching=800").unwrap(),
+        CString::new(if is_video_mode { ":network-caching=2000" } else { ":network-caching=800" }).unwrap(),
         CString::new(":http-reconnect").unwrap(),
     ];
     if !is_video_mode {
@@ -923,8 +923,27 @@ impl VlcEngine {
         lossless_bypass: bool,
         is_video_mode: bool,
     ) -> Result<(), String> {
+        self.load_and_play_at(source, lossless_bypass, is_video_mode, 0, "")
+    }
+
+    pub fn load_and_play_at(
+        &mut self,
+        source: &str,
+        lossless_bypass: bool,
+        is_video_mode: bool,
+        start_ms: i64,
+        user_agent: &str,
+    ) -> Result<(), String> {
         let c_src = CString::new(source).map_err(|e| e.to_string())?;
-        let media_opts = build_media_options(is_video_mode);
+        let mut media_opts = build_media_options(is_video_mode);
+        if start_ms > 0 {
+            media_opts.push(CString::new(format!(":start-time={:.3}", start_ms as f64 / 1000.0)).unwrap());
+        }
+        if !user_agent.is_empty() {
+            if let Ok(option) = CString::new(format!(":http-user-agent={user_agent}")) {
+                media_opts.push(option);
+            }
+        }
         let attach_dsp = should_attach_dsp(lossless_bypass, is_video_mode, self.pcm_bridge.is_some());
         let volume = self.dsp.params().volume_percent.clamp(0, 100);
         self.paused.store(false, Ordering::Release);
@@ -1299,7 +1318,7 @@ mod tests {
                 .into_iter()
                 .map(|c| c.into_string().unwrap())
                 .collect();
-        assert!(net_video.iter().any(|o| o == ":network-caching=800"));
+        assert!(net_video.iter().any(|o| o == ":network-caching=2000"));
         assert!(net_video.iter().any(|o| o == ":http-reconnect"));
         assert!(!net_video.iter().any(|o| o == ":no-video"));
         assert!(!net_video.iter().any(|o| o == ":no-spu"));
