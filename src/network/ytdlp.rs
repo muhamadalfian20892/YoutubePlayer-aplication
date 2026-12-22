@@ -945,11 +945,8 @@ pub fn resolve_stream_with_lang(
 
         let exe = ensure_or_update_yt_dlp(false)?;
         let fmt = if video_mode {
-            if prefer_high_bitrate {
-                "best[protocol=https][ext=mp4][height<=360]/best[height<=360]/best"
-            } else {
-                "bestvideo[height<=240][ext=mp4]+bestaudio[ext=m4a][abr<=64]/bestvideo[height<=240]+bestaudio[abr<=64]/best[height<=240]"
-            }
+            // InnerTube has already tried muxed video. Many VODs only offer separate MP4 tracks.
+            "bestvideo[height<=240][ext=mp4]+bestaudio[ext=m4a][abr<=64]/bestvideo[height<=240]+bestaudio[abr<=64]/best[height<=360]/best"
         } else if prefer_high_bitrate {
             "bestaudio[abr>=128]/bestaudio/best"
         } else {
@@ -962,7 +959,12 @@ pub fn resolve_stream_with_lang(
         };
 
         let mut last_err = None;
-        for attempt in build_ytdlp_fallback_attempts(fmt, fallback_fmt) {
+        let mut attempts = build_ytdlp_fallback_attempts(fmt, fallback_fmt);
+        if video_mode {
+            // Let the installed yt-dlp select its current clients before trying legacy clients.
+            attempts.swap(0, 1);
+        }
+        for attempt in attempts {
             let attempt_cookies = if attempt.use_cookies { cookies } else { None };
             match run_yt_dlp_resolve(
                 &exe,
