@@ -479,13 +479,16 @@ fn probe_client() -> Option<&'static Client> {
 
 /// Checks that an HTTP(S) fallback stream URL is reachable using a bounded 16 KiB probe
 /// (never open-ended `Range: bytes=0-` which triggers YouTube GVS throttling).
-fn probe_stream_url(url: &str, user_agent: &str) -> bool {
+fn probe_stream_url(url: &str, user_agent: &str, content_length: Option<u64>) -> bool {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return true;
     }
     let Some(client) = probe_client() else {
         return true;
     };
+    if stream_proxy::is_proxyable_youtube_stream(url, content_length) {
+        return innertube::probe_candidate_bounded(client, url, user_agent, content_length);
+    }
     let req = if url.contains("googlevideo.com") && url.contains("/videoplayback") {
         client.get(stream_proxy::with_range_param(url, 0, 16_383))
     } else {
@@ -686,20 +689,24 @@ fn run_yt_dlp_resolve(
     let val: Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("Failed to parse yt-dlp metadata: {}", e))?;
     let mut resolved = parse_resolved_stream(&val, video_mode)?;
-    if !probe_stream_url(&resolved.stream_url, &resolved.user_agent) {
+    let video_format = resolved_format(&val, &resolved.stream_url);
+    let video_size = video_mode
+        .then(|| video_component_size(video_format, &resolved.stream_url))
+        .flatten();
+    if !probe_stream_url(&resolved.stream_url, &resolved.user_agent, video_size) {
         return Err("Stream URL rejected HTTP playback".to_string());
     }
     if video_mode {
         if let Some(audio) = resolved.video_audio_url.as_deref() {
             let audio_format = resolved_format(&val, audio);
             let audio_agent = format_user_agent(audio_format, format_user_agent(&val, ""));
-            if !probe_stream_url(audio, audio_agent) {
+            let audio_size = video_component_size(audio_format, audio);
+            if !probe_stream_url(audio, audio_agent, audio_size) {
                 return Err("The video audio stream could not be opened".to_string());
             }
-            resolved.video_audio_url = Some(proxy_video_component(audio_format, audio, "audio", audio_agent));
+            resolved.video_audio_url = Some(proxy_video_component(audio_format, audio, "audio", audio_agent, audio_size));
         }
-        let video_format = resolved_format(&val, &resolved.stream_url);
-        resolved.stream_url = proxy_video_component(video_format, &resolved.stream_url, "video", &resolved.user_agent);
+        resolved.stream_url = proxy_video_component(video_format, &resolved.stream_url, "video", &resolved.user_agent, video_size);
     }
     Ok(resolved)
 }
@@ -715,10 +722,13 @@ fn format_user_agent<'a>(format: &'a Value, fallback: &'a str) -> &'a str {
         .filter(|agent| !agent.trim().is_empty()).unwrap_or(fallback)
 }
 
-fn proxy_video_component(format: &Value, url: &str, kind: &str, user_agent: &str) -> String {
-    let size = format.get("filesize").and_then(Value::as_u64).or_else(|| {
+fn video_component_size(format: &Value, url: &str) -> Option<u64> {
+    format.get("filesize").and_then(Value::as_u64).or_else(|| {
         reqwest::Url::parse(url).ok()?.query_pairs().find(|(key, _)| key == "clen")?.1.parse().ok()
-    });
+    })
+}
+
+fn proxy_video_component(format: &Value, url: &str, kind: &str, user_agent: &str, size: Option<u64>) -> String {
     if stream_proxy::is_proxyable_youtube_stream(url, size) {
         let container = if format.get("ext").and_then(Value::as_str) == Some("webm") { "webm" } else { "mp4" };
         if let Ok(local_url) = stream_proxy::register_stream(

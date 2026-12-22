@@ -852,7 +852,7 @@ fn probe_range_for_content_length(content_length: Option<u64>) -> (u64, u64) {
 
 /// Probes a candidate stream with a bounded 16 KiB `&range=` request (never open-ended `Range: bytes=0-`),
 /// probing past 256 KiB when stream length allows so PO-token 403-after-256KB URLs are rejected immediately.
-fn probe_candidate_bounded(
+pub(super) fn probe_candidate_bounded(
     client: &Client,
     url: &str,
     user_agent: &str,
