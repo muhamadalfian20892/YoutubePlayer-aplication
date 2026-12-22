@@ -1,3 +1,7 @@
+baru di 2.0.3 (22 Desember 2026):
+	Saya memperbaiki masalah yang bisa bikin suara berhenti di tengah video YouTube. Tunevia sekarang mengecek dulu apakah bagian akhir stream audio bisa dibaca. Saya juga mengubah cara Tunevia membaca audio M4A supaya pemutaran tidak berhenti terlalu cepat. Kalau koneksi tetap putus, Tunevia mencoba lanjut dari posisi terakhir.
+	Saya juga memperbaiki Mulai Radio setelah trek selesai atau pemutaran gagal. Tunevia sekarang memilih rekomendasi berikutnya dan memutarnya dari awal. Kalau trek masih diputar, radio menunggu trek itu selesai sebelum lanjut.
+
 baru di 2.0.2 (22 Desember 2026):
 	Saya memperbaiki masalah yang membuat Tunevia kadang menganggap lagu YouTube sudah selesai saat koneksi putus di tengah pemutaran. Kalau pemutaran terputus, Tunevia sekarang mencoba menyambung lagi dan melanjutkan dari posisi terakhir.
 	Saya juga memperbaiki video yang gambarnya bisa berhenti setelah beberapa detik. Kalau sumber video berhenti merespons, Tunevia bisa mencoba format video yang lebih ringan dan lanjut dari posisi terakhir. Kalau masih gagal tersambung, kalian bisa menekan Putar / Jeda untuk mencoba lagi.

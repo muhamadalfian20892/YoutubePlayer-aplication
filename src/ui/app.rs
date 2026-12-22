@@ -2619,13 +2619,14 @@ impl MainUi {
     }
 
     fn play_track(&self, track: TrackItem, video_mode: bool) {
-        self.play_track_at(track, video_mode || self.video_hwnd.get().is_some(), 0);
+        self.play_track_at(track, video_mode || self.video_hwnd.get().is_some(), None);
     }
 
-    fn play_track_at(&self, mut track: TrackItem, video_mode: bool, resume_ms: i64) {
+    fn play_track_at(&self, mut track: TrackItem, video_mode: bool, resume_ms: Option<i64>) {
         if track.timestamp.is_empty() {
             track.timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         }
+        let video_id = get_youtube_video_id(&track.url);
         let request_id = self.next_stream_request();
         self.url_refresh_in_flight.set(false);
         let (cookies, prefer_hi, auto_lyrics, enable_sb, preferred_lang) = {
@@ -2634,6 +2635,9 @@ impl MainUi {
             st.is_track_ended = false;
             st.active_stream_raw_url = None;
             st.chapters.clear();
+            st.related_videos.clear();
+            st.related_loading = video_id.is_some();
+            st.radio_waiting_for_related = false;
             st.sponsor_segments.clear();
             st.audio_tracks.clear();
             st.active_audio_track_id.clear();
@@ -2643,11 +2647,11 @@ impl MainUi {
             st.streamguard_retries = 0;
             st.streamguard_last_retry = None;
             st.pending_stream_resume_ms = resume_ms;
-            st.video_progress_at = video_mode.then(Instant::now);
+            st.stream_progress_at = video_mode.then(Instant::now);
             st.video_resume_target = None;
             st.current_video_audio_url = None;
             st.current_stream_url = None;
-            st.last_known_pos_ms = resume_ms;
+            st.last_known_pos_ms = resume_ms.unwrap_or(0);
             st.last_known_len_ms = 0;
 
             st.settings.play_history.retain(|h| h.url != track.url);
@@ -2669,6 +2673,7 @@ impl MainUi {
         self.refresh_favorite_button();
         self.refresh_history_list();
         self.refresh_audio_tracks_ui();
+        listbox_clear(self.yt_related);
         self.update_window_title();
 
         // YouTube / online stream resolution in background thread.
@@ -2696,7 +2701,7 @@ impl MainUi {
                     if updated.uploader.is_empty() || updated.uploader == "YouTube" {
                         updated.uploader = resolved.uploader;
                     }
-                    if updated.duration == 0 {
+                    if resolved.duration_secs > 0 {
                         updated.duration = resolved.duration_secs;
                     }
                     Self::post_event_from_bg(
@@ -2722,20 +2727,21 @@ impl MainUi {
         });
 
         // Parallel fetch: Related videos, SponsorBlock segments, Auto-lyrics.
-        if let Some(vid) = get_youtube_video_id(&track.url) {
+        if let Some(vid) = video_id {
             let tx_rel = self.tx.clone();
             let vid_rel = vid.clone();
+            let related_url = track.url.clone();
             std::thread::spawn(move || {
-                if let Ok(items) = innertube::fetch_related(&vid_rel) {
-                    Self::post_event_from_bg(hwnd_raw, &tx_rel, UiEvent::RelatedDone(items));
-                }
+                let items = innertube::fetch_related(&vid_rel).unwrap_or_default();
+                Self::post_event_from_bg(hwnd_raw, &tx_rel, UiEvent::RelatedDone(related_url, items));
             });
 
             if enable_sb {
                 let tx_sb = self.tx.clone();
+                let segment_url = track.url.clone();
                 std::thread::spawn(move || {
                     let segs = sponsorblock::fetch_segments(&vid);
-                    Self::post_event_from_bg(hwnd_raw, &tx_sb, UiEvent::SponsorSegments(segs));
+                    Self::post_event_from_bg(hwnd_raw, &tx_sb, UiEvent::SponsorSegments(segment_url, segs));
                 });
             }
         }
@@ -2910,7 +2916,12 @@ impl MainUi {
     fn play_next_in_queue(&self, auto_ended: bool) {
         let next = {
             let mut st = self.state.lock().unwrap();
-            if st.settings.repeat_mode == REPEAT_MODE_ONE {
+            if st.radio_mode && st.queue.is_empty() && st.related_loading && auto_ended {
+                st.radio_waiting_for_related = true;
+                st.is_track_ended = true;
+                return;
+            }
+            if !st.radio_mode && st.settings.repeat_mode == REPEAT_MODE_ONE {
                 st.current_track.clone()
             } else if !st.queue.is_empty() {
                 let chosen = if st.settings.shuffle_mode {
@@ -2956,7 +2967,7 @@ impl MainUi {
                     from_results
                 } else if st.settings.autoplay_enabled && !st.related_videos.is_empty() {
                     Some(st.related_videos.remove(0))
-                } else if st.settings.repeat_mode == REPEAT_MODE_ALL {
+                } else if !st.radio_mode && st.settings.repeat_mode == REPEAT_MODE_ALL {
                     st.current_track.clone()
                 } else {
                     None
@@ -2966,7 +2977,11 @@ impl MainUi {
             }
         };
         if let Some(track) = next {
-            self.play_track(track, false);
+            let restart = {
+                let st = self.state.lock().unwrap();
+                st.radio_mode || (auto_ended && st.current_track.as_ref().is_some_and(|current| current.url == track.url))
+            };
+            self.play_track_at(track, self.video_hwnd.get().is_some(), restart.then_some(0));
         } else if auto_ended {
             {
                 let mut st = self.state.lock().unwrap();
@@ -3285,12 +3300,23 @@ impl MainUi {
                     self.set_status(&err);
                     nvda::speak(&err);
                 }
-                UiEvent::RelatedDone(items) => {
+                UiEvent::RelatedDone(url, items) => {
+                    if self.state.lock().unwrap().current_track.as_ref().is_none_or(|track| track.url != url) {
+                        continue;
+                    }
                     listbox_clear(self.yt_related);
                     for it in &items {
                         listbox_add(self.yt_related, &format!("{} - {}", it.title, it.uploader));
                     }
-                    self.state.lock().unwrap().related_videos = items;
+                    let advance_radio = {
+                        let mut st = self.state.lock().unwrap();
+                        st.related_videos = items;
+                        st.related_loading = false;
+                        std::mem::take(&mut st.radio_waiting_for_related)
+                    };
+                    if advance_radio {
+                        self.play_next_in_queue(true);
+                    }
                 }
                 UiEvent::DiscoveryChartCountries(countries) => {
                     let labels: Vec<_> = countries.iter().map(|(_, label)| label.clone()).collect();
@@ -3355,7 +3381,7 @@ impl MainUi {
                         || video_mode != self.video_hwnd.get().is_some()
                         || {
                             let st = self.state.lock().unwrap();
-                            (video_mode && st.is_track_ended)
+                            st.is_track_ended
                                 || st.current_track.as_ref().is_none_or(|current| current.url != track.url)
                         }
                     {
@@ -3384,10 +3410,10 @@ impl MainUi {
                             st.streamguard_last_retry
                                 .filter(|_| st.streamguard_retries > 0)
                                 .map(|(_, pos)| pos)
-                                .or_else(|| st.vlc.as_ref().map(|v| v.get_time_ms()))
-                                .filter(|&pos| pos > 0)
+                                .or_else(|| {
+                                    st.vlc.as_ref().map(|v| v.get_time_ms()).filter(|&pos| pos > 0)
+                                })
                                 .or(Some(st.last_known_pos_ms))
-                                .filter(|&p| p > 0)
                         } else {
                             None
                         };
@@ -3410,14 +3436,12 @@ impl MainUi {
                                 None
                             }
                         });
-                        let start_ms = if requested_resume > 0 {
-                            requested_resume
-                        } else {
-                            saved_pos.filter(|&pos| pos > 3000 || is_silent_refresh).unwrap_or(0)
-                        };
+                        let start_ms = requested_resume
+                            .or_else(|| saved_pos.filter(|&pos| pos > 3000 || is_silent_refresh))
+                            .unwrap_or(0);
+                        st.stream_progress_at = Some(Instant::now());
+                        st.last_known_pos_ms = start_ms;
                         if video_mode {
-                            st.video_progress_at = Some(Instant::now());
-                            st.last_known_pos_ms = start_ms;
                             st.video_resume_target = (start_ms > 1500).then_some((start_ms, None));
                         }
                         if let Some(vlc) = st.vlc.as_mut() {
@@ -3429,8 +3453,8 @@ impl MainUi {
                                 vlc.set_hwnd(std::ptr::null_mut());
                             }
                             let r = vlc.load_and_play_at(&stream_url, lossless, video_mode, start_ms, &user_agent, video_audio_url.as_deref());
-                            if r.is_ok() && !is_silent_refresh {
-                                    st.streamguard_last_retry = Some((Instant::now(), start_ms));
+                            if r.is_ok() {
+                                st.streamguard_last_retry = Some((Instant::now(), start_ms));
                             }
                             r
                         } else {
@@ -3475,9 +3499,9 @@ impl MainUi {
                         self.url_refresh_in_flight.set(false);
                         self.set_status(&format!("Stream refresh failed: {}", err));
                     } else {
-                        if self.video_hwnd.get().is_some() {
+                        {
                             let mut st = self.state.lock().unwrap();
-                            st.video_progress_at = None;
+                            st.stream_progress_at = None;
                             st.is_track_ended = true;
                         }
                         set_text(self.pl_title, &err);
@@ -3488,8 +3512,11 @@ impl MainUi {
                         }
                     }
                 }
-                UiEvent::SponsorSegments(segs) => {
-                    self.state.lock().unwrap().sponsor_segments = segs;
+                UiEvent::SponsorSegments(url, segs) => {
+                    let mut st = self.state.lock().unwrap();
+                    if st.current_track.as_ref().is_some_and(|track| track.url == url) {
+                        st.sponsor_segments = segs;
+                    }
                 }
                 UiEvent::LyricsDone(res) => match res {
                     Ok(lyr) => {
@@ -3729,7 +3756,7 @@ impl MainUi {
                 if video_ready && pstate == PlayerState::Playing {
                     if pos >= target - 1000 && requested.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                         st.video_resume_target = None;
-                        st.video_progress_at = Some(Instant::now());
+                        st.stream_progress_at = Some(Instant::now());
                     } else if pos < target - 1000 && requested.is_none() {
                         if let Some(vlc) = &st.vlc {
                             if vlc.is_seekable() {
@@ -3740,22 +3767,22 @@ impl MainUi {
                     }
                 }
             }
-            if video_open && st.video_progress_at.is_some()
-                && st.current_stream_url.is_some() && !self.url_refresh_in_flight.get()
-                && (pstate == PlayerState::Paused || (video_ready && pstate == PlayerState::Playing
-                    && st.video_resume_target.is_none() && pos > st.last_known_pos_ms))
+            if st.stream_progress_at.is_some() && st.current_stream_url.is_some()
+                && !self.url_refresh_in_flight.get()
+                && (pstate == PlayerState::Paused || ((!video_open || video_ready)
+                    && pstate == PlayerState::Playing && st.video_resume_target.is_none()
+                    && pos >= 0 && pos != st.last_known_pos_ms))
             {
-                st.video_progress_at = Some(Instant::now());
+                st.stream_progress_at = Some(Instant::now());
             }
-            if pos >= 0 && len > 0 && st.current_stream_url.is_some()
-                && matches!(pstate, PlayerState::Playing | PlayerState::Paused | PlayerState::Buffering)
-            {
+            let position_available = pos >= 0 && st.current_stream_url.is_some()
+                && matches!(pstate, PlayerState::Playing | PlayerState::Paused | PlayerState::Buffering);
+            if position_available {
                 if st.video_resume_target.is_none() && st.streamguard_last_retry.is_none_or(|(at, resume)| {
                     at.elapsed() >= Duration::from_secs(3) || pos >= resume.saturating_sub(1500)
                 }) {
                     st.last_known_pos_ms = pos;
                 }
-                st.last_known_len_ms = len;
                 if pstate == PlayerState::Playing
                     && st.streamguard_last_retry.is_some_and(|(_, resume)| pos >= resume.saturating_add(5000))
                 {
@@ -3763,6 +3790,9 @@ impl MainUi {
                     st.streamguard_retries = 0;
                     st.streamguard_last_retry = None;
                 }
+            }
+            if position_available && len > 0 {
+                st.last_known_len_ms = len;
                 let display_pos = st.video_resume_target.map(|(target, _)| target).unwrap_or(pos);
                 let pct = ((display_pos as f64 / len as f64) * 1000.0).clamp(0.0, 1000.0) as isize;
                 unsafe {
@@ -3802,6 +3832,8 @@ impl MainUi {
             self.url_check_tick.set(url_tick);
             if url_tick % 20 == 0
                 && pstate == PlayerState::Playing
+                && st.stream_progress_at.is_some()
+                && !st.is_track_ended
                 && !video_open
                 && !self.url_refresh_in_flight.get()
             {
@@ -3842,31 +3874,27 @@ impl MainUi {
             }
 
             // StreamGuard Watchdog + End-of-track handling
-            let video_stalled = video_open
-                && pstate != PlayerState::Paused
-                && st.video_progress_at.is_some_and(|at| {
-                    at.elapsed() >= stream_proxy::UPSTREAM_RETRY_BUDGET + Duration::from_secs(5)
-                });
+            let stream_stalled = has_stream_stalled(pstate, st.stream_progress_at);
             if video_open && (st.current_stream_url.is_none() || self.url_refresh_in_flight.get())
-                && st.video_progress_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(50))
+                && st.stream_progress_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(50))
             {
                 self.next_stream_request();
                 self.url_refresh_in_flight.set(false);
-                st.video_progress_at = None;
+                st.stream_progress_at = None;
                 st.is_track_ended = true;
                 streamguard_failed = true;
             }
-            if (matches!(pstate, PlayerState::Ended | PlayerState::Error) || video_stalled)
+            let unexpected_stop = pstate == PlayerState::Stopped
+                && st.stream_progress_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(3));
+            if (matches!(pstate, PlayerState::Ended | PlayerState::Error) || unexpected_stop || stream_stalled)
                 && !st.is_track_ended && st.current_stream_url.is_some()
+                && st.stream_progress_at.is_some()
             {
-                let duration = if st.last_known_len_ms > 0 {
-                    st.last_known_len_ms
-                } else {
-                    st.current_track.as_ref().map(|track| track.duration.saturating_mul(1000) as i64).unwrap_or(0)
-                };
-                let remaining = duration.saturating_sub(st.last_known_pos_ms);
-                let interrupted = video_stalled || pstate == PlayerState::Error
-                    || (duration > 0 && remaining > (duration / 10).clamp(250, 1_500));
+                let track_duration = st.current_track.as_ref()
+                    .map_or(0, |track| track.duration.saturating_mul(1000) as i64);
+                let duration = st.last_known_len_ms.max(track_duration);
+                let interrupted = pstate != PlayerState::Ended
+                    || ended_before_track_finished(st.last_known_pos_ms, duration);
                 if interrupted {
                     if st.streamguard_last_retry.is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(3))
                         && !self.url_refresh_in_flight.get()
@@ -3874,8 +3902,8 @@ impl MainUi {
                         if st.streamguard_retries < 3 {
                             st.streamguard_retries += 1;
                             st.streamguard_last_retry = Some((Instant::now(), st.last_known_pos_ms));
+                            st.stream_progress_at = Some(Instant::now());
                             if video_open {
-                                st.video_progress_at = Some(Instant::now());
                                 st.video_resume_target = (st.last_known_pos_ms > 1500).then_some((st.last_known_pos_ms, None));
                             }
                             streamguard_recover = true;
@@ -3900,7 +3928,7 @@ impl MainUi {
             nvda::speak(&msg);
         }
 
-        if let Some((tr, cookies, prefer_hi, preferred_lang)) = proactive_refresh {
+        if let Some((tr, cookies, prefer_hi, preferred_lang)) = proactive_refresh.filter(|_| !streamguard_recover && !streamguard_failed) {
             let request_id = self.stream_request_id.get();
             self.url_refresh_in_flight.set(true);
             ytdlp::invalidate_cached_stream(&tr.url);
@@ -3946,7 +3974,7 @@ impl MainUi {
             self.set_status(&message);
             nvda::speak(&message);
         } else if streamguard_recover {
-            let (url, track, resume_ms, lossless, prefer_hi, cookies, preferred_lang, user_agent, use_lower_video, video_audio_url) = {
+            let (url, track, resume_ms, lossless, prefer_hi, cookies, preferred_lang, user_agent, resolve_again, video_audio_url) = {
                 let st = self.state.lock().unwrap();
                 let resolve_again_on_attempt = if st.current_video_audio_url.is_some() { 2 } else { 1 };
                 (
@@ -3958,12 +3986,13 @@ impl MainUi {
                     st.settings.effective_cookies_path(),
                     st.settings.preferred_audio_language.clone(),
                     st.current_stream_user_agent.clone(),
-                    video_open && st.streamguard_retries == resolve_again_on_attempt,
+                    st.streamguard_retries == resolve_again_on_attempt
+                        || (!video_open && st.streamguard_retries == 3),
                     st.current_video_audio_url.clone(),
                 )
             };
             if let Some(u) = url {
-                if use_lower_video
+                if resolve_again
                     || std::iter::once(u.as_str()).chain(video_audio_url.as_deref()).any(|source| {
                         stream_proxy::extract_token_from_proxy_url(source).is_some()
                             && !stream_proxy::is_proxy_url_registered(source)
@@ -4151,8 +4180,8 @@ impl MainUi {
                     let mut st = self.state.lock().unwrap();
                     if st.is_track_ended {
                         st.is_track_ended = false;
-                        let resume = if video_mode && (st.streamguard_retries >= 3
-                            || st.video_resume_target.is_some() || st.pending_stream_resume_ms > 0)
+                        let resume = if st.streamguard_retries >= 3
+                            || (video_mode && (st.video_resume_target.is_some() || st.pending_stream_resume_ms.is_some()))
                         {
                             st.last_known_pos_ms
                         } else {
@@ -4167,20 +4196,23 @@ impl MainUi {
                     if !self.pl_play_pause.0.is_null() {
                         set_text(self.pl_play_pause, &t("Play / Pause"));
                     }
-                    self.play_track_at(track, video_mode, resume);
+                    self.play_track_at(track, video_mode, Some(resume));
                     return;
                 }
                 let msg = {
-                    let st = self.state.lock().unwrap();
-                    st.vlc.as_ref().map(|vlc| {
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(vlc) = &st.vlc {
                         if vlc.is_playing() {
                             vlc.pause();
-                            t("Paused")
+                            Some(t("Paused"))
                         } else {
                             vlc.play();
-                            t("Playing")
+                            st.stream_progress_at = Some(Instant::now());
+                            Some(t("Playing"))
                         }
-                    })
+                    } else {
+                        None
+                    }
                 };
                 self.update_window_title();
                 if let Some(m) = msg {
@@ -4188,15 +4220,15 @@ impl MainUi {
                 }
             }
             CMD_STOP => {
-                if self.video_hwnd.get().is_some() {
-                    self.next_stream_request();
-                }
+                self.next_stream_request();
                 let stopped = {
                     let mut st = self.state.lock().unwrap();
-                    st.is_track_ended = self.video_hwnd.get().is_some()
-                        && (self.url_refresh_in_flight.replace(false) || st.current_stream_url.is_none());
-                    st.video_progress_at = None;
+                    let was_refreshing = self.url_refresh_in_flight.replace(false);
+                    st.is_track_ended = st.current_track.is_some()
+                        && (was_refreshing || st.current_stream_url.is_none());
+                    st.stream_progress_at = None;
                     st.video_resume_target = None;
+                    st.radio_waiting_for_related = false;
                     if let Some(vlc) = &st.vlc {
                         vlc.stop();
                         true
@@ -4727,7 +4759,7 @@ impl MainUi {
                             .unwrap_or(st.last_known_pos_ms)
                     };
                     self.video_hwnd.set(Some(vh));
-                    self.play_track_at(track, true, resume);
+                    self.play_track_at(track, true, Some(resume));
                 }
             }
             CMD_CHECK_UPDATES => {
@@ -5937,13 +5969,33 @@ impl MainUi {
                     }
                 }
                 8 => {
-                    {
+                    let (same_track, ended) = {
                         let mut st = self.state.lock().unwrap();
                         st.radio_mode = true;
                         sound_fx::play(&st.settings, "radio_start");
-                    }
+                        let same_track = st.current_track.as_ref().is_some_and(|current| {
+                            current.url == track.url || get_youtube_video_id(&track.url)
+                                .is_some_and(|id| get_youtube_video_id(&current.url).as_ref() == Some(&id))
+                        });
+                        let playback_ended = st.is_track_ended || (st.current_stream_url.is_some()
+                            && st.vlc.as_ref().is_some_and(|vlc| {
+                                let state = vlc.state();
+                                matches!(state, PlayerState::Ended | PlayerState::Error)
+                                    || (state == PlayerState::Stopped && st.stream_progress_at.is_none())
+                                    || has_stream_stalled(state, st.stream_progress_at)
+                                    || (self.url_refresh_in_flight.get() && st.streamguard_retries > 0)
+                            }));
+                        (same_track, playback_ended)
+                    };
                     nvda::speak(&t("Radio mode started"));
-                    self.play_track(track, false);
+                    if !same_track {
+                        self.play_track_at(track, self.video_hwnd.get().is_some(), Some(0));
+                    } else if ended {
+                        if self.url_refresh_in_flight.replace(false) {
+                            self.next_stream_request();
+                        }
+                        self.play_next_in_queue(true);
+                    }
                 }
                 9 => {
                     let (limit, cookies) = {
@@ -6506,4 +6558,37 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn has_stream_stalled(state: PlayerState, last_progress: Option<Instant>) -> bool {
+    state != PlayerState::Paused
+        && last_progress.is_some_and(|at| {
+            at.elapsed() >= stream_proxy::UPSTREAM_RETRY_BUDGET + Duration::from_secs(5)
+        })
+}
+
+fn ended_before_track_finished(position_ms: i64, duration_ms: i64) -> bool {
+    duration_ms > 0
+        && duration_ms.saturating_sub(position_ms) > (duration_ms / 10).clamp(250, 1_500)
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+
+    #[test]
+    fn detects_a_stalled_audio_clock_without_restarting_paused_or_stopped_playback() {
+        let overdue = Instant::now() - stream_proxy::UPSTREAM_RETRY_BUDGET - Duration::from_secs(6);
+        assert!(has_stream_stalled(PlayerState::Playing, Some(overdue)));
+        assert!(has_stream_stalled(PlayerState::Buffering, Some(overdue)));
+        assert!(!has_stream_stalled(PlayerState::Paused, Some(overdue)));
+        assert!(!has_stream_stalled(PlayerState::Stopped, None));
+    }
+
+    #[test]
+    fn detects_early_eof_without_reconnecting_at_the_natural_end() {
+        assert!(ended_before_track_finished(300_000, 420_000));
+        assert!(!ended_before_track_finished(419_000, 420_000));
+        assert!(!ended_before_track_finished(0, 0));
+    }
 }

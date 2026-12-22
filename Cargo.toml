@@ -1,6 +1,6 @@
 [package]
 name = "tunevia"
-version = "2.0.2"
+version = "2.0.3"
 edition = "2021"
 authors = ["Technokers Lab"]
 description = "Accessible YouTube and local audio player for keyboard-first navigation and NVDA users on Windows."

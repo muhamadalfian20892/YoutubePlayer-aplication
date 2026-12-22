@@ -16,6 +16,7 @@ use crate::core::constants::{
     PREAMP_MIN_PERCENT,
 };
 use crate::core::paths;
+use crate::network::stream_proxy;
 
 #[repr(C)]
 struct LibVlcAudioOutputDevice {
@@ -421,7 +422,7 @@ fn build_vlc_init_args() -> Vec<CString> {
     ]
 }
 
-fn build_media_options(is_video_mode: bool) -> Vec<CString> {
+fn build_media_options(source: &str, is_video_mode: bool) -> Vec<CString> {
     let mut opts = vec![
         CString::new(if is_video_mode { ":network-caching=2000" } else { ":network-caching=800" }).unwrap(),
         CString::new(":http-reconnect").unwrap(),
@@ -429,6 +430,11 @@ fn build_media_options(is_video_mode: bool) -> Vec<CString> {
     if !is_video_mode {
         opts.push(CString::new(":no-video").unwrap());
         opts.push(CString::new(":no-spu").unwrap());
+
+        // LibVLC 3's MP4 demuxer can stop early on these HTTP audio streams.
+        if source.ends_with(".m4a") && stream_proxy::extract_token_from_proxy_url(source).is_some() {
+            opts.push(CString::new(":demux=avformat").unwrap());
+        }
     }
     opts
 }
@@ -949,7 +955,7 @@ impl VlcEngine {
     ) -> Result<(), String> {
         let c_src = CString::new(source).map_err(|e| e.to_string())?;
         let video_audio = video_audio.map(CString::new).transpose().map_err(|e| e.to_string())?;
-        let mut media_opts = build_media_options(is_video_mode);
+        let mut media_opts = build_media_options(source, is_video_mode);
         if start_ms > 0 {
             media_opts.push(CString::new(format!(":start-time={:.3}", start_ms as f64 / 1000.0)).unwrap());
         }
@@ -1329,7 +1335,7 @@ mod tests {
     #[test]
     fn media_options_buffer_network_playback_and_disable_video_in_audio_mode() {
         let net_audio: Vec<String> =
-            build_media_options(false)
+            build_media_options("https://example.com/audio", false)
                 .into_iter()
                 .map(|c| c.into_string().unwrap())
                 .collect();
@@ -1339,7 +1345,7 @@ mod tests {
         assert!(net_audio.iter().any(|o| o == ":no-spu"));
 
         let net_video: Vec<String> =
-            build_media_options(true)
+            build_media_options("https://example.com/video", true)
                 .into_iter()
                 .map(|c| c.into_string().unwrap())
                 .collect();
@@ -1347,6 +1353,20 @@ mod tests {
         assert!(net_video.iter().any(|o| o == ":http-reconnect"));
         assert!(!net_video.iter().any(|o| o == ":no-video"));
         assert!(!net_video.iter().any(|o| o == ":no-spu"));
+    }
+
+    #[test]
+    fn uses_avformat_for_proxied_m4a_in_audio_mode() {
+        let uses_avformat = |source, is_video_mode| {
+            build_media_options(source, is_video_mode)
+                .iter()
+                .any(|option| option.as_bytes() == b":demux=avformat")
+        };
+        let m4a_proxy = "http://127.0.0.1:12345/stream/s1.m4a";
+        assert!(uses_avformat(m4a_proxy, false));
+        assert!(!uses_avformat(m4a_proxy, true));
+        assert!(!uses_avformat("http://127.0.0.1:12345/stream/s2.webm", false));
+        assert!(!uses_avformat("https://example.com/audio.m4a", false));
     }
 
     #[test]

@@ -1,3 +1,7 @@
+new in 2.0.3 (22 December, 2026):
+	I fixed another playback issue that could make audio go quiet partway through a YouTube video. Tunevia now checks that it can read the end of the audio stream before playing it. I also changed how Tunevia reads M4A audio to fix a separate issue that could cut playback short. If the connection still drops, Tunevia tries to pick up where you left off.
+	I also fixed Start Radio after a track finishes or playback fails. It now picks the next recommendation and starts it from the beginning. If your track is still playing, it gets to finish before the radio moves on.
+
 new in 2.0.2 (22 December, 2026):
 	I fixed a problem that could make Tunevia report that a YouTube track had finished when the connection dropped partway through. When playback is interrupted, Tunevia now tries to reconnect and continue from the last position.
 	I also fixed a video playback issue where the picture could stop after the first few seconds. When a video source stops responding, Tunevia can try a lighter video format and pick up where you left off. If it still can't connect, you can use Play / Pause to try again.

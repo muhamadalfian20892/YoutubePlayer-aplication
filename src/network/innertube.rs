@@ -876,6 +876,38 @@ pub(super) fn probe_candidate_bounded(
     }
 }
 
+fn probe_audio_candidate(client: &Client, stream: &FastAudioStream) -> bool {
+    if !probe_candidate_bounded(
+        client,
+        &stream.stream_url,
+        &stream.user_agent,
+        stream.content_length,
+    ) {
+        return false;
+    }
+
+    const PROBE_BYTES: usize = 16 * 1024;
+    let Some(len) = stream.content_length else {
+        return true;
+    };
+    let tail_start = len.saturating_sub(PROBE_BYTES as u64);
+    let (_, first_end) = probe_range_for_content_length(Some(len));
+    if tail_start <= first_end {
+        return true;
+    }
+
+    // A successful initial range does not guarantee that the rest of the stream is available.
+    let url = stream_proxy::with_range_param(&stream.stream_url, tail_start, len - 1);
+    let Ok(mut response) = client.get(url).header("User-Agent", &stream.user_agent).send()
+    else {
+        return false;
+    };
+    let mut last_bytes = [0; PROBE_BYTES];
+    matches!(response.status().as_u16(), 200 | 206)
+        && response.content_length().is_none_or(|len| len == PROBE_BYTES as u64)
+        && std::io::Read::read_exact(&mut response, &mut last_bytes).is_ok()
+}
+
 /// Fast pure-Rust InnerTube `/youtubei/v1/player` audio stream resolver with language preference.
 /// Prioritizes `VISIONOS` 1.02 (which exposes all direct `audio/mp4` multi-audio dubs with full byte-range
 /// access plus `maudio/1` HLS fallback), falling back to `IOS` and `ANDROID`, and validates candidates
@@ -987,12 +1019,7 @@ pub fn resolve_audio_stream_fast_with_lang(
                 parse_player_audio_stream_with_lang(&val, prefer_high_bitrate, preferred_lang)
             {
                 stream.user_agent = req.ua.to_string();
-                if probe_candidate_bounded(
-                    client,
-                    &stream.stream_url,
-                    &stream.user_agent,
-                    stream.content_length,
-                ) {
+                if probe_audio_candidate(client, &stream) {
                     if stream.audio_tracks.len() < 2 {
                         if let Some(ref hls_url) = hls_manifest_url {
                             let hls_tracks = fetch_hls_audio_tracks(
@@ -1991,45 +2018,14 @@ pub fn parse_related_response(val: &Value, exclude_id: &str) -> Vec<TrackItem> {
     };
 
     for r in results {
-        if let Some(lockup) = r.get("lockupViewModel") {
-            let Some(cid) = lockup.get("contentId").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if !seen.insert(cid.to_string()) {
-                continue;
-            }
-            let title = lockup
-                .pointer("/metadata/lockupMetadataViewModel/title/content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unknown Title")
-                .to_string();
-            let uploader = lockup
-                .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text/content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unknown Artist")
-                .to_string();
-            let duration_str = lockup
-                .pointer("/contentImage/thumbnailViewModel/overlays/0/thumbnailBottomOverlayViewModel/badges/0/thumbnailBadgeViewModel/text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            items.push(TrackItem {
-                id: cid.to_string(),
-                title,
-                uploader,
-                url: format!("https://www.youtube.com/watch?v={}", cid),
-                duration: parse_duration_str(&duration_str),
-                duration_string: duration_str,
-                channel_id: String::new(),
-                channel_url: String::new(),
-                timestamp: String::new(),
-                source: "youtube".to_string(),
-            });
-        } else if let Some(compact) = r.get("compactVideoRenderer") {
-            if let Some(track) = parse_video_renderer(compact) {
-                if seen.insert(track.id.clone()) {
-                    items.push(track);
-                }
+        let track = if let Some(lockup) = r.get("lockupViewModel") {
+            parse_channel_lockup(lockup, "", "", "")
+        } else {
+            r.get("compactVideoRenderer").and_then(parse_video_renderer)
+        };
+        if let Some(track) = track {
+            if seen.insert(track.id.clone()) {
+                items.push(track);
             }
         }
     }
@@ -2129,6 +2125,64 @@ fn collect_video_renderers(val: &Value, out: &mut Vec<TrackItem>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_probe_rejects_a_candidate_with_an_unavailable_tail() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (range, reply) in [
+                ("262144-278527", "200 OK"),
+                ("1032192-1048575", "403 Forbidden"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                assert!(request.contains(&format!("range={range}")));
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.1 {reply}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let stream = FastAudioStream {
+            stream_url: format!("http://{address}/videoplayback"),
+            content_length: Some(1_048_576),
+            mime_type: "audio/mp4".into(),
+            title: "Test audio".into(),
+            uploader: String::new(),
+            duration_secs: 60,
+            audio_tracks: Vec::new(),
+            active_audio_track_id: String::new(),
+            user_agent: SAFARI_UA.into(),
+        };
+        let client = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        assert!(!probe_audio_candidate(&client, &stream));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn related_videos_exclude_the_seed_and_non_video_lockups() {
+        let response = json!({
+            "contents": {"twoColumnWatchNextResults": {"secondaryResults": {"secondaryResults": {
+                "results": [
+                    {"lockupViewModel": {"contentId": "PL123456789012345", "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST"}},
+                    {"lockupViewModel": {"contentId": "seed1234567"}},
+                    {"lockupViewModel": {"contentId": "next1234567", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO"}}
+                ]
+            }}}}
+        });
+        let items = parse_related_response(&response, "seed1234567");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "next1234567");
+    }
 
     #[test]
     fn chart_prefers_country_trending_and_uses_current_playlist_ids() {
