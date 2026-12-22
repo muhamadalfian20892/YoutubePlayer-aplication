@@ -3,7 +3,7 @@ on:
   push:
     branches: [codex/package-tunevia-2.0.3]
 permissions:
-  contents: read
+  contents: write
 jobs:
   windows:
     runs-on: windows-latest
@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 18111db
+          ref: 18111dbe6cb96406a5bf18a8775b4ef3c45ed875
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
@@ -80,3 +80,22 @@ jobs:
         with:
           name: Tunevia-v2.0.3-executable
           path: target/release/Tunevia.exe
+
+      - name: Stage the verified artifacts as a draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = (git rev-parse HEAD).Trim()
+          $notes = Join-Path $env:RUNNER_TEMP 'tunevia-v2.0.3-notes.txt'
+          $changelog = Get-Content docs/changelog_en.txt -Raw
+          $section = [regex]::Match($changelog, '(?ms)^new in 2\.0\.3 \(.*?(?=^new in 2\.0\.2 |\z)')
+          if (!$section.Success) { throw 'Release notes section missing' }
+          [IO.File]::WriteAllText($notes, $section.Value.TrimEnd() + "`n")
+          $assetPaths = @(Get-ChildItem dist -File | Where-Object { $_.Name -match '^(Tunevia-v2\.0\.3-|Update-v2\.0\.3-)' } | ForEach-Object FullName)
+          if ($assetPaths.Count -ne 6) { throw "Expected six assets, got $($assetPaths.Count)" }
+          gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/v2.0.3 -f sha=$commit --jq .ref
+          if ($LASTEXITCODE) { throw 'Could not create exact release tag' }
+          gh release create v2.0.3 @assetPaths --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title 'Tunevia v2.0.3' --notes-file $notes
+          if ($LASTEXITCODE) { throw 'Draft staging failed' }
