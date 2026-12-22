@@ -571,6 +571,12 @@ fn parse_resolved_stream(val: &Value, video_mode: bool) -> Result<ResolvedStream
         })
         .unwrap_or_default();
 
+    let default_agent = format_user_agent(val, "");
+    let user_agent = if video_mode {
+        format_user_agent(resolved_format(val, &stream_url), default_agent)
+    } else {
+        default_agent
+    };
     Ok(ResolvedStream {
         stream_url,
         video_audio_url: if video_mode {
@@ -589,10 +595,7 @@ fn parse_resolved_stream(val: &Value, video_mode: bool) -> Result<ResolvedStream
         fetched_at: Instant::now(),
         audio_tracks: Vec::new(),
         active_audio_track_id: String::new(),
-        user_agent: val.pointer("/http_headers/User-Agent")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
+        user_agent: user_agent.to_string(),
     })
 }
 
@@ -688,20 +691,31 @@ fn run_yt_dlp_resolve(
     }
     if video_mode {
         if let Some(audio) = resolved.video_audio_url.as_deref() {
-            if !probe_stream_url(audio, &resolved.user_agent) {
+            let audio_format = resolved_format(&val, audio);
+            let audio_agent = format_user_agent(audio_format, format_user_agent(&val, ""));
+            if !probe_stream_url(audio, audio_agent) {
                 return Err("The video audio stream could not be opened".to_string());
             }
-            resolved.video_audio_url = Some(proxy_video_component(&val, audio, "audio", &resolved.user_agent));
+            resolved.video_audio_url = Some(proxy_video_component(audio_format, audio, "audio", audio_agent));
         }
-        resolved.stream_url = proxy_video_component(&val, &resolved.stream_url, "video", &resolved.user_agent);
+        let video_format = resolved_format(&val, &resolved.stream_url);
+        resolved.stream_url = proxy_video_component(video_format, &resolved.stream_url, "video", &resolved.user_agent);
     }
     Ok(resolved)
 }
 
-fn proxy_video_component(metadata: &Value, url: &str, kind: &str, user_agent: &str) -> String {
-    let format = metadata.get("requested_formats").and_then(Value::as_array)
+fn resolved_format<'a>(metadata: &'a Value, url: &str) -> &'a Value {
+    metadata.get("requested_formats").and_then(Value::as_array)
         .and_then(|formats| formats.iter().find(|f| f.get("url").and_then(Value::as_str) == Some(url)))
-        .unwrap_or(metadata);
+        .unwrap_or(metadata)
+}
+
+fn format_user_agent<'a>(format: &'a Value, fallback: &'a str) -> &'a str {
+    format.pointer("/http_headers/User-Agent").and_then(Value::as_str)
+        .filter(|agent| !agent.trim().is_empty()).unwrap_or(fallback)
+}
+
+fn proxy_video_component(format: &Value, url: &str, kind: &str, user_agent: &str) -> String {
     let size = format.get("filesize").and_then(Value::as_u64).or_else(|| {
         reqwest::Url::parse(url).ok()?.query_pairs().find(|(key, _)| key == "clen")?.1.parse().ok()
     });
@@ -1298,6 +1312,26 @@ mod tests {
             "http_headers": {"User-Agent": "Fixture Browser"}
         });
         assert_eq!(parse_resolved_stream(&video, true).unwrap().user_agent, "Fixture Browser");
+    }
+
+    #[test]
+    fn split_video_uses_each_formats_user_agent() {
+        let metadata = json!({
+            "requested_formats": [
+                {
+                    "url": "https://example.invalid/video.mp4", "acodec": "none", "vcodec": "avc1",
+                    "http_headers": {"User-Agent": "Video Browser"}
+                },
+                {
+                    "url": "https://example.invalid/audio.m4a", "acodec": "mp4a", "vcodec": "none",
+                    "http_headers": {"User-Agent": "Audio Browser"}
+                }
+            ]
+        });
+        let video = parse_resolved_stream(&metadata, true).unwrap();
+        assert_eq!(video.user_agent, "Video Browser");
+        let audio = resolved_format(&metadata, video.video_audio_url.as_deref().unwrap());
+        assert_eq!(format_user_agent(audio, ""), "Audio Browser");
     }
 
     #[test]
