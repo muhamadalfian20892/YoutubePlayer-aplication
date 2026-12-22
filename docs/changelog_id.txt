@@ -1,3 +1,7 @@
+baru di 2.0.2 (22 Desember 2026):
+	Saya memperbaiki masalah yang membuat Tunevia kadang menganggap lagu YouTube sudah selesai saat koneksi putus di tengah pemutaran. Kalau pemutaran terputus, Tunevia sekarang mencoba menyambung lagi dan melanjutkan dari posisi terakhir.
+	Saya juga memperbaiki video yang gambarnya bisa berhenti setelah beberapa detik. Kalau sumber video berhenti merespons, Tunevia bisa mencoba format video yang lebih ringan dan lanjut dari posisi terakhir. Kalau masih gagal tersambung, kalian bisa menekan Putar / Jeda untuk mencoba lagi.
+
 baru di 2.0.1 (21 Desember 2026):
 	Saya memperbaiki Top Charts di Discovery dan menambahkan pilihan negara. Tunevia sekarang mengambil daftar negara dan playlist tangga musik langsung dari YouTube Music.
 	Saya menambahkan tombol Keluar di samping Downloader pada tab YouTube. Dialog pembaruan sekarang punya tombol Perbarui Sekarang, Perbarui Nanti, serta tombol untuk menampilkan atau menyembunyikan catatan rilis.

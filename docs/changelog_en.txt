@@ -1,3 +1,7 @@
+new in 2.0.2 (22 December, 2026):
+	I fixed a problem that could make Tunevia report that a YouTube track had finished when the connection dropped partway through. When playback is interrupted, Tunevia now tries to reconnect and continue from the last position.
+	I also fixed a video playback issue where the picture could stop after the first few seconds. When a video source stops responding, Tunevia can try a lighter video format and pick up where you left off. If it still can't connect, you can use Play / Pause to try again.
+
 new in 2.0.1 (21 December, 2026):
 	I fixed Discovery's Top Charts and added a country picker. Tunevia now gets the list and current chart playlists directly from YouTube Music.
 	I added Exit next to the Downloader on the YouTube tab. The update dialog now has Update Now, Update Later, and a button to open or hide the release notes.
