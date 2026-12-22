@@ -3920,6 +3920,7 @@ impl MainUi {
         } else if streamguard_recover {
             let (url, track, resume_ms, lossless, prefer_hi, cookies, preferred_lang, user_agent, use_lower_video, video_audio_url) = {
                 let st = self.state.lock().unwrap();
+                let resolve_again_on_attempt = if st.current_video_audio_url.is_some() { 2 } else { 1 };
                 (
                     st.current_stream_url.clone(),
                     st.current_track.clone(),
@@ -3929,7 +3930,7 @@ impl MainUi {
                     st.settings.effective_cookies_path(),
                     st.settings.preferred_audio_language.clone(),
                     st.current_stream_user_agent.clone(),
-                    video_open && st.streamguard_retries == 1,
+                    video_open && st.streamguard_retries == resolve_again_on_attempt,
                     st.current_video_audio_url.clone(),
                 )
             };

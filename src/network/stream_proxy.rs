@@ -4,7 +4,7 @@
 //! ~25 KB/s on many tracks. This proxy translates LibVLC's byte-range requests into YouTube-native
 //! bounded `&range=start-end` chunks (256 KiB first chunk, then 1 MiB chunks) over a persistent
 //! keep-alive `reqwest::blocking::Client`, with a 2-entry (512 KiB max) RAM head cache plus a
-//! bounded 2 MiB (8 x 256 KiB) per-stream sliding chunk cache so +/-10s..60s seeks hit RAM in <1ms.
+//! bounded 2 MiB (8 x 256 KiB) sliding chunk cache shared by concurrent audio and video requests.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -129,30 +129,27 @@ impl HeadCache {
 
 #[derive(Debug, Clone)]
 struct CachedChunk {
+    token: String,
     start: u64,
     data: Arc<Vec<u8>>,
 }
 
-/// Bounded 2 MiB (up to 8 x 256 KiB chunks) LRU cache scoped to the active stream so seeks hit RAM.
+/// Bounded 2 MiB (up to 8 x 256 KiB chunks) LRU cache keyed by stream token and byte offset.
 #[derive(Debug, Default)]
 struct RecentChunkCache {
-    active_token: String,
     chunks: VecDeque<CachedChunk>,
     total_bytes: usize,
 }
 
 impl RecentChunkCache {
     fn get_covering(&mut self, token: &str, pos: u64) -> Option<(Arc<Vec<u8>>, usize)> {
-        if self.active_token != token {
-            return None;
-        }
         let best_idx = self
             .chunks
             .iter()
             .enumerate()
             .filter_map(|(idx, c)| {
                 let end = c.start.saturating_add(c.data.len() as u64);
-                if c.start <= pos && pos < end {
+                if c.token == token && c.start <= pos && pos < end {
                     Some((idx, end - pos))
                 } else {
                     None
@@ -169,12 +166,9 @@ impl RecentChunkCache {
     }
 
     fn next_cached_start_after(&self, token: &str, pos: u64) -> Option<u64> {
-        if self.active_token != token {
-            return None;
-        }
         self.chunks
             .iter()
-            .filter(|c| c.start > pos)
+            .filter(|c| c.token == token && c.start > pos)
             .map(|c| c.start)
             .min()
     }
@@ -184,17 +178,14 @@ impl RecentChunkCache {
         if len == 0 || len > RECENT_CHUNK_BYTES {
             return;
         }
-        if self.active_token != token {
-            self.chunks.clear();
-            self.total_bytes = 0;
-            self.active_token = token.to_string();
-        }
         let new_end = start.saturating_add(len as u64);
         let mut idx = 0;
         while idx < self.chunks.len() {
             let c_start = self.chunks[idx].start;
             let c_end = c_start.saturating_add(self.chunks[idx].data.len() as u64);
-            if c_start == start || (c_start >= start && c_end <= new_end) {
+            if self.chunks[idx].token == token
+                && (c_start == start || (c_start >= start && c_end <= new_end))
+            {
                 if let Some(removed) = self.chunks.remove(idx) {
                     self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
                 }
@@ -213,17 +204,15 @@ impl RecentChunkCache {
         }
         self.total_bytes += len;
         self.chunks.push_back(CachedChunk {
+            token: token.to_string(),
             start,
             data: Arc::new(data),
         });
     }
 
     fn remove(&mut self, token: &str) {
-        if self.active_token == token {
-            self.chunks.clear();
-            self.total_bytes = 0;
-            self.active_token.clear();
-        }
+        self.chunks.retain(|chunk| chunk.token != token);
+        self.total_bytes = self.chunks.iter().map(|chunk| chunk.data.len()).sum();
     }
 }
 
@@ -643,7 +632,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
             }
         }
 
-        // Fast path 2: serve recent seek/playback bytes from the bounded 2 MiB active-stream RAM cache.
+        // Fast path 2: serve recent seek/playback bytes from the bounded 2 MiB RAM cache.
         if let Some((chunk, offset)) = state.recent_cache_get(&reg.token, pos) {
             let avail = (chunk.len() - offset) as u64;
             let take = avail.min(end - pos + 1) as usize;
@@ -964,12 +953,17 @@ mod tests {
             Some(2 * RECENT_CHUNK_BYTES as u64)
         );
 
-        // Switching to a new active stream clears previous stream chunks to keep RAM <= 2 MiB.
+        // The paired audio stream must not erase the video stream's cached bytes.
         cache.insert("s2", 0, vec![9u8; 4096]);
-        assert!(cache.get_covering("s1", seek_pos).is_none());
+        assert!(cache.get_covering("s1", seek_pos).is_some());
         let (s2_chunk, s2_off) = cache.get_covering("s2", 100).expect("s2 hit");
         assert_eq!(s2_off, 100);
         assert_eq!(s2_chunk[100], 9u8);
+        assert!(cache.get_covering("s1", 100).is_none());
+        assert!(cache.total_bytes <= MAX_RECENT_CACHE_BYTES);
+        cache.remove("s1");
+        assert!(cache.get_covering("s1", seek_pos).is_none());
+        assert!(cache.get_covering("s2", 100).is_some());
         assert_eq!(cache.total_bytes, 4096);
     }
 }
