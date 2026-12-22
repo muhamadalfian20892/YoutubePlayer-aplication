@@ -1,0 +1,82 @@
+name: Verify and package Tunevia 2.0.3
+on:
+  push:
+    branches: [codex/package-tunevia-2.0.3]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 18111db
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+      - run: cargo build --release
+      - name: Restore verified runtime from the prior public release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = Join-Path $env:RUNNER_TEMP 'base'
+          gh release download v2.0.2 --repo $env:GITHUB_REPOSITORY --dir $base --pattern 'Tunevia-v2.0.2-Windows.zip'
+          if ($LASTEXITCODE) { throw 'Baseline download failed' }
+          $zip = Join-Path $base 'Tunevia-v2.0.2-Windows.zip'
+          if ((Get-FileHash $zip).Hash -ne '26d9262d1fb786f83ea41f2182cdb524121a435aa48a9782cb3a1b3d00f2207b') { throw 'Baseline SHA-256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $base
+          Copy-Item (Join-Path $base 'Tunevia/libs/*') -Destination libs -Recurse -Force
+      - name: Package ZIP, installer and partial update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path 'C:/Program Files (x86)/Inno Setup 6/ISCC.exe') -and !(Get-Command iscc -ErrorAction SilentlyContinue)) {
+              choco install innosetup --no-progress -y
+              if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
+          }
+          & .\build_release.ps1 -ExePath .\target\release\Tunevia.exe -BaseZip (Join-Path $env:RUNNER_TEMP 'base/Tunevia-v2.0.2-Windows.zip')
+      - name: Verify packages and exercise installation and upgrade
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem dist -File | Where-Object { $_.Name -match '^(Tunevia-v2\.0\.3-|Update-v2\.0\.3-)' -and $_.Extension -ne '.sha256' })
+          if ($files.Count -ne 3) { throw "Expected three packages, got $($files.Count)" }
+          foreach ($file in $files) {
+              $checksum = [IO.File]::ReadAllBytes("$($file.FullName).sha256")
+              $expected = "{0}  {1}" -f (Get-FileHash $file.FullName).Hash.ToLowerInvariant(), $file.Name
+              if ([Text.Encoding]::UTF8.GetString($checksum).TrimEnd() -cne $expected) { throw "Checksum mismatch for $file" }
+          }
+          $hash = (Get-FileHash target/release/Tunevia.exe).Hash
+          $sandbox = Join-Path $env:RUNNER_TEMP 'tunevia-release-check'
+          $installed = Join-Path $sandbox 'install'
+          New-Item -ItemType Directory -Path $installed -Force | Out-Null
+          $setup = Start-Process (Resolve-Path dist/Tunevia-v2.0.3-Setup.exe) -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$installed`"" -PassThru -Wait -WindowStyle Hidden
+          if ($setup.ExitCode -ne 0 -or (Get-FileHash (Join-Path $installed Tunevia.exe)).Hash -ne $hash) { throw 'Installer verification failed' }
+          $uninstall = Start-Process (Join-Path $installed unins000.exe) -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait -WindowStyle Hidden
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path (Join-Path $installed Tunevia.exe))) { throw 'Uninstall verification failed' }
+          $upgrade = Join-Path $sandbox 'upgrade'
+          $incoming = Join-Path $sandbox 'incoming'
+          Expand-Archive (Join-Path $env:RUNNER_TEMP 'base/Tunevia-v2.0.2-Windows.zip') $upgrade
+          Expand-Archive dist/Tunevia-v2.0.3-Windows.zip $incoming
+          $app = Join-Path $upgrade 'Tunevia'
+          New-Item -ItemType Directory -Path (Join-Path $app '_internal') -Force | Out-Null
+          Set-Content -LiteralPath (Join-Path $app 'portable.dat') -Value 'fixture'
+          Set-Content -LiteralPath (Join-Path $app 'youtube_player_settings.json') -Value '{"volume":19}'
+          robocopy (Join-Path $incoming 'Tunevia') $app /E /XF portable.dat portable.txt youtube_player_settings.json playlists.json cookies.txt www.youtube.com_cookies.txt /XD data /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -ge 8) { throw 'ZIP upgrade copy failed' }
+          if ((Get-FileHash (Join-Path $app 'Tunevia.exe')).Hash -ne $hash -or (Get-Content (Join-Path $app 'portable.dat') -Raw).Trim() -ne 'fixture' -or (Get-Content (Join-Path $app 'youtube_player_settings.json') -Raw | ConvertFrom-Json).volume -ne 19) { throw 'ZIP upgrade verification failed' }
+          $global:LASTEXITCODE = 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tunevia-v2.0.3-verified-release
+          compression-level: 0
+          path: |
+            dist/Tunevia-v2.0.3-*
+            dist/Update-v2.0.3-*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tunevia-v2.0.3-executable
+          path: target/release/Tunevia.exe
