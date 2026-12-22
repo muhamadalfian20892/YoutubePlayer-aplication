@@ -2,7 +2,7 @@
 //!
 //! LibVLC issues open-ended `Range: bytes=0-` requests, which YouTube GVS throttles down to
 //! ~25 KB/s on many tracks. This proxy translates LibVLC's byte-range requests into YouTube-native
-//! bounded `&range=start-end` chunks (256 KiB first chunk, then 1 MiB chunks) over a persistent
+//! bounded `&range=start-end` chunks (up to 1 MiB) over a persistent
 //! keep-alive `reqwest::blocking::Client`, with a 2-entry (512 KiB max) RAM head cache plus a
 //! bounded 2 MiB (8 x 256 KiB) sliding chunk cache shared by concurrent audio and video requests.
 
@@ -23,10 +23,10 @@ pub const MAX_RECENT_CACHE_BYTES: usize = MAX_RECENT_CHUNKS * RECENT_CHUNK_BYTES
 pub const MAX_REGISTRATIONS: usize = 16;
 pub const MAX_HEAD_CACHE_ENTRIES: usize = 2;
 const MIN_PARTIAL_CACHE_BYTES: usize = 16 * 1024;
-const MIN_UPSTREAM_CHUNK_BYTES: u64 = 64 * 1024;
+const MIN_UPSTREAM_CHUNK_BYTES: u64 = 16 * 1024;
 const MAX_UPSTREAM_ATTEMPTS: u8 = 7;
-const UPSTREAM_RETRY_BUDGET: Duration = Duration::from_secs(35);
-const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+pub const UPSTREAM_RETRY_BUDGET: Duration = Duration::from_secs(35);
+const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone)]
 struct RegisteredStream {
@@ -614,8 +614,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
 
     let mut pos = start;
     let mut buf = [0u8; 32 * 1024];
-    let mut first_upstream = true;
-    let mut upstream_chunk_bytes = NEXT_CHUNK_BYTES;
+    let mut upstream_chunk_bytes = FIRST_CHUNK_BYTES;
     while pos <= end {
         // Fast path 1: serve initial bytes immediately from the bounded 2-entry RAM head cache.
         if let Some(head) = state.head_cache_get(&reg.token) {
@@ -644,13 +643,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
             continue;
         }
 
-        let chunk_size = if first_upstream && pos == 0 {
-            FIRST_CHUNK_BYTES
-        } else {
-            upstream_chunk_bytes
-        };
-        first_upstream = false;
-        let mut chunk_end = pos.saturating_add(chunk_size - 1).min(end);
+        let mut chunk_end = pos.saturating_add(upstream_chunk_bytes - 1).min(end);
         if let Some(next_cached) = state.recent_cache_next_start(&reg.token, pos) {
             if next_cached > pos && next_cached <= chunk_end {
                 chunk_end = next_cached - 1;
@@ -666,7 +659,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
                 }
                 std::thread::sleep(delay);
                 // Smaller requests give a slow or intermittent connection a shorter span to fill.
-                upstream_chunk_bytes = (upstream_chunk_bytes / 2).max(MIN_UPSTREAM_CHUNK_BYTES);
+                upstream_chunk_bytes = ((chunk_end - pos + 1) / 4).max(MIN_UPSTREAM_CHUNK_BYTES);
                 chunk_end = chunk_end.min(pos.saturating_add(upstream_chunk_bytes - 1));
             }
             let remaining = UPSTREAM_RETRY_BUDGET.saturating_sub(started.elapsed());
@@ -761,7 +754,9 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
                 if copied < expected {
                     // Resume at the first unsent byte while keeping the VLC response open.
                     upstream_chunk_bytes = (copied * 2).clamp(MIN_UPSTREAM_CHUNK_BYTES, NEXT_CHUNK_BYTES);
-                } else if attempt == 0 && expected == upstream_chunk_bytes {
+                } else if attempt == 0 && expected == upstream_chunk_bytes
+                    && started.elapsed() < UPSTREAM_REQUEST_TIMEOUT / 2
+                {
                     upstream_chunk_bytes = (upstream_chunk_bytes * 2).min(NEXT_CHUNK_BYTES);
                 }
                 fetched_ok = true;
@@ -779,6 +774,42 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_a_video_seek_with_a_smaller_range() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_url = format!("http://{}/video", upstream.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let start = FIRST_CHUNK_BYTES;
+            let quarter = FIRST_CHUNK_BYTES / 4;
+            for (offset, requested, body_len) in [
+                (start, FIRST_CHUNK_BYTES, 0),
+                (start, quarter, quarter),
+                (start + quarter, quarter, quarter),
+                (start + quarter * 2, quarter * 2, quarter * 2),
+            ] {
+                let (mut socket, _) = upstream.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let end = offset + requested - 1;
+                assert!(line.starts_with(&format!("GET /video?range={offset}-{end} ")));
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                }
+                let status = if body_len == 0 { "503 Service Unavailable" } else { "200 OK" };
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n").unwrap();
+                socket.write_all(&vec![42; body_len as usize]).unwrap();
+            }
+        });
+        let local = register_stream(upstream_url, FIRST_CHUNK_BYTES * 2, "video/mp4".into(), "test".into()).unwrap();
+        let body = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap()
+            .get(local).header("Range", format!("bytes={FIRST_CHUNK_BYTES}-")).send().unwrap()
+            .error_for_status().unwrap().bytes().unwrap();
+        assert_eq!(body.as_ref(), vec![42; FIRST_CHUNK_BYTES as usize]);
+        server.join().unwrap();
+    }
 
     #[test]
     fn resumes_the_same_response_after_transient_errors_and_a_truncated_body() {

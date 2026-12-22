@@ -3844,7 +3844,9 @@ impl MainUi {
             // StreamGuard Watchdog + End-of-track handling
             let video_stalled = video_open
                 && pstate != PlayerState::Paused
-                && st.video_progress_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(25));
+                && st.video_progress_at.is_some_and(|at| {
+                    at.elapsed() >= stream_proxy::UPSTREAM_RETRY_BUDGET + Duration::from_secs(5)
+                });
             if video_open && (st.current_stream_url.is_none() || self.url_refresh_in_flight.get())
                 && st.video_progress_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(50))
             {
