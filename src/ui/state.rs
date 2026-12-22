@@ -27,6 +27,7 @@ pub enum UiEvent {
     DiscoveryChartsFailed,
     RadarDone(Vec<TrackItem>),
     StreamResolved {
+        request_id: u64,
         track: TrackItem,
         stream_url: String,
         video_audio_url: Option<String>,
@@ -36,7 +37,7 @@ pub enum UiEvent {
         user_agent: String,
         video_mode: bool,
     },
-    StreamError(String),
+    StreamError { request_id: u64, message: String },
     SponsorSegments(Vec<SponsorSegment>),
     LyricsDone(Result<LyricsResult, String>),
     LyricsCandidatesDone(Result<Vec<LyricsResult>, String>),

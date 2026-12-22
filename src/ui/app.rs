@@ -371,6 +371,7 @@ struct MainUi {
     // Runtime guards & trackers (UI thread only)
     clipboard_prompt_open: Cell<bool>,
     url_refresh_in_flight: Cell<bool>,
+    stream_request_id: Cell<u64>,
     url_check_tick: Cell<u32>,
     update_last_milestone: Cell<u8>,
     last_window_title: RefCell<String>,
@@ -1740,6 +1741,7 @@ fn build_ui(
         fav_list,
         clipboard_prompt_open: Cell::new(false),
         url_refresh_in_flight: Cell::new(false),
+        stream_request_id: Cell::new(0),
         url_check_tick: Cell::new(0),
         update_last_milestone: Cell::new(0),
         last_window_title: RefCell::new(String::new()),
@@ -2198,6 +2200,7 @@ impl MainUi {
                     st.settings.preferred_audio_language.clone(),
                 )
             };
+            let request_id = self.next_stream_request();
             self.url_refresh_in_flight.set(true);
             let tx = self.tx.clone();
             let hwnd_raw = self.hwnd.0 as isize;
@@ -2214,6 +2217,7 @@ impl MainUi {
                             hwnd_raw,
                             &tx,
                             UiEvent::StreamResolved {
+                                request_id,
                                 track,
                                 stream_url: resolved.stream_url,
                                 video_audio_url: resolved.video_audio_url,
@@ -2226,7 +2230,7 @@ impl MainUi {
                         );
                     }
                     Err(e) => {
-                        Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError(e));
+                        Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError { request_id, message: e });
                     }
                 }
             });
@@ -2608,6 +2612,12 @@ impl MainUi {
         });
     }
 
+    fn next_stream_request(&self) -> u64 {
+        let next = self.stream_request_id.get().wrapping_add(1);
+        self.stream_request_id.set(next);
+        next
+    }
+
     fn play_track(&self, track: TrackItem, video_mode: bool) {
         self.play_track_at(track, video_mode || self.video_hwnd.get().is_some(), 0);
     }
@@ -2616,6 +2626,7 @@ impl MainUi {
         if track.timestamp.is_empty() {
             track.timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         }
+        let request_id = self.next_stream_request();
         self.url_refresh_in_flight.set(false);
         let (cookies, prefer_hi, auto_lyrics, enable_sb, preferred_lang) = {
             let mut st = self.state.lock().unwrap();
@@ -2632,7 +2643,7 @@ impl MainUi {
             st.streamguard_retries = 0;
             st.streamguard_last_retry = None;
             st.pending_stream_resume_ms = resume_ms;
-            st.video_progress_at = None;
+            st.video_progress_at = video_mode.then(Instant::now);
             st.video_resume_target = None;
             st.current_video_audio_url = None;
             st.current_stream_url = None;
@@ -2692,6 +2703,7 @@ impl MainUi {
                         hwnd_raw,
                         &tx,
                         UiEvent::StreamResolved {
+                            request_id,
                             track: updated,
                             stream_url: resolved.stream_url,
                             video_audio_url: resolved.video_audio_url,
@@ -2704,7 +2716,7 @@ impl MainUi {
                     );
                 }
                 Err(e) => {
-                    Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError(e));
+                    Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError { request_id, message: e });
                 }
             }
         });
@@ -3329,6 +3341,7 @@ impl MainUi {
                     self.state.lock().unwrap().radar_items = items;
                 }
                 UiEvent::StreamResolved {
+                    request_id,
                     track,
                     stream_url,
                     video_audio_url,
@@ -3338,7 +3351,8 @@ impl MainUi {
                     user_agent,
                     video_mode,
                 } => {
-                    if video_mode != self.video_hwnd.get().is_some()
+                    if request_id != self.stream_request_id.get()
+                        || video_mode != self.video_hwnd.get().is_some()
                         || {
                             let st = self.state.lock().unwrap();
                             (video_mode && st.is_track_ended)
@@ -3453,11 +3467,19 @@ impl MainUi {
                         }
                     }
                 }
-                UiEvent::StreamError(err) => {
+                UiEvent::StreamError { request_id, message: err } => {
+                    if request_id != self.stream_request_id.get() {
+                        continue;
+                    }
                     if self.url_refresh_in_flight.get() {
                         self.url_refresh_in_flight.set(false);
                         self.set_status(&format!("Stream refresh failed: {}", err));
                     } else {
+                        if self.video_hwnd.get().is_some() {
+                            let mut st = self.state.lock().unwrap();
+                            st.video_progress_at = None;
+                            st.is_track_ended = true;
+                        }
                         set_text(self.pl_title, &err);
                         self.set_status(&err);
                         nvda::speak(&err);
@@ -3719,6 +3741,7 @@ impl MainUi {
                 }
             }
             if video_open && st.video_progress_at.is_some()
+                && st.current_stream_url.is_some() && !self.url_refresh_in_flight.get()
                 && (pstate == PlayerState::Paused || (video_ready && pstate == PlayerState::Playing
                     && st.video_resume_target.is_none() && pos > st.last_known_pos_ms))
             {
@@ -3822,9 +3845,10 @@ impl MainUi {
             let video_stalled = video_open
                 && pstate != PlayerState::Paused
                 && st.video_progress_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(25));
-            if video_open && self.url_refresh_in_flight.get()
+            if video_open && (st.current_stream_url.is_none() || self.url_refresh_in_flight.get())
                 && st.video_progress_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(50))
             {
+                self.next_stream_request();
                 self.url_refresh_in_flight.set(false);
                 st.video_progress_at = None;
                 st.is_track_ended = true;
@@ -3875,6 +3899,7 @@ impl MainUi {
         }
 
         if let Some((tr, cookies, prefer_hi, preferred_lang)) = proactive_refresh {
+            let request_id = self.stream_request_id.get();
             self.url_refresh_in_flight.set(true);
             ytdlp::invalidate_cached_stream(&tr.url);
             let tx = self.tx.clone();
@@ -3892,6 +3917,7 @@ impl MainUi {
                             hwnd_raw,
                             &tx,
                             UiEvent::StreamResolved {
+                                request_id,
                                 track: tr,
                                 stream_url: resolved.stream_url,
                                 video_audio_url: resolved.video_audio_url,
@@ -3904,7 +3930,7 @@ impl MainUi {
                         );
                     }
                     Err(e) => {
-                        Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError(e));
+                        Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError { request_id, message: e });
                     }
                 }
             });
@@ -3942,6 +3968,7 @@ impl MainUi {
                     })
                 {
                     if let Some(tr) = track {
+                        let request_id = self.stream_request_id.get();
                         self.url_refresh_in_flight.set(true);
                         ytdlp::invalidate_cached_stream(&tr.url);
                         let tx = self.tx.clone();
@@ -3958,6 +3985,7 @@ impl MainUi {
                                     hwnd_raw,
                                     &tx,
                                     UiEvent::StreamResolved {
+                                        request_id,
                                         track: tr,
                                         stream_url: resolved.stream_url,
                                         video_audio_url: resolved.video_audio_url,
@@ -3968,7 +3996,7 @@ impl MainUi {
                                         video_mode: video_open,
                                     },
                                 ),
-                                Err(err) => Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError(err)),
+                                Err(err) => Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError { request_id, message: err }),
                             }
                         });
                         self.set_status(&t("Connection interrupted. Reconnecting…"));
@@ -4121,7 +4149,9 @@ impl MainUi {
                     let mut st = self.state.lock().unwrap();
                     if st.is_track_ended {
                         st.is_track_ended = false;
-                        let resume = if video_mode && (st.streamguard_retries >= 3 || st.video_resume_target.is_some()) {
+                        let resume = if video_mode && (st.streamguard_retries >= 3
+                            || st.video_resume_target.is_some() || st.pending_stream_resume_ms > 0)
+                        {
                             st.last_known_pos_ms
                         } else {
                             0
@@ -4156,9 +4186,13 @@ impl MainUi {
                 }
             }
             CMD_STOP => {
+                if self.video_hwnd.get().is_some() {
+                    self.next_stream_request();
+                }
                 let stopped = {
                     let mut st = self.state.lock().unwrap();
-                    st.is_track_ended = self.video_hwnd.get().is_some() && self.url_refresh_in_flight.replace(false);
+                    st.is_track_ended = self.video_hwnd.get().is_some()
+                        && (self.url_refresh_in_flight.replace(false) || st.current_stream_url.is_none());
                     st.video_progress_at = None;
                     st.video_resume_target = None;
                     if let Some(vlc) = &st.vlc {
