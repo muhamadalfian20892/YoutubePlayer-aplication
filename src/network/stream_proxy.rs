@@ -522,6 +522,14 @@ fn write_simple_error(stream: &mut TcpStream, status: &str, extra_header: Option
     let _ = stream.flush();
 }
 
+fn trace(line: std::fmt::Arguments<'_>) {
+    if let Some(path) = std::env::var_os("TUNEVIA_TEST_PROXY_LOG") {
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{:?} {}", std::time::SystemTime::now(), line);
+        }
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -591,6 +599,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
         (false, 0, total_len - 1)
     };
 
+    trace(format_args!("{} {} request {}-{} of {}", token, method, start, end, total_len));
     let content_len = end - start + 1;
     let headers = if is_partial {
         format!(
@@ -674,6 +683,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
                 .timeout(remaining.min(UPSTREAM_REQUEST_TIMEOUT))
                 .header("User-Agent", &reg.user_agent)
                 .send();
+            trace(format_args!("{} upstream {}-{} #{} {:?} in {:?}", token, pos, chunk_end, attempt, resp.as_ref().map(|r| (r.status().as_u16(), r.content_length())).map_err(|e| (e.is_timeout(), e.is_connect())), started.elapsed()));
             let mut resp = match resp {
                 Ok(r) if r.status().as_u16() == 200 || r.status().as_u16() == 206 => r,
                 Ok(r) if !r.status().is_server_error()
@@ -749,6 +759,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
                 }
             }
 
+            trace(format_args!("{} completed {} of {} at {}", token, copied, expected, pos));
             if copied > 0 {
                 pos += copied;
                 if copied < expected {
