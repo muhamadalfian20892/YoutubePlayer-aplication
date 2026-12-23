@@ -1,3 +1,9 @@
+baru di 2.0.4 (24 Desember 2026):
+	Saya memperbaiki lagu YouTube yang suka berhenti sendiri di sekitar menit ke-5. Tunevia sekarang mengunduh audio sedikit lebih dulu dari yang sedang kalian dengar, jadi gangguan koneksi sebentar tidak lagi memutus suara. Kalau YouTube berhenti merespons di tengah jalan, Tunevia mengambil link baru dan lanjut dari posisi yang sama.
+	Saya juga mempercepat waktu mulai lagu. Kalau kalian memilih lagu tepat setelah membuka Tunevia, lagunya sekarang langsung diputar begitu mesin audio siap, bukan memunculkan error lalu diam sekitar 30 detik. Tunevia juga melewati sesi YouTube yang cuma mengizinkan menit pertama lagu, jadi tidak perlu lagi menunggu yt-dlp saat itu terjadi. Jendela Video Player juga seharusnya terbuka lebih cepat.
+	Tombol Sebelumnya sekarang terus mundur ke lagu-lagu yang pernah kalian putar, tidak lagi bolak-balik di dua lagu yang sama. Lagu yang sudah selesai akan mulai dari awal saat diputar lagi. Mengubah atau mematikan Timer Tidur saat suara sedang mengecil juga mengembalikan volume kalian.
+	Unduhan pembaruan sekarang dilanjutkan dari bagian terakhir kalau koneksi kalian lambat atau putus. Saya juga menerjemahkan banyak pesan yang masih berbahasa Inggris, termasuk yang dibacakan NVDA.
+
 baru di 2.0.3 (22 Desember 2026):
 	Saya memperbaiki masalah yang bisa bikin suara berhenti di tengah video YouTube. Tunevia sekarang mengecek dulu apakah bagian akhir stream audio bisa dibaca. Saya juga mengubah cara Tunevia membaca audio M4A supaya pemutaran tidak berhenti terlalu cepat. Kalau koneksi tetap putus, Tunevia mencoba lanjut dari posisi terakhir.
 	Saya juga memperbaiki Mulai Radio setelah trek selesai atau pemutaran gagal. Tunevia sekarang memilih rekomendasi berikutnya dan memutarnya dari awal. Kalau trek masih diputar, radio menunggu trek itu selesai sebelum lanjut.

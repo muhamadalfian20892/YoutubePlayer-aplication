@@ -70,7 +70,7 @@ use crate::audio::sound_fx;
 use crate::audio::vlc::{PlayerState, VlcEngine};
 use crate::core::constants::*;
 use crate::core::features;
-use crate::core::i18n::{self, t};
+use crate::core::i18n::{self, t, tf};
 use crate::core::nvda;
 use crate::core::paths;
 use crate::core::settings::{
@@ -647,11 +647,8 @@ pub fn run_app() -> Result<(), String> {
             }
         };
         if let Some(prev_ver) = upgraded_from {
-            let msg = format!(
-                "Tunevia has been updated from v{} to v{}.\n\nWould you like to view What's New / Changelog?",
-                prev_ver, APP_VERSION
-            );
-            nvda::speak(&format!("Tunevia updated to version {}", APP_VERSION));
+            let msg = tf("Tunevia has been updated from v{} to v{}.\n\nWould you like to view What's New / Changelog?", &[&prev_ver, &APP_VERSION]);
+            nvda::speak(&tf("Tunevia updated to version {}", &[&APP_VERSION]));
             if ask_yes_no(hwnd, &t("What's New"), &msg) {
                 ui_rc.handle_command(CMD_SHOW_CHANGELOG);
             }
@@ -2704,9 +2701,9 @@ impl MainUi {
         self.update_window_title();
 
         // YouTube / online stream resolution in background thread.
-        self.set_status(&format!("Loading {}...", track.title));
-        set_text(self.pl_title, &format!("Loading: {}", track.title));
-        nvda::speak(&format!("Loading {}", track.title));
+        self.set_status(&tf("Loading {}...", &[&track.title]));
+        set_text(self.pl_title, &tf("Loading: {}", &[&track.title]));
+        nvda::speak(&tf("Loading {}", &[&track.title]));
 
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
@@ -2893,7 +2890,7 @@ impl MainUi {
             (tr, st.current_stream_user_agent.clone(), same, video_id.unwrap_or_default())
         };
         if already_active {
-            nvda::speak(&format!("Audio track: {}", track.display_name));
+            nvda::speak(&tf("Audio track: {}", &[&track.display_name]));
             return;
         }
 
@@ -2916,7 +2913,7 @@ impl MainUi {
                 }
                 load_res
             } else {
-                Err("Audio engine is not ready.".to_string())
+                Err(t("Audio engine is not ready."))
             };
             if r.is_ok() {
                 st.active_audio_track_id = track.id.clone();
@@ -2930,7 +2927,7 @@ impl MainUi {
         match res {
             Ok(()) => {
                 combobox_set_sel(self.pl_audio_track, idx);
-                let msg = format!("Audio track: {}", track.display_name);
+                let msg = tf("Audio track: {}", &[&track.display_name]);
                 self.set_status(&msg);
                 nvda::speak(&msg);
             }
@@ -3211,7 +3208,7 @@ impl MainUi {
                         }
                         Err(e) => {
                             self.state.lock().unwrap().vlc_error = Some(e.clone());
-                            self.set_status(&format!("Degraded mode: {}", e));
+                            self.set_status(&tf("Degraded mode: {}", &[&e]));
                         }
                     }
                     if let Some(waiting) = self.waiting_for_engine.take() {
@@ -3261,7 +3258,7 @@ impl MainUi {
                     let msg = if count == 0 {
                         t("No channel videos found.")
                     } else {
-                        format!("Loaded {} channel videos.", count)
+                        tf("Loaded {} channel videos.", &[&count])
                     };
                     set_text(self.yt_status, &msg);
                     self.set_status(&msg);
@@ -3318,7 +3315,7 @@ impl MainUi {
                     let msg = if count == 0 {
                         t("No results found.")
                     } else {
-                        format!("Found {} results.", count)
+                        tf("Found {} results.", &[&count])
                     };
                     set_text(self.yt_status, &msg);
                     self.set_status(&msg);
@@ -3394,7 +3391,7 @@ impl MainUi {
                     for it in &items {
                         listbox_add(self.radar_list, &format!("{} - {}", it.title, it.uploader));
                     }
-                    let msg = format!("Loaded {} radar recommendations.", items.len());
+                    let msg = tf("Loaded {} radar recommendations.", &[&items.len()]);
                     set_text(self.radar_status, &msg);
                     nvda::speak(&msg);
                     self.state.lock().unwrap().radar_items = items;
@@ -3511,7 +3508,7 @@ impl MainUi {
                             }
                             r
                         } else {
-                            Err("Audio engine is not ready.".to_string())
+                            Err(t("Audio engine is not ready."))
                         }
                     };
                     if !self.pl_play_pause.0.is_null() {
@@ -3526,8 +3523,8 @@ impl MainUi {
                             if is_silent_refresh {
                                 self.set_status(&t("Stream refreshed seamlessly."));
                             } else {
-                                self.set_status(&format!("Playing: {}", track.title));
-                                nvda::speak(&format!("Now playing {}", track.title));
+                                self.set_status(&tf("Playing: {}", &[&track.title]));
+                                nvda::speak(&tf("Now playing {}", &[&track.title]));
                                 if let Ok(st) = self.state.lock() {
                                     sound_fx::play(&st.settings, "load_complete");
                                     if st.tray_active {
@@ -3556,7 +3553,7 @@ impl MainUi {
                     }
                     if self.url_refresh_in_flight.get() {
                         self.url_refresh_in_flight.set(false);
-                        self.set_status(&format!("Stream refresh failed: {}", err));
+                        self.set_status(&tf("Stream refresh failed: {}", &[&err]));
                     } else {
                         {
                             let mut st = self.state.lock().unwrap();
@@ -3662,7 +3659,7 @@ impl MainUi {
                                 task.state = DownloadState::Running;
                                 if let Some(m) = extract_download_milestone(&status, task.last_milestone) {
                                     task.last_milestone = m;
-                                    msg = Some(format!("Download {}% complete", m));
+                                    msg = Some(tf("Download {}% complete", &[&m]));
                                 }
                             }
                         }
@@ -3756,7 +3753,7 @@ impl MainUi {
                     _ => {}
                 },
                 UiEvent::UpdateDownloadProgress(pct) => {
-                    self.set_status(&format!("Downloading update... {}%", pct));
+                    self.set_status(&tf("Downloading update... {}%", &[&pct]));
                     let last = self.update_last_milestone.get();
                     let mut crossed = None;
                     for m in [25u8, 50, 75, 100] {
@@ -3766,7 +3763,7 @@ impl MainUi {
                     }
                     if let Some(m) = crossed {
                         self.update_last_milestone.set(m);
-                        nvda::speak(&format!("Update download {}% complete", m));
+                        nvda::speak(&tf("Update download {}% complete", &[&m]));
                     }
                 }
                 UiEvent::UpdateDownloadDone(res) => match res {
@@ -3881,7 +3878,7 @@ impl MainUi {
                         if let Some(vlc) = &st.vlc {
                             vlc.set_time_ms(end_ms);
                         }
-                        speak_msgs.push(format!("Skipped {} segment", cat_owned));
+                        speak_msgs.push(tf("Skipped {} segment", &[&cat_owned]));
                     }
                 }
             }
@@ -4150,7 +4147,7 @@ impl MainUi {
                         self.hwnd,
                         self.font,
                         &t("YouTube URL Detected"),
-                        &format!("Choose an action for {}:", trimmed),
+                        &tf("Choose an action for {}:", &[&trimmed]),
                         &choices,
                     );
                     self.clipboard_prompt_open.set(false);
@@ -4425,7 +4422,7 @@ impl MainUi {
                 self.refresh_player_flags();
                 let status = if on {
                     if lossless {
-                        format!("Spatial: {} (disable Lossless mode to hear DSP)", preset)
+                        tf("Spatial: {} (disable Lossless mode to hear DSP)", &[&preset])
                     } else {
                         format!("Spatial: {}", preset)
                     }
@@ -4514,11 +4511,11 @@ impl MainUi {
                     match (st.loop_a_ms, st.loop_b_ms) {
                         (None, _) => {
                             st.loop_a_ms = Some(pos);
-                            format!("Loop point A set at {}", format_time_ms(pos))
+                            tf("Loop point A set at {}", &[&format_time_ms(pos)])
                         }
                         (Some(a), None) if pos > a => {
                             st.loop_b_ms = Some(pos);
-                            format!("A-B loop active from {} to {}", format_time_ms(a), format_time_ms(pos))
+                            tf("A-B loop active from {} to {}", &[&format_time_ms(a), &format_time_ms(pos)])
                         }
                         _ => {
                             st.loop_a_ms = None;
@@ -4579,7 +4576,7 @@ impl MainUi {
                     nvda::speak(&t("No track currently playing"));
                     return;
                 };
-                let default_note = format!("Bookmark at {}", format_time_ms(pos));
+                let default_note = tf("Bookmark at {}", &[&format_time_ms(pos)]);
                 if let Some(desc) = show_input_dialog(self.hwnd, self.font, &t("Add Bookmark"), &t("Bookmark description:"), &default_note) {
                     let added = {
                         let mut st = self.state.lock().unwrap();
@@ -4619,7 +4616,7 @@ impl MainUi {
                     if let Some(vlc) = &self.state.lock().unwrap().vlc {
                         vlc.set_time_ms(ms);
                     }
-                    nvda::speak(&format!("Jumped to {}", format_time_ms(ms)));
+                    nvda::speak(&tf("Jumped to {}", &[&format_time_ms(ms)]));
                 }
             }
             CMD_OPEN_CHAPTERS => {
@@ -4634,7 +4631,7 @@ impl MainUi {
                         if let Some(vlc) = &self.state.lock().unwrap().vlc {
                             vlc.set_time_ms(ch.start_ms);
                         }
-                        nvda::speak(&format!("Chapter: {}", ch.title));
+                        nvda::speak(&tf("Chapter: {}", &[&ch.title]));
                     }
                 }
             }
@@ -4654,7 +4651,7 @@ impl MainUi {
                             if let Some(vlc) = &st.vlc {
                                 vlc.set_time_ms(ch.start_ms);
                             }
-                            Some(format!("Chapter: {}", ch.title))
+                            Some(tf("Chapter: {}", &[&ch.title]))
                         } else {
                             None
                         }
@@ -4668,11 +4665,7 @@ impl MainUi {
                 let msg = {
                     let st = self.state.lock().unwrap();
                     st.vlc.as_ref().map(|vlc| {
-                        format!(
-                            "{} of {}",
-                            format_time_ms(vlc.get_time_ms()),
-                            format_time_ms(vlc.get_length_ms())
-                        )
+                        tf("{} of {}", &[&format_time_ms(vlc.get_time_ms()), &format_time_ms(vlc.get_length_ms())])
                     })
                 };
                 if let Some(m) = msg {
@@ -4690,27 +4683,21 @@ impl MainUi {
                             .map(|v| (v.get_time_ms(), v.get_length_ms(), v.state()))
                             .unwrap_or((st.last_known_pos_ms, st.last_known_len_ms, PlayerState::NothingSpecial));
                         let state_word = match pstate {
-                            PlayerState::Playing => "Playing",
-                            PlayerState::Paused => "Paused",
-                            PlayerState::Buffering | PlayerState::Opening => "Buffering",
-                            PlayerState::Ended => "Ended",
-                            PlayerState::Stopped => "Stopped",
-                            _ => "Idle",
+                            PlayerState::Playing => t("Playing"),
+                            PlayerState::Paused => t("Paused"),
+                            PlayerState::Buffering | PlayerState::Opening => t("Buffering"),
+                            PlayerState::Ended => t("Ended"),
+                            PlayerState::Stopped => t("Stopped"),
+                            _ => t("Idle"),
                         };
                         let time_info = if len_ms > 0 && pos_ms >= 0 {
                             let pct = ((pos_ms as f64 / len_ms as f64) * 100.0).clamp(0.0, 100.0).round() as i32;
                             let rem = (len_ms - pos_ms).max(0);
-                            format!(
-                                "{} of {} ({}%, {} remaining)",
-                                format_time_ms(pos_ms),
-                                format_time_ms(len_ms),
-                                pct,
-                                format_time_ms(rem)
-                            )
+                            tf("{} of {} ({}%, {} remaining)", &[&format_time_ms(pos_ms), &format_time_ms(len_ms), &pct, &format_time_ms(rem)])
                         } else if pos_ms >= 0 {
                             format_time_ms(pos_ms)
                         } else {
-                            "Time unavailable".to_string()
+                            t("Time unavailable")
                         };
                         let mut active = Vec::new();
                         if s.spatial_audio_enabled {
@@ -4723,13 +4710,13 @@ impl MainUi {
                             active.push(format!("Bass {}%", s.bass_boost));
                         }
                         if s.vocal_clarity_enabled {
-                            active.push("Vocal Clarity".to_string());
+                            active.push(t("Vocal Clarity"));
                         }
                         if s.night_mode_enabled {
-                            active.push("Night Mode".to_string());
+                            active.push(t("Night Mode"));
                         }
                         if s.audio_normalization {
-                            active.push("Normalization".to_string());
+                            active.push(t("Normalization"));
                         }
                         if s.mono_audio {
                             active.push("Mono".to_string());
@@ -4738,9 +4725,9 @@ impl MainUi {
                             active.push("Lossless".to_string());
                         }
                         let dsp_summary = if active.is_empty() {
-                            "DSP Off".to_string()
+                            t("DSP Off")
                         } else {
-                            format!("Active: {}", active.join(", "))
+                            tf("Active: {}", &[&active.join(", ")])
                         };
                         let source = if !st.active_stream_source_label.is_empty() {
                             st.active_stream_source_label.clone()
@@ -4751,29 +4738,17 @@ impl MainUi {
                             .audio_tracks
                             .iter()
                             .find(|tr| tr.id == st.active_audio_track_id)
-                            .map(|tr| format!(", Track: {}", tr.display_name))
+                            .map(|tr| tf(", Track: {}", &[&tr.display_name]))
                             .unwrap_or_default();
                         let sleep_part = if let Some(deadline) = st.sleep_deadline {
                             let rem_secs = deadline.saturating_duration_since(Instant::now()).as_secs();
-                            format!(". Sleep timer: {} remaining", format_duration(Some(rem_secs)))
+                            tf(". Sleep timer: {} remaining", &[&format_duration(Some(rem_secs))])
                         } else if st.sleep_end_of_track {
-                            ". Sleep timer: End of track".to_string()
+                            t(". Sleep timer: End of track")
                         } else {
                             String::new()
                         };
-                        format!(
-                            "{}: {} by {}. {}. Speed {:.2}x, Volume {}%. {}. Source: {}{}{}",
-                            state_word,
-                            track.title,
-                            track.uploader,
-                            time_info,
-                            s.playback_rate,
-                            s.volume,
-                            dsp_summary,
-                            source,
-                            track_lang,
-                            sleep_part
-                        )
+                        tf("{}: {} by {}. {}. Speed {}x, Volume {}%. {}. Source: {}{}{}", &[&state_word, &track.title, &track.uploader, &time_info, &format!("{:.2}", s.playback_rate), &s.volume, &dsp_summary, &source, &track_lang, &sleep_part])
                     } else {
                         t("Nothing playing")
                     }
@@ -4844,7 +4819,7 @@ impl MainUi {
                 let hwnd_raw = self.hwnd.0 as isize;
                 std::thread::spawn(move || {
                     let res = ytdlp::ensure_or_update_yt_dlp(true)
-                        .map(|p| format!("yt-dlp updated at {}", p.display()));
+                        .map(|p| tf("yt-dlp updated at {}", &[&p.display()]));
                     Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::YtDlpUpdateDone(res));
                 });
             }
@@ -5013,7 +4988,7 @@ impl MainUi {
                         })
                     };
                     if let Some(title) = queued_title {
-                        nvda::speak(&format!("Queued {}", title));
+                        nvda::speak(&tf("Queued {}", &[&title]));
                     }
                 }
             }
@@ -5040,7 +5015,7 @@ impl MainUi {
                         })
                     };
                     if let Some(title) = queued_title {
-                        nvda::speak(&format!("Queued {}", title));
+                        nvda::speak(&tf("Queued {}", &[&title]));
                     }
                 }
             }
@@ -5064,11 +5039,11 @@ impl MainUi {
                         if let Some(pos) = st.settings.favorites.iter().position(|f| f.url == cur.url) {
                             st.settings.favorites.remove(pos);
                             save_settings(&st.settings);
-                            Some(format!("Removed {} from favorites", cur.title))
+                            Some(tf("Removed {} from favorites", &[&cur.title]))
                         } else {
                             st.settings.favorites.push(cur.clone());
                             save_settings(&st.settings);
-                            Some(format!("Added {} to favorites", cur.title))
+                            Some(tf("Added {} to favorites", &[&cur.title]))
                         }
                     } else {
                         None
@@ -5129,7 +5104,7 @@ impl MainUi {
                         st.sync_dsp_from_settings();
                         save_settings(&st.settings);
                     }
-                    nvda::speak(&format!("Playback speed {:.2}x", r));
+                    nvda::speak(&tf("Playback speed {}x", &[&format!("{:.2}", r)]));
                 }
             }
             IDC_PL_DEVICE if code == 1 => {
@@ -5158,7 +5133,7 @@ impl MainUi {
                     None
                 };
                 if let Some(desc) = chosen_desc {
-                    nvda::speak(&format!("Audio output: {}", desc));
+                    nvda::speak(&tf("Audio output: {}", &[&desc]));
                 }
             }
             IDC_HIST_FILTER if code == EN_CHANGE_CODE => {
@@ -5254,7 +5229,7 @@ impl MainUi {
                         }
                     };
                     self.refresh_favorites_list();
-                    nvda::speak(&format!("Viewing {}", label));
+                    nvda::speak(&tf("Viewing {}", &[&label]));
                 }
             }
             IDC_FAV_PLAY | IDC_FAV_LIST if id == IDC_FAV_PLAY || code == 2 => {
@@ -5286,7 +5261,7 @@ impl MainUi {
                 }
                 self.play_track(first, false);
                 if items.len() > 1 {
-                    nvda::speak(&format!("Queued {} tracks", items.len() - 1));
+                    nvda::speak(&tf("Queued {} tracks", &[&(items.len() - 1)]));
                 }
             }
             IDC_FAV_MOVE_UP | IDC_FAV_MOVE_DOWN => {
@@ -5386,7 +5361,7 @@ impl MainUi {
                     if ok {
                         self.refresh_playlist_selector();
                         self.refresh_favorites_list();
-                        nvda::speak(&format!("Playlist {} created", clean));
+                        nvda::speak(&tf("Playlist {} created", &[&clean]));
                     } else {
                         nvda::speak(&t("Playlist already exists or name is empty"));
                     }
@@ -5418,7 +5393,7 @@ impl MainUi {
                     if ok {
                         self.refresh_playlist_selector();
                         self.refresh_favorites_list();
-                        nvda::speak(&format!("Renamed playlist to {}", clean));
+                        nvda::speak(&tf("Renamed playlist to {}", &[&clean]));
                     } else {
                         nvda::speak(&t("Could not rename playlist"));
                     }
@@ -5433,7 +5408,7 @@ impl MainUi {
                 if !ask_yes_no(
                     self.hwnd,
                     &t("Delete Playlist"),
-                    &format!("Are you sure you want to delete playlist '{}'?", pl_name),
+                    &tf("Are you sure you want to delete playlist '{}'?", &[&pl_name]),
                 ) {
                     return;
                 }
@@ -5444,7 +5419,7 @@ impl MainUi {
                 }
                 self.refresh_playlist_selector();
                 self.refresh_favorites_list();
-                nvda::speak(&format!("Deleted playlist {}", pl_name));
+                nvda::speak(&tf("Deleted playlist {}", &[&pl_name]));
             }
             IDC_FAV_IMPORT_M3U => {
                 let filter = "Playlist Files (*.m3u;*.m3u8;*.pls)\0*.m3u;*.m3u8;*.pls\0All Files (*.*)\0*.*\0";
@@ -5476,7 +5451,7 @@ impl MainUi {
                     }
                     drop(st);
                     self.refresh_favorites_list();
-                    nvda::speak(&format!("Imported {} tracks", entries.len()));
+                    nvda::speak(&tf("Imported {} tracks", &[&entries.len()]));
                 }
             }
             IDC_FAV_EXPORT_M3U => {
@@ -5898,7 +5873,7 @@ impl MainUi {
                         let mut st = self.state.lock().unwrap();
                         st.queue.push_front(track);
                     }
-                    nvda::speak(&format!("Playing {} next", title));
+                    nvda::speak(&tf("Playing {} next", &[&title]));
                 }
                 3 => {
                     let title = track.title.clone();
@@ -5906,7 +5881,7 @@ impl MainUi {
                         let mut st = self.state.lock().unwrap();
                         st.queue.push_back(track);
                     }
-                    nvda::speak(&format!("Added {} to queue", title));
+                    nvda::speak(&tf("Added {} to queue", &[&title]));
                 }
                 4 => {
                     if is_fav_list {
@@ -5940,7 +5915,7 @@ impl MainUi {
                         if added {
                             self.refresh_favorites_list();
                             self.refresh_favorite_button();
-                            nvda::speak(&format!("Added {} to favorites", track.title));
+                            nvda::speak(&tf("Added {} to favorites", &[&track.title]));
                         } else {
                             nvda::speak(&t("Already in favorites"));
                         }
@@ -6003,9 +5978,9 @@ impl MainUi {
                         let added = self.state.lock().unwrap().playlists.add_track(&pl_name, track.clone());
                         self.refresh_favorites_list();
                         if added {
-                            nvda::speak(&format!("Added {} to {}", track.title, pl_name));
+                            nvda::speak(&tf("Added {} to {}", &[&track.title, &pl_name]));
                         } else {
-                            nvda::speak(&format!("Already in {}", pl_name));
+                            nvda::speak(&tf("Already in {}", &[&pl_name]));
                         }
                     }
                 }

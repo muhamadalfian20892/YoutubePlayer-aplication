@@ -1,3 +1,9 @@
+new in 2.0.4 (24 December, 2026):
+	I fixed YouTube tracks pausing by themselves around minute 5. Tunevia now downloads the audio a little ahead of what you're hearing, so a short connection problem no longer stops the sound. If YouTube stops responding partway through, Tunevia gets a new link and carries on from the same spot.
+	I also made tracks start faster. If you pick a track right after opening Tunevia, it now plays as soon as the audio engine is ready instead of showing an error and staying quiet for about 30 seconds. Tunevia also skips YouTube sessions that only allow the first minute of a track, so it no longer has to wait for yt-dlp when that happens. The Video Player window should open faster too.
+	Previous Track now keeps going back through what you've played instead of jumping between the same two tracks. A track you've already finished starts from the beginning when you play it again. Changing or turning off the Sleep Timer during the fade-out brings your volume back.
+	Update downloads now continue from where they stopped when your connection is slow or drops. I also translated a lot of Indonesian messages that were still in English, including many that NVDA reads out.
+
 new in 2.0.3 (22 December, 2026):
 	I fixed another playback issue that could make audio go quiet partway through a YouTube video. Tunevia now checks that it can read the end of the audio stream before playing it. I also changed how Tunevia reads M4A audio to fix a separate issue that could cut playback short. If the connection still drops, Tunevia tries to pick up where you left off.
 	I also fixed Start Radio after a track finishes or playback fails. It now picks the next recommendation and starts it from the beginning. If your track is still playing, it gets to finish before the radio moves on.

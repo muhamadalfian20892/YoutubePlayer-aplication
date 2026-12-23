@@ -38,7 +38,7 @@ use crate::core::constants::{
     MAX_BOOKMARKS_PER_VIDEO, SOUND_EVENTS, SPATIAL_AUDIO_PRESETS,
 };
 use crate::core::features;
-use crate::core::i18n::t;
+use crate::core::i18n::{t, tf};
 use crate::core::nvda;
 use crate::core::settings::{
     save_settings, save_settings_debounced, BookmarkItem, SoundEventSetting, TrackItem,
@@ -459,7 +459,7 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     }
                                     rebuild_eq_presets(ctx, &trimmed);
                                     apply_eq_from_ui(ctx, true);
-                                    nvda::speak(&format!("Saved preset {}", trimmed));
+                                    nvda::speak(&tf("Saved preset {}", &[&trimmed]));
                                 }
                             });
                         }
@@ -483,7 +483,7 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if ask_yes_no(
                         hwnd,
                         &t("Delete Preset"),
-                        &format!("Delete custom equalizer preset '{}'?", name),
+                        &tf("Delete custom equalizer preset '{}'?", &[&name]),
                     ) {
                         EQ_CTX.with(|c| {
                             if let Some(ctx) = c.borrow_mut().as_mut() {
@@ -493,7 +493,7 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 }
                                 rebuild_eq_presets(ctx, EQ_CUSTOM_LABEL);
                                 apply_eq_from_ui(ctx, true);
-                                nvda::speak(&format!("Deleted preset {}", name));
+                                nvda::speak(&tf("Deleted preset {}", &[&name]));
                             }
                         });
                     }
@@ -1336,7 +1336,7 @@ pub fn show_search_history_dialog(
     if history_newest_first.is_empty() {
         nvda::speak(&t("Search History opened. No search history yet."));
     } else {
-        nvda::speak(&format!("Search History, {} items", history_newest_first.len()));
+        nvda::speak(&tf("Search History, {} items", &[&history_newest_first.len()]));
     }
     unsafe {
         let _ = SetFocus(list);
@@ -1497,7 +1497,7 @@ fn refresh_downloader_ui(ctx: &DownloaderCtx) {
     } else if worker_busy && cancel_requested {
         t("Cancelling download...")
     } else if let Some(msg) = last_status {
-        format!("Queue: {} queued, {} active, {} done | {}", queued_cnt, running_cnt, done_cnt, msg)
+        tf("Queue: {} queued, {} active, {} done | {}", &[&queued_cnt, &running_cnt, &done_cnt, &msg])
     } else {
         t("Ready. Add one or more YouTube URLs to begin.")
     };
@@ -1683,7 +1683,7 @@ unsafe extern "system" fn downloader_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                             let added = enqueue_download_urls(ctx, entries);
                             set_text(ctx.url_edit, "");
                             refresh_downloader_ui(ctx);
-                            nvda::speak(&format!("Added {} URL to download queue", added));
+                            nvda::speak(&tf("Added {} URL to download queue", &[&added]));
                         }
                     });
                     return LRESULT(0);
@@ -1707,7 +1707,7 @@ unsafe extern "system" fn downloader_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                             }
                             let added = enqueue_download_urls(ctx, entries);
                             refresh_downloader_ui(ctx);
-                            nvda::speak(&format!("Pasted {} URL(s) to download queue", added));
+                            nvda::speak(&tf("Pasted {} URL(s) to download queue", &[&added]));
                         }
                     });
                     return LRESULT(0);
@@ -1727,12 +1727,12 @@ unsafe extern "system" fn downloader_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                                     if let Some(ctx) = c.borrow().as_ref() {
                                         let added = enqueue_download_urls(ctx, entries);
                                         refresh_downloader_ui(ctx);
-                                        nvda::speak(&format!("Imported {} URL(s) to download queue", added));
+                                        nvda::speak(&tf("Imported {} URL(s) to download queue", &[&added]));
                                     }
                                 });
                             }
                             Err(e) => {
-                                show_error(hwnd, &t("Import Error"), &format!("Could not read file: {}", e));
+                                show_error(hwnd, &t("Import Error"), &tf("Could not read file: {}", &[&e]));
                             }
                         }
                     }
@@ -1761,7 +1761,7 @@ unsafe extern "system" fn downloader_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                                     st.settings.download_audio_format = fmt.to_string();
                                     save_settings(&st.settings);
                                 }
-                                nvda::speak(&format!("Audio format: {}", fmt));
+                                nvda::speak(&tf("Audio format: {}", &[&fmt]));
                             }
                         }
                     });
@@ -1933,7 +1933,7 @@ unsafe extern "system" fn downloader_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                             let tx = ctx.tx.clone();
                             std::thread::spawn(move || {
                                 let res = ytdlp::ensure_or_update_yt_dlp(true)
-                                    .map(|p| format!("yt-dlp updated at {}", p.display()));
+                                    .map(|p| tf("yt-dlp updated at {}", &[&p.display()]));
                                 YTDLP_UPDATING.store(false, Ordering::SeqCst);
                                 post_ui_event(parent_raw, &tx, UiEvent::YtDlpUpdateDone(res));
                                 notify_downloader_dialog();
@@ -2188,7 +2188,7 @@ fn refresh_queue_manager_ui(ctx: &QueueManagerCtx, target_sel: Option<usize>) {
     };
     set_text(
         ctx.lbl_count,
-        &format!("Up Next Queue: {} track(s)", rows.len()),
+        &tf("Up Next Queue: {} track(s)", &[&rows.len()]),
     );
     listbox_clear(ctx.list);
     if rows.is_empty() {
@@ -2217,7 +2217,7 @@ fn queue_remove_selected(ctx: &QueueManagerCtx) {
     };
     if let Some(title) = removed_title {
         refresh_queue_manager_ui(ctx, Some(sel));
-        nvda::speak(&format!("Removed {} from queue", title));
+        nvda::speak(&tf("Removed {} from queue", &[&title]));
     }
 }
 
@@ -2293,7 +2293,7 @@ unsafe extern "system" fn queue_manager_proc(
                                 };
                                 if moved {
                                     refresh_queue_manager_ui(ctx, Some(sel - 1));
-                                    nvda::speak(&format!("Moved up to position {}", sel));
+                                    nvda::speak(&tf("Moved up to position {}", &[&sel]));
                                 }
                             }
                         }
@@ -2315,7 +2315,7 @@ unsafe extern "system" fn queue_manager_proc(
                                 };
                                 if moved {
                                     refresh_queue_manager_ui(ctx, Some(sel + 1));
-                                    nvda::speak(&format!("Moved down to position {}", sel + 2));
+                                    nvda::speak(&tf("Moved down to position {}", &[&(sel + 2)]));
                                 }
                             }
                         }
@@ -2506,7 +2506,7 @@ pub fn show_queue_manager_dialog(
         *c.borrow_mut() = Some(ctx);
     });
 
-    nvda::speak(&format!("Up-Next Queue opened, {} track(s)", initial_len));
+    nvda::speak(&tf("Up-Next Queue opened, {} track(s)", &[&initial_len]));
     unsafe {
         let _ = SetFocus(list);
     }
@@ -2553,11 +2553,7 @@ fn refresh_bookmarks_ui(ctx: &mut BookmarksCtx, target_sel: Option<usize>) {
     let info = if ctx.url.trim().is_empty() {
         t("No active track.")
     } else {
-        format!(
-            "Bookmarks: {} | Current time: {}",
-            ctx.items.len(),
-            format_time_ms(ctx.current_pos_ms)
-        )
+        tf("Bookmarks: {} | Current time: {}", &[&ctx.items.len(), &format_time_ms(ctx.current_pos_ms)])
     };
     set_text(ctx.lbl_info, &info);
 
@@ -2603,7 +2599,7 @@ fn bookmarks_delete_selected(ctx: &mut BookmarksCtx) {
         save_settings(&st.settings);
     }
     refresh_bookmarks_ui(ctx, Some(sel));
-    nvda::speak(&format!("Deleted bookmark {}", deleted_desc));
+    nvda::speak(&tf("Deleted bookmark {}", &[&deleted_desc]));
 }
 
 unsafe extern "system" fn bookmarks_proc(
@@ -2657,7 +2653,7 @@ unsafe extern "system" fn bookmarks_proc(
                         })
                     });
                     if let Some((font, url, pos_ms)) = add_info {
-                        let default_label = format!("Bookmark at {}", format_time_ms(pos_ms));
+                        let default_label = tf("Bookmark at {}", &[&format_time_ms(pos_ms)]);
                         if let Some(desc) = show_input_dialog(
                             hwnd,
                             font,
@@ -2690,10 +2686,7 @@ unsafe extern "system" fn bookmarks_proc(
                                         sound_fx::play(&st.settings, "bookmark_added");
                                     }
                                     refresh_bookmarks_ui(ctx, Some(new_idx));
-                                    nvda::speak(&format!(
-                                        "Added bookmark at {}",
-                                        format_time_ms(pos_ms)
-                                    ));
+                                    nvda::speak(&tf("Added bookmark at {}", &[&format_time_ms(pos_ms)]));
                                 }
                             });
                         }
@@ -2730,7 +2723,7 @@ unsafe extern "system" fn bookmarks_proc(
                                         save_settings(&st.settings);
                                     }
                                     refresh_bookmarks_ui(ctx, Some(sel));
-                                    nvda::speak(&format!("Renamed bookmark to {}", new_desc));
+                                    nvda::speak(&tf("Renamed bookmark to {}", &[&new_desc]));
                                 }
                             });
                         }
@@ -2908,7 +2901,7 @@ pub fn show_bookmarks_manager_dialog(
         n
     });
 
-    nvda::speak(&format!("Bookmarks opened, {} item(s)", count));
+    nvda::speak(&tf("Bookmarks opened, {} item(s)", &[&count]));
     unsafe {
         let _ = SetFocus(list);
     }
@@ -3252,7 +3245,7 @@ fn format_comment_row(comment: &CommentItem) -> String {
     let likes_str = if comment.likes == 1 {
         "1 like".to_string()
     } else {
-        format!("{} likes", comment.likes)
+        tf("{} likes", &[&comment.likes])
     };
     let collapsed: String = comment
         .text
@@ -3275,7 +3268,7 @@ fn format_comment_full(comment: &CommentItem) -> String {
     } else {
         comment.author.trim()
     };
-    format!("Author: {}\nLikes: {}\n\n{}", author, comment.likes, comment.text)
+    tf("Author: {}\nLikes: {}\n\n{}", &[&author, &comment.likes, &comment.text])
 }
 
 unsafe extern "system" fn comments_proc(
@@ -3306,7 +3299,7 @@ unsafe extern "system" fn comments_proc(
                         show_text_viewer(
                             hwnd,
                             font,
-                            &format!("Comment by {}", author),
+                            &tf("Comment by {}", &[&author]),
                             &format_comment_full(&item),
                         );
                     }
@@ -3473,7 +3466,7 @@ pub fn show_comments_dialog(parent: HWND, font: HFONT, comments: &[CommentItem])
         });
     });
 
-    nvda::speak(&format!("Video comments opened, {} comment(s)", comments.len()));
+    nvda::speak(&tf("Video comments opened, {} comment(s)", &[&comments.len()]));
     unsafe {
         let _ = SetFocus(list);
     }
@@ -3574,7 +3567,7 @@ unsafe extern "system" fn tab_mgmt_proc(
                                     ctx.entries.swap(sel, sel - 1);
                                     let name = tab_display_name(&ctx.entries[sel - 1].0);
                                     refresh_tab_mgmt_ui(ctx, sel - 1);
-                                    nvda::speak(&format!("Moved {} up to position {}", name, sel));
+                                    nvda::speak(&tf("Moved {} up to position {}", &[&name, &sel]));
                                 }
                             }
                         }
@@ -3589,11 +3582,7 @@ unsafe extern "system" fn tab_mgmt_proc(
                                     ctx.entries.swap(sel, sel + 1);
                                     let name = tab_display_name(&ctx.entries[sel + 1].0);
                                     refresh_tab_mgmt_ui(ctx, sel + 1);
-                                    nvda::speak(&format!(
-                                        "Moved {} down to position {}",
-                                        name,
-                                        sel + 2
-                                    ));
+                                    nvda::speak(&tf("Moved {} down to position {}", &[&name, &(sel + 2)]));
                                 }
                             }
                         }

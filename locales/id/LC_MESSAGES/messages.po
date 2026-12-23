@@ -3080,3 +3080,246 @@ msgstr "Tangga musik gagal dimuat. Coba lagi."
 
 msgid "Loaded {count} discovery tracks."
 msgstr "{count} lagu Discovery dimuat."
+
+msgid "Tunevia has been updated from v{} to v{}.\n\nWould you like to view What's New / Changelog?"
+msgstr "Tunevia sudah diperbarui dari v{} ke v{}.\n\nMau lihat apa yang baru?"
+
+msgid "Tunevia updated to version {}"
+msgstr "Tunevia diperbarui ke versi {}"
+
+msgid "Loading {}..."
+msgstr "Memuat {}..."
+
+msgid "Loading: {}"
+msgstr "Memuat: {}"
+
+msgid "Loading {}"
+msgstr "Memuat {}"
+
+msgid "Audio track: {}"
+msgstr "Trek audio: {}"
+
+msgid "Degraded mode: {}"
+msgstr "Mode terbatas: {}"
+
+msgid "Loaded {} channel videos."
+msgstr "{} video saluran dimuat."
+
+msgid "Found {} results."
+msgstr "Ditemukan {} hasil."
+
+msgid "Loaded {} radar recommendations."
+msgstr "{} rekomendasi radar dimuat."
+
+msgid "Playing: {}"
+msgstr "Memutar: {}"
+
+msgid "Now playing {}"
+msgstr "Sekarang memutar {}"
+
+msgid "Stream refresh failed: {}"
+msgstr "Stream gagal dimuat ulang: {}"
+
+msgid "Download {}% complete"
+msgstr "Unduhan {}% selesai"
+
+msgid "Downloading update... {}%"
+msgstr "Mengunduh pembaruan... {}%"
+
+msgid "Update download {}% complete"
+msgstr "Unduhan pembaruan {}% selesai"
+
+msgid "Skipped {} segment"
+msgstr "Segmen {} dilewati"
+
+msgid "Choose an action for {}:"
+msgstr "Pilih tindakan untuk {}:"
+
+msgid "Spatial: {} (disable Lossless mode to hear DSP)"
+msgstr "Spatial: {} (matikan mode Lossless untuk mendengar DSP)"
+
+msgid "Loop point A set at {}"
+msgstr "Titik ulang A di {}"
+
+msgid "A-B loop active from {} to {}"
+msgstr "Ulang A-B aktif dari {} sampai {}"
+
+msgid "Bookmark at {}"
+msgstr "Penanda di {}"
+
+msgid "Jumped to {}"
+msgstr "Lompat ke {}"
+
+msgid "Chapter: {}"
+msgstr "Bab: {}"
+
+msgid "{} of {}"
+msgstr "{} dari {}"
+
+msgid "{} of {} ({}%, {} remaining)"
+msgstr "{} dari {} ({}%, tersisa {})"
+
+msgid "Active: {}"
+msgstr "Aktif: {}"
+
+msgid ", Track: {}"
+msgstr ", Trek: {}"
+
+msgid ". Sleep timer: {} remaining"
+msgstr ". Timer tidur: tersisa {}"
+
+msgid "{}: {} by {}. {}. Speed {}x, Volume {}%. {}. Source: {}{}{}"
+msgstr "{}: {} oleh {}. {}. Kecepatan {}x, Volume {}%. {}. Sumber: {}{}{}"
+
+msgid "yt-dlp updated at {}"
+msgstr "yt-dlp diperbarui di {}"
+
+msgid "Queued {}"
+msgstr "{} masuk antrean"
+
+msgid "Removed {} from favorites"
+msgstr "{} dihapus dari favorit"
+
+msgid "Added {} to favorites"
+msgstr "{} ditambahkan ke favorit"
+
+msgid "Playback speed {}x"
+msgstr "Kecepatan pemutaran {}x"
+
+msgid "Audio output: {}"
+msgstr "Output audio: {}"
+
+msgid "Viewing {}"
+msgstr "Menampilkan {}"
+
+msgid "Queued {} tracks"
+msgstr "{} lagu masuk antrean"
+
+msgid "Playlist {} created"
+msgstr "Daftar putar {} dibuat"
+
+msgid "Renamed playlist to {}"
+msgstr "Nama daftar putar diganti menjadi {}"
+
+msgid "Are you sure you want to delete playlist '{}'?"
+msgstr "Yakin ingin menghapus daftar putar '{}'?"
+
+msgid "Deleted playlist {}"
+msgstr "Daftar putar {} dihapus"
+
+msgid "Imported {} tracks"
+msgstr "{} lagu diimpor"
+
+msgid "Playing {} next"
+msgstr "{} diputar berikutnya"
+
+msgid "Added {} to queue"
+msgstr "{} ditambahkan ke antrean"
+
+msgid "Added {} to {}"
+msgstr "{} ditambahkan ke {}"
+
+msgid "Already in {}"
+msgstr "Sudah ada di {}"
+
+msgid "Saved preset {}"
+msgstr "Preset {} disimpan"
+
+msgid "Delete custom equalizer preset '{}'?"
+msgstr "Hapus preset equalizer buatan '{}'?"
+
+msgid "Deleted preset {}"
+msgstr "Preset {} dihapus"
+
+msgid "Search History, {} items"
+msgstr "Riwayat Pencarian, {} item"
+
+msgid "Queue: {} queued, {} active, {} done | {}"
+msgstr "Antrean: {} menunggu, {} aktif, {} selesai | {}"
+
+msgid "Added {} URL to download queue"
+msgstr "{} URL ditambahkan ke antrean unduhan"
+
+msgid "Pasted {} URL(s) to download queue"
+msgstr "{} URL ditempel ke antrean unduhan"
+
+msgid "Imported {} URL(s) to download queue"
+msgstr "{} URL diimpor ke antrean unduhan"
+
+msgid "Could not read file: {}"
+msgstr "File tidak bisa dibaca: {}"
+
+msgid "Audio format: {}"
+msgstr "Format audio: {}"
+
+msgid "Up Next Queue: {} track(s)"
+msgstr "Antrean berikutnya: {} lagu"
+
+msgid "Removed {} from queue"
+msgstr "{} dihapus dari antrean"
+
+msgid "Moved up to position {}"
+msgstr "Naik ke posisi {}"
+
+msgid "Moved down to position {}"
+msgstr "Turun ke posisi {}"
+
+msgid "Up-Next Queue opened, {} track(s)"
+msgstr "Antrean berikutnya dibuka, {} lagu"
+
+msgid "Deleted bookmark {}"
+msgstr "Penanda {} dihapus"
+
+msgid "Renamed bookmark to {}"
+msgstr "Nama penanda diganti menjadi {}"
+
+msgid "Bookmarks opened, {} item(s)"
+msgstr "Penanda dibuka, {} item"
+
+msgid "Bookmarks: {} | Current time: {}"
+msgstr "Penanda: {} | Waktu saat ini: {}"
+
+msgid "Added bookmark at {}"
+msgstr "Penanda ditambahkan di {}"
+
+msgid "Author: {}\nLikes: {}\n\n{}"
+msgstr "Penulis: {}\nSuka: {}\n\n{}"
+
+msgid "{} likes"
+msgstr "{} suka"
+
+msgid "Comment by {}"
+msgstr "Komentar dari {}"
+
+msgid "Video comments opened, {} comment(s)"
+msgstr "Komentar video dibuka, {} komentar"
+
+msgid "Moved {} up to position {}"
+msgstr "{} naik ke posisi {}"
+
+msgid "Moved {} down to position {}"
+msgstr "{} turun ke posisi {}"
+
+msgid "Buffering"
+msgstr "Memuat"
+
+msgid "Ended"
+msgstr "Selesai"
+
+msgid "Idle"
+msgstr "Siaga"
+
+msgid "Time unavailable"
+msgstr "Waktu tidak tersedia"
+
+msgid "Normalization"
+msgstr "Normalisasi"
+
+msgid "DSP Off"
+msgstr "DSP Mati"
+
+msgid ". Sleep timer: End of track"
+msgstr ". Timer tidur: Akhir lagu"
+
+msgid "Audio engine is not ready."
+msgstr "Mesin audio belum siap."

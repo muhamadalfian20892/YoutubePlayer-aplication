@@ -55,6 +55,21 @@ pub fn t(msgid: &str) -> String {
     msgid.to_string()
 }
 
+/// Translates `msgid` and fills each `{}` in order. Values are never scanned for placeholders.
+pub fn tf(msgid: &str, args: &[&dyn std::fmt::Display]) -> String {
+    let template = t(msgid);
+    let mut parts = template.split("{}");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    let mut args = args.iter();
+    for part in parts {
+        if let Some(arg) = args.next() {
+            out.push_str(&arg.to_string());
+        }
+        out.push_str(part);
+    }
+    out
+}
+
 /// Parses a GNU gettext .mo binary catalog (little-endian or big-endian).
 pub fn parse_mo(data: &[u8]) -> Option<HashMap<String, String>> {
     if data.len() < 28 {
@@ -123,6 +138,23 @@ mod tests {
 
         let map = parse_mo(&buf).expect("valid mo");
         assert_eq!(map.get("Play").map(String::as_str), Some("Putar"));
+    }
+
+    #[test]
+    fn fills_placeholders_in_order_without_scanning_values() {
+        assert_eq!(tf("Added {} to {}", &[&"a {} b", &2]), "Added a {} b to 2");
+        assert_eq!(tf("50% of {}", &[&"x"]), "50% of x");
+    }
+
+    #[test]
+    fn indonesian_translations_keep_every_placeholder() {
+        let mo_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("locales/id/LC_MESSAGES/messages.mo");
+        let map = parse_mo(&fs::read(mo_path).unwrap()).unwrap();
+        assert_eq!(map.get("Now playing {}").map(String::as_str), Some("Sekarang memutar {}"));
+        for (msgid, translated) in &map {
+            assert_eq!(msgid.matches("{}").count(), translated.matches("{}").count(), "{msgid}");
+        }
     }
 
     #[test]
