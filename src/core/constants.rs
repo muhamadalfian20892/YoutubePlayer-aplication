@@ -102,9 +102,6 @@ pub const SPATIAL_AUDIO_PRESETS: &[(&str, i32, i32, i32)] = &[
     ("Ultra Wide", 225, 45, 55),
 ];
 
-pub const DISCOVERY_NEW_RELEASES_URL: &str =
-    "https://www.youtube.com/playlist?list=PL4fGSI1pDJn5kI81J1dP15Uuk7wReDkVl";
-
 pub struct SoundEventDef {
     pub key: &'static str,
     pub description: &'static str,

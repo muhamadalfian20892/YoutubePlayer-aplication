@@ -25,6 +25,7 @@ pub enum UiEvent {
     DiscoveryDone(Vec<TrackItem>),
     DiscoveryChartCountries(Vec<(String, String)>),
     DiscoveryChartsFailed,
+    DiscoveryReleasesFailed,
     RadarDone(Vec<TrackItem>),
     StreamResolved {
         request_id: u64,

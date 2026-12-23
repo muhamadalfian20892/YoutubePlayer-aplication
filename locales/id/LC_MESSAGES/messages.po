@@ -3323,3 +3323,6 @@ msgstr ". Timer tidur: Akhir lagu"
 
 msgid "Audio engine is not ready."
 msgstr "Mesin audio belum siap."
+
+msgid "Could not load New Releases. Try again."
+msgstr "Rilisan baru gagal dimuat. Coba lagi."

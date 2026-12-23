@@ -2330,7 +2330,7 @@ impl MainUi {
             let charts_failed = charts.is_err();
             let mut merged = charts.unwrap_or_default();
             let mut seen: HashSet<String> = merged.iter().map(|t| t.url.clone()).collect();
-            for item in innertube::fetch_playlist_items(DISCOVERY_NEW_RELEASES_URL).unwrap_or_default() {
+            for item in innertube::fetch_new_releases().unwrap_or_default() {
                 if seen.insert(item.url.clone()) {
                     merged.push(item);
                 }
@@ -3372,6 +3372,11 @@ impl MainUi {
                 }
                 UiEvent::DiscoveryChartsFailed => {
                     let msg = t("Could not load Top Charts. Try again.");
+                    set_text(self.disc_status, &msg);
+                    nvda::speak(&msg);
+                }
+                UiEvent::DiscoveryReleasesFailed => {
+                    let msg = t("Could not load New Releases. Try again.");
                     set_text(self.disc_status, &msg);
                     nvda::speak(&msg);
                 }
@@ -4964,9 +4969,11 @@ impl MainUi {
                 let tx = self.tx.clone();
                 let hwnd_raw = self.hwnd.0 as isize;
                 std::thread::spawn(move || {
-                    let items = innertube::fetch_playlist_items(DISCOVERY_NEW_RELEASES_URL)
-                        .unwrap_or_default();
-                    Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::DiscoveryDone(items));
+                    let event = match innertube::fetch_new_releases() {
+                        Ok(items) => UiEvent::DiscoveryDone(items),
+                        Err(_) => UiEvent::DiscoveryReleasesFailed,
+                    };
+                    Self::post_event_from_bg(hwnd_raw, &tx, event);
                 });
             }
             IDC_DISC_PLAY_BTN | IDC_DISC_LIST if id == IDC_DISC_PLAY_BTN || code == 2 => {

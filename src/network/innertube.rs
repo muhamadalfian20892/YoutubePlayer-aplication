@@ -1936,6 +1936,63 @@ pub fn fetch_top_charts(country: &str) -> Result<Vec<TrackItem>, String> {
     Ok(items)
 }
 
+/// New music videos from YouTube Music, newest first.
+pub fn fetch_new_releases() -> Result<Vec<TrackItem>, String> {
+    let page = browse_ytmusic("FEmusic_new_releases_videos", "en", None)?;
+    let mut items = Vec::new();
+    collect_music_video_cards(&page, &mut items);
+    if items.is_empty() {
+        return Err("YouTube Music returned no new releases".to_string());
+    }
+    Ok(items)
+}
+
+fn collect_music_video_cards(val: &Value, out: &mut Vec<TrackItem>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(track) = map.get("musicTwoRowItemRenderer").and_then(parse_music_video_card) {
+                if !out.iter().any(|t| t.id == track.id) {
+                    out.push(track);
+                }
+            }
+            map.values().for_each(|v| collect_music_video_cards(v, out));
+        }
+        Value::Array(arr) => arr.iter().for_each(|v| collect_music_video_cards(v, out)),
+        _ => {}
+    }
+}
+
+/// Reads a playable card. Album and playlist cards have no video of their own.
+fn parse_music_video_card(card: &Value) -> Option<TrackItem> {
+    let id = card.pointer("/navigationEndpoint/watchEndpoint/videoId")?.as_str()?;
+    let artist = card.pointer("/subtitle/runs/0");
+    let channel_id = artist
+        .and_then(|run| run.pointer("/navigationEndpoint/browseEndpoint/browseId"))
+        .and_then(Value::as_str)
+        .filter(|id| is_valid_channel_browse_id(id))
+        .unwrap_or_default();
+    Some(TrackItem {
+        id: id.to_string(),
+        title: card.get("title").map(runs_text)?,
+        uploader: artist
+            .and_then(|run| run.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown Artist")
+            .to_string(),
+        url: format!("https://www.youtube.com/watch?v={id}"),
+        duration: 0,
+        duration_string: String::new(),
+        channel_id: channel_id.to_string(),
+        channel_url: if channel_id.is_empty() {
+            String::new()
+        } else {
+            format!("https://www.youtube.com/channel/{channel_id}")
+        },
+        timestamp: String::new(),
+        source: "ytmusic".to_string(),
+    })
+}
+
 fn chart_sections(charts: &Value) -> Option<&Vec<Value>> {
     charts
         .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")?
@@ -2399,6 +2456,32 @@ mod tests {
         let items = parse_related_response(&response, "seed1234567");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "next1234567");
+    }
+
+    #[test]
+    fn new_releases_keep_playable_videos_and_skip_albums() {
+        let card = |endpoint: Value| json!({ "musicTwoRowItemRenderer": {
+            "title": { "runs": [{ "text": "New Song" }] },
+            "subtitle": { "runs": [
+                { "text": "Artist", "navigationEndpoint": { "browseEndpoint": { "browseId": "UChAw2yfXS5hwAJWVosKuc5w" } } },
+                { "text": " \u{2022} " },
+                { "text": "5K views" },
+            ] },
+            "navigationEndpoint": endpoint,
+        }});
+        let video = card(json!({ "watchEndpoint": { "videoId": "ZZ2_NH52mVs" } }));
+        let page = json!({ "gridRenderer": { "items": [
+            card(json!({ "browseEndpoint": { "browseId": "MPREb_album" } })),
+            video.clone(),
+            video,
+        ] } });
+        let mut items = Vec::new();
+        collect_music_video_cards(&page, &mut items);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "New Song");
+        assert_eq!(items[0].uploader, "Artist");
+        assert_eq!(items[0].url, "https://www.youtube.com/watch?v=ZZ2_NH52mVs");
+        assert_eq!(items[0].channel_id, "UChAw2yfXS5hwAJWVosKuc5w");
     }
 
     #[test]
