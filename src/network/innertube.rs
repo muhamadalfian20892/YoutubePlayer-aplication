@@ -1936,14 +1936,35 @@ pub fn fetch_top_charts(country: &str) -> Result<Vec<TrackItem>, String> {
     Ok(items)
 }
 
-/// New music videos from YouTube Music, newest first.
+/// New music videos. YouTube removes or renames pages from time to time, so this never relies on
+/// one address: it tries YouTube Music's own pages and ends with a normal YouTube search.
 pub fn fetch_new_releases() -> Result<Vec<TrackItem>, String> {
-    let page = browse_ytmusic("FEmusic_new_releases_videos", "en", None)?;
+    first_with_tracks([
+        &|| browse_music_videos("FEmusic_new_releases_videos"),
+        &|| browse_music_videos("FEmusic_explore"),
+        &|| search_youtube("new music video", None).map(|(items, _)| items),
+    ])
+}
+
+/// Returns the tracks of the first source that has any, or the last error.
+fn first_with_tracks<const N: usize>(
+    sources: [&dyn Fn() -> Result<Vec<TrackItem>, String>; N],
+) -> Result<Vec<TrackItem>, String> {
+    let mut error = "No source returned any tracks".to_string();
+    for source in sources {
+        match source() {
+            Ok(items) if !items.is_empty() => return Ok(items),
+            Ok(_) => {}
+            Err(e) => error = e,
+        }
+    }
+    Err(error)
+}
+
+fn browse_music_videos(browse_id: &str) -> Result<Vec<TrackItem>, String> {
+    let page = browse_ytmusic(browse_id, "en", None)?;
     let mut items = Vec::new();
     collect_music_video_cards(&page, &mut items);
-    if items.is_empty() {
-        return Err("YouTube Music returned no new releases".to_string());
-    }
     Ok(items)
 }
 
@@ -2482,6 +2503,13 @@ mod tests {
         assert_eq!(items[0].uploader, "Artist");
         assert_eq!(items[0].url, "https://www.youtube.com/watch?v=ZZ2_NH52mVs");
         assert_eq!(items[0].channel_id, "UChAw2yfXS5hwAJWVosKuc5w");
+
+        // A page that is gone or empty falls through to the next source.
+        let gone = || Err("404".to_string());
+        let empty = || Ok(Vec::new());
+        let working = || Ok(items.clone());
+        assert_eq!(first_with_tracks([&gone, &empty, &working]).unwrap().len(), 1);
+        assert_eq!(first_with_tracks([&empty, &gone]).err().as_deref(), Some("404"));
     }
 
     #[test]
