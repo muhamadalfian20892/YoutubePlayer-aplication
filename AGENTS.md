@@ -64,11 +64,13 @@ This guide explains how the Tunevia native Windows codebase in the repository ro
 - **Zero-restart EQ/DSP**: Never use `libvlc_media_player_set_equalizer` for EQ changes (it triggers `aout_Restart` and causes playback timestamp jumps). Keep all 10 EQ bands, preamp, spatial, and DSP filters inside `SpatialAudioProcessor` post-FIFO in `winmm.rs`.
 - **YouTube GVS throttling & PO-token boundary**: Open-ended `Range: bytes=0-` requests are throttled to ~25 KB/s by YouTube, and `IOS` client streams can return HTTP 403 at byte 262,144. `VISIONOS` sessions can also land in an experiment that serves about the first 1 MiB (~65 s of 128 kbps audio) and returns 403 for the rest of every normal video. This is decided by `visitorData`, so probe the **end** of the stream and replace `visitorData` when it is refused instead of falling back to `yt-dlp.exe`. Keep `VISIONOS 1.02` + session-cached `visitorData`, and route playback through `stream_proxy.rs` bounded `&range=` chunks so normal VODs never spawn `yt-dlp.exe` or `node.exe`.
 - **Never drain a YouTube response at playback speed**: Holding an upstream response open while LibVLC plays makes requests hit their deadline every few seconds, and after a few minutes of reconnects YouTube stops answering that URL (playback in v2.0.3 went silent for ~43 s around minute 5). Request a chunk only when the read-ahead buffer has room for all of it, and read it at full speed.
+- **Never depend on one YouTube playlist or page**: Playlists and `FEmusic_*` pages disappear without notice (Discovery's New Releases loaded 0 tracks for this reason). Use `first_with_tracks` with several sources and end with a normal search.
+- **Playback before LibVLC is ready**: A track can resolve before `VlcEngine::init` finishes on slow machines. `waiting_for_engine` keeps it and plays it on `VlcReady`; do not report an error while `vlc_error` is `None`.
 - **HTTP decoding**: Keep `reqwest`'s `"gzip"` feature enabled (with retry in `innertube.rs`) to avoid `"Invalid search response: error decoding response body"`, and keep `Accept-Encoding: identity` when downloading `yt-dlp.exe` binaries.
 
 ## Localization & Documentation
 
-- Wrap all user-facing strings in `t("...")` (`src/core/i18n.rs`).
+- Wrap all user-facing strings in `t("...")` (`src/core/i18n.rs`). For text with values use `tf("Added {} to {}", &[&title, &name])`, never `format!("...")`, because a formatted string is never found in the catalog.
 - When adding or modifying UI strings, update `locales/id/LC_MESSAGES/messages.po` and recompile `locales/id/LC_MESSAGES/messages.mo` so Bahasa Indonesia stays at 100% coverage.
 - Language switches in Settings must refresh both active UI controls and the Win32 menu bar.
 - Keep user-facing changelogs (`docs/changelog_en.txt`, `docs/changelog_id.txt`, `changelog/en.txt`) in the personal, tab-indented narrative style used for v2.0.0.
