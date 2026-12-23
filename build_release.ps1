@@ -15,14 +15,14 @@
 .PARAMETER SkipInstaller
     Skip compiling the Inno Setup installer (produces only the portable/auto-updater ZIP and its SHA-256).
 .PARAMETER BaseZip
-    Optional verified full ZIP of an earlier release. Also produces a version-specific partial update.
+    Optional verified full ZIPs of earlier releases. Also produces a version-specific partial update for each.
 #>
 [CmdletBinding()]
 param(
     [string]$Version = "",
     [string]$ExePath = "",
     [switch]$SkipInstaller,
-    [string]$BaseZip = ""
+    [string[]]$BaseZip = @()
 )
 
 Set-StrictMode -Version Latest
@@ -340,9 +340,9 @@ $artifacts.Add([PSCustomObject]@{
     Path     = $zipSha.ShaPath
 })
 
-# 5. Build an optional partial update using the verified release bundle as the baseline
-if ($BaseZip) {
-    $baselinePath = (Resolve-Path -LiteralPath $BaseZip).Path
+# 5. Build optional partial updates using the verified release bundles as baselines
+foreach ($base in $BaseZip) {
+    $baselinePath = (Resolve-Path -LiteralPath $base).Path
     if ([IO.Path]::GetFileName($baselinePath) -notmatch '^Tunevia-v(\d+\.\d+\.\d+)-Windows\.zip$') {
         throw "Expected an official Tunevia Windows ZIP for -BaseZip."
     }

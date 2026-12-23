@@ -352,6 +352,90 @@ fn verify_zip_integrity(zip_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Longest a single request may take. A slow download continues in the next request.
+const DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_DOWNLOAD_FAILURES: u32 = 5;
+
+/// Downloads `url` to `dest`, continuing from the last received byte whenever a request times out
+/// or the connection drops. Gives up after several requests in a row bring nothing.
+fn download_resumable(
+    client: &Client,
+    url: &str,
+    dest: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(u8),
+) -> Result<(), String> {
+    let cancelled = || t("Update download cancelled.");
+    let failed = || t("Could not download the update right now. Please check your connection and try again.");
+    let mut out = File::create(dest).map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 65_536];
+    let mut downloaded: u64 = 0;
+    let mut last_pct: i16 = -1;
+    let mut failures: u32 = 0;
+
+    loop {
+        if failures > 0 {
+            if failures >= MAX_DOWNLOAD_FAILURES {
+                return Err(failed());
+            }
+            std::thread::sleep(Duration::from_millis(500 * u64::from(failures)));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        let mut request = client.get(url);
+        if downloaded > 0 {
+            request = request.header("Range", format!("bytes={downloaded}-"));
+        }
+        let Ok(mut resp) = request.send() else {
+            failures += 1;
+            continue;
+        };
+        match resp.status().as_u16() {
+            206 if downloaded > 0 => {}
+            200 => {
+                if downloaded > 0 {
+                    // The server ignored the range, so this response starts over.
+                    out = File::create(dest).map_err(|e| e.to_string())?;
+                    downloaded = 0;
+                }
+            }
+            408 | 429 | 500..=599 => {
+                failures += 1;
+                continue;
+            }
+            _ => return Err(failed()),
+        }
+        let total = resp.content_length().map(|len| downloaded + len);
+        let started_at = downloaded;
+        let finished = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            match resp.read(&mut buf) {
+                Ok(0) => break total.is_none_or(|total| downloaded >= total),
+                Ok(n) => {
+                    out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                    downloaded += n as u64;
+                    if let Some(total) = total.filter(|&total| total > 0) {
+                        let pct = (downloaded.saturating_mul(100) / total).min(99) as u8;
+                        if i16::from(pct) != last_pct {
+                            last_pct = i16::from(pct);
+                            on_progress(pct);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break false,
+            }
+        };
+        if finished {
+            return out.flush().map_err(|e| e.to_string());
+        }
+        failures = if downloaded > started_at { 1 } else { failures + 1 };
+    }
+}
+
 /// Downloads an update package in 64 KB chunks with cancellation, optional SHA-256 verification,
 /// and zip integrity + Zip-Slip validation.
 pub fn download_and_verify_update(
@@ -383,78 +467,15 @@ pub fn download_and_verify_update(
     };
 
     let client = Client::builder()
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(DOWNLOAD_REQUEST_TIMEOUT)
         .user_agent(format!("{}/{}", APP_NAME, normalize_version(APP_VERSION)))
         .build()
         .map_err(|e| format!("Could not start download client: {}", e))?;
 
-    let mut resp = client
-        .get(download_url)
-        .send()
-        .map_err(|_| {
-            if cancel.load(Ordering::Relaxed) {
-                t("Update download cancelled.")
-            } else {
-                t("Could not download the update right now. Please check your connection and try again.")
-            }
-        })?
-        .error_for_status()
-        .map_err(|_| {
-            t("Could not download the update right now. Please check your connection and try again.")
-        })?;
-
-    let total = resp.content_length().unwrap_or(0);
-    let mut downloaded: u64 = 0;
-    let mut last_pct: i16 = -1;
-
-    {
-        let mut out = File::create(&dest_path).map_err(|e| e.to_string())?;
-        let mut buf = [0u8; 65_536];
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                drop(out);
-                cleanup(&dest_path);
-                return Err(t("Update download cancelled."));
-            }
-            let n = match resp.read(&mut buf) {
-                Ok(n) => n,
-                Err(_) => {
-                    drop(out);
-                    cleanup(&dest_path);
-                    return Err(if cancel.load(Ordering::Relaxed) {
-                        t("Update download cancelled.")
-                    } else {
-                        t("Could not download the update right now. Please check your connection and try again.")
-                    });
-                }
-            };
-            if n == 0 {
-                break;
-            }
-            if let Err(e) = out.write_all(&buf[..n]) {
-                drop(out);
-                cleanup(&dest_path);
-                return Err(e.to_string());
-            }
-            downloaded = downloaded.saturating_add(n as u64);
-            if total > 0 {
-                let pct = ((downloaded.saturating_mul(100)) / total).min(99) as u8;
-                if pct as i16 != last_pct {
-                    last_pct = pct as i16;
-                    on_progress(pct);
-                }
-            }
-        }
-        if let Err(e) = out.flush() {
-            drop(out);
-            cleanup(&dest_path);
-            return Err(e.to_string());
-        }
-    }
-
-    if cancel.load(Ordering::Relaxed) {
+    if let Err(message) = download_resumable(&client, download_url, &dest_path, cancel, &mut on_progress) {
         cleanup(&dest_path);
-        return Err(t("Update download cancelled."));
+        return Err(message);
     }
 
     if let Some(sha_url) = sha256_url.map(str::trim).filter(|s| !s.is_empty()) {
@@ -663,6 +684,46 @@ mod tests {
         assert!(is_newer_version("2.1.0", "2.0.9"));
         assert!(!is_newer_version("2.0.0", "2.0.0"));
         assert!(!is_newer_version("1.7.5", "2.0.0"));
+    }
+
+    #[test]
+    fn continues_an_interrupted_update_download() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/update.zip", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (range, response) in [
+                (None, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123"),
+                (Some("bytes=4-"), "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                (Some("bytes=4-"), "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nConnection: close\r\n\r\n456789"),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut seen = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("range") {
+                            seen = Some(value.trim().to_string());
+                        }
+                    }
+                }
+                assert_eq!(seen.as_deref(), range);
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let dest = std::env::temp_dir().join(format!("tunevia_resume_test_{}.bin", std::process::id()));
+        let client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let mut progress = Vec::new();
+        download_resumable(&client, &url, &dest, &AtomicBool::new(false), &mut |pct| progress.push(pct)).unwrap();
+        let body = fs::read(&dest).unwrap();
+        let _ = fs::remove_file(&dest);
+        assert_eq!(body, b"0123456789");
+        assert_eq!(progress, [40, 99]);
+        server.join().unwrap();
     }
 
     #[test]

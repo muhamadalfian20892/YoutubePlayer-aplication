@@ -3,7 +3,7 @@
 ; Default paths assume this file lives in installer\Tunevia.iss.
 
 #ifndef AppVersion
-  #define AppVersion "2.0.3"
+  #define AppVersion "2.0.4"
 #endif
 
 #ifndef StageDir

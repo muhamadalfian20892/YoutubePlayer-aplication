@@ -373,6 +373,10 @@ struct MainUi {
     url_refresh_in_flight: Cell<bool>,
     stream_request_id: Cell<u64>,
     url_check_tick: Cell<u32>,
+    /// A resolved track that was picked before the audio engine finished starting.
+    waiting_for_engine: RefCell<Option<UiEvent>>,
+    /// Tracks to go back to, oldest first. Starts with the saved history.
+    previous_tracks: RefCell<Vec<TrackItem>>,
     update_last_milestone: Cell<u8>,
     last_window_title: RefCell<String>,
 
@@ -1761,6 +1765,8 @@ fn build_ui(
         url_refresh_in_flight: Cell::new(false),
         stream_request_id: Cell::new(0),
         url_check_tick: Cell::new(0),
+        waiting_for_engine: RefCell::new(None),
+        previous_tracks: RefCell::new(settings.play_history.clone()),
         update_last_milestone: Cell::new(0),
         last_window_title: RefCell::new(String::new()),
         lyr_title,
@@ -2649,6 +2655,9 @@ impl MainUi {
         self.url_refresh_in_flight.set(false);
         let (cookies, prefer_hi, auto_lyrics, enable_sb, preferred_lang) = {
             let mut st = self.state.lock().unwrap();
+            if let Some(last) = st.current_track.as_ref().filter(|last| last.url != track.url) {
+                remember_previous_track(&mut self.previous_tracks.borrow_mut(), last);
+            }
             st.current_track = Some(track.clone());
             st.is_track_ended = false;
             st.active_stream_raw_url = None;
@@ -3158,52 +3167,57 @@ impl MainUi {
     fn process_events(&self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                UiEvent::VlcReady(res) => match res {
-                    Ok(vlc) => {
-                        let devices = vlc.list_audio_devices();
-                        let selected_idx = {
-                            let mut st = self.state.lock().unwrap();
-                            st.vlc = Some(vlc);
-                            st.audio_devices = devices.clone();
-                            st.sync_dsp_from_settings();
-                            let saved = st.settings.audio_output_device.clone();
-                            if !saved.is_empty() {
-                                if let Some(idx) = devices
-                                    .iter()
-                                    .position(|d| d.id == saved || d.description == saved)
-                                {
-                                    let dev = &devices[idx];
-                                    if let Some(v) = &st.vlc {
-                                        v.set_audio_device_with_name(&dev.id, &dev.description);
+                UiEvent::VlcReady(res) => {
+                    match res {
+                        Ok(vlc) => {
+                            let devices = vlc.list_audio_devices();
+                            let selected_idx = {
+                                let mut st = self.state.lock().unwrap();
+                                st.vlc = Some(vlc);
+                                st.audio_devices = devices.clone();
+                                st.sync_dsp_from_settings();
+                                let saved = st.settings.audio_output_device.clone();
+                                if !saved.is_empty() {
+                                    if let Some(idx) = devices
+                                        .iter()
+                                        .position(|d| d.id == saved || d.description == saved)
+                                    {
+                                        let dev = &devices[idx];
+                                        if let Some(v) = &st.vlc {
+                                            v.set_audio_device_with_name(&dev.id, &dev.description);
+                                        }
+                                        idx + 1
+                                    } else {
+                                        if let Some(v) = &st.vlc {
+                                            v.set_audio_device_with_name(&saved, &saved);
+                                        }
+                                        0
                                     }
-                                    idx + 1
                                 } else {
-                                    if let Some(v) = &st.vlc {
-                                        v.set_audio_device_with_name(&saved, &saved);
-                                    }
                                     0
                                 }
-                            } else {
-                                0
-                            }
-                        };
-                        if !self.pl_device.0.is_null() {
-                            unsafe {
-                                SendMessageW(self.pl_device, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-                                SendMessageW(self.pl_device, CB_ADDSTRING, WPARAM(0), LPARAM(wide(&t("System Default")).as_ptr() as isize));
-                                for d in &devices {
-                                    SendMessageW(self.pl_device, CB_ADDSTRING, WPARAM(0), LPARAM(wide(&d.description).as_ptr() as isize));
+                            };
+                            if !self.pl_device.0.is_null() {
+                                unsafe {
+                                    SendMessageW(self.pl_device, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
+                                    SendMessageW(self.pl_device, CB_ADDSTRING, WPARAM(0), LPARAM(wide(&t("System Default")).as_ptr() as isize));
+                                    for d in &devices {
+                                        SendMessageW(self.pl_device, CB_ADDSTRING, WPARAM(0), LPARAM(wide(&d.description).as_ptr() as isize));
+                                    }
+                                    SendMessageW(self.pl_device, CB_SETCURSEL, WPARAM(selected_idx), LPARAM(0));
                                 }
-                                SendMessageW(self.pl_device, CB_SETCURSEL, WPARAM(selected_idx), LPARAM(0));
                             }
+                            self.set_status(&t("Audio engine ready."));
                         }
-                        self.set_status(&t("Audio engine ready."));
+                        Err(e) => {
+                            self.state.lock().unwrap().vlc_error = Some(e.clone());
+                            self.set_status(&format!("Degraded mode: {}", e));
+                        }
                     }
-                    Err(e) => {
-                        self.state.lock().unwrap().vlc_error = Some(e.clone());
-                        self.set_status(&format!("Degraded mode: {}", e));
+                    if let Some(waiting) = self.waiting_for_engine.take() {
+                        let _ = self.tx.send(waiting);
                     }
-                },
+                }
                 UiEvent::SuggestionsDone(list) => {
                     let count = list.len();
                     self.state.lock().unwrap().search_suggestions = list;
@@ -3406,6 +3420,25 @@ impl MainUi {
                     {
                         continue;
                     }
+                    let engine_starting = {
+                        let st = self.state.lock().unwrap();
+                        st.vlc.is_none() && st.vlc_error.is_none()
+                    };
+                    if engine_starting {
+                        // Start it as soon as the engine is ready instead of failing.
+                        self.waiting_for_engine.replace(Some(UiEvent::StreamResolved {
+                            request_id,
+                            track,
+                            stream_url,
+                            video_audio_url,
+                            chapters,
+                            audio_tracks,
+                            active_audio_track_id,
+                            user_agent,
+                            video_mode,
+                        }));
+                        continue;
+                    }
                     let is_silent_refresh = self.url_refresh_in_flight.get();
                     if is_silent_refresh {
                         self.url_refresh_in_flight.set(false);
@@ -3506,6 +3539,12 @@ impl MainUi {
                         Err(e) => {
                             self.set_status(&e);
                             if !is_silent_refresh {
+                                {
+                                    let mut st = self.state.lock().unwrap();
+                                    st.stream_progress_at = None;
+                                    st.is_track_ended = true;
+                                }
+                                set_text(self.pl_title, &e);
                                 show_error(self.hwnd, &t("Playback Error"), &e);
                             }
                         }
@@ -4321,16 +4360,16 @@ impl MainUi {
             }
             CMD_NEXT_TRACK => self.play_next_in_queue(false),
             CMD_PREV_TRACK => {
-                let prev = {
+                let current_url = {
                     let st = self.state.lock().unwrap();
-                    if st.settings.play_history.len() >= 2 {
-                        Some(st.settings.play_history[st.settings.play_history.len() - 2].clone())
-                    } else {
-                        None
-                    }
+                    st.current_track.as_ref().map(|track| track.url.clone())
                 };
+                let prev = pop_previous_track(&mut self.previous_tracks.borrow_mut(), current_url.as_deref());
                 if let Some(track) = prev {
+                    let remaining = self.previous_tracks.borrow().len();
                     self.play_track(track, false);
+                    // Going back must not make the track we just left the previous one.
+                    self.previous_tracks.borrow_mut().truncate(remaining);
                 } else {
                     nvda::speak(&t("No previous track"));
                 }
@@ -4516,6 +4555,10 @@ impl MainUi {
                             }
                             _ => None,
                         };
+                        // Undo a fade-out that was already running for the previous timer.
+                        if let Some(vlc) = &st.vlc {
+                            vlc.set_volume(st.settings.volume);
+                        }
                     }
                     nvda::speak(&format!("{}: {}", t("Sleep Timer"), opts[sel]));
                 }
@@ -5135,7 +5178,8 @@ impl MainUi {
                         {
                             let mut st = self.state.lock().unwrap();
                             if orig < st.settings.play_history.len() {
-                                st.settings.play_history.remove(orig);
+                                let removed = st.settings.play_history.remove(orig);
+                                self.previous_tracks.borrow_mut().retain(|track| track.url != removed.url);
                                 save_settings(&st.settings);
                             }
                         }
@@ -5187,6 +5231,7 @@ impl MainUi {
                     st.settings.play_history.clear();
                     save_settings(&st.settings);
                 }
+                self.previous_tracks.borrow_mut().clear();
                 self.refresh_history_list();
                 nvda::speak(&t("Playback history cleared"));
             }
@@ -6594,6 +6639,22 @@ fn is_finished_position(position_ms: i64, duration_secs: u64) -> bool {
     duration_secs > 0 && position_ms >= (duration_secs as i64).saturating_mul(1000) - 5_000
 }
 
+fn remember_previous_track(previous: &mut Vec<TrackItem>, track: &TrackItem) {
+    const MAX_PREVIOUS_TRACKS: usize = 100;
+    previous.push(track.clone());
+    let excess = previous.len().saturating_sub(MAX_PREVIOUS_TRACKS);
+    previous.drain(..excess);
+}
+
+fn pop_previous_track(previous: &mut Vec<TrackItem>, current_url: Option<&str>) -> Option<TrackItem> {
+    while let Some(track) = previous.pop() {
+        if Some(track.url.as_str()) != current_url {
+            return Some(track);
+        }
+    }
+    None
+}
+
 fn ended_before_track_finished(position_ms: i64, duration_ms: i64) -> bool {
     duration_ms > 0
         && duration_ms.saturating_sub(position_ms) > (duration_ms / 10).clamp(250, 1_500)
@@ -6617,6 +6678,23 @@ mod playback_tests {
         assert!(ended_before_track_finished(300_000, 420_000));
         assert!(!ended_before_track_finished(419_000, 420_000));
         assert!(!ended_before_track_finished(0, 0));
+    }
+
+    #[test]
+    fn previous_track_keeps_going_back_instead_of_bouncing_between_two() {
+        let track = |url: &str| -> TrackItem {
+            serde_json::from_value(serde_json::json!({ "url": url })).unwrap()
+        };
+        let mut previous = vec![track("a"), track("b"), track("c")];
+        assert_eq!(pop_previous_track(&mut previous, Some("c")).unwrap().url, "b");
+        assert_eq!(pop_previous_track(&mut previous, Some("b")).unwrap().url, "a");
+        assert!(pop_previous_track(&mut previous, Some("a")).is_none());
+
+        for n in 0..150 {
+            remember_previous_track(&mut previous, &track(&n.to_string()));
+        }
+        assert_eq!(previous.len(), 100);
+        assert_eq!(pop_previous_track(&mut previous, None).unwrap().url, "149");
     }
 
     #[test]
