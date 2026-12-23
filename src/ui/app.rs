@@ -583,6 +583,24 @@ pub fn run_app() -> Result<(), String> {
     std::thread::spawn(|| {
         let _ = paths::cleanup_legacy_pyinstaller_internal();
     });
+
+    // Get a working YouTube session ready, so the first track does not have to wait for it.
+    {
+        let (last_played, prefer_hi, preferred_lang) = {
+            let st = state.lock().unwrap();
+            (
+                st.settings.play_history.last().map(|track| track.url.clone()),
+                st.settings.prefer_high_bitrate_audio,
+                st.settings.preferred_audio_language.clone(),
+            )
+        };
+        std::thread::spawn(move || {
+            innertube::prewarm_session();
+            if let Some(url) = last_played {
+                ytdlp::prebuffer_async_with_lang(url, None, prefer_hi, preferred_lang);
+            }
+        });
+    }
     if let Some(ui_rc) = current_ui() {
         ui_rc.on_resize();
         if let Some(&first_panel) = ui_rc.tab_panels.first() {
@@ -2856,20 +2874,21 @@ impl MainUi {
     }
 
     fn switch_audio_track_by_index(&self, idx: usize) {
-        let (track, ua, already_active) = {
+        let (track, ua, already_active, video_id) = {
             let st = self.state.lock().unwrap();
             let Some(tr) = st.audio_tracks.get(idx).cloned() else {
                 return;
             };
             let same = tr.id == st.active_audio_track_id;
-            (tr, st.current_stream_user_agent.clone(), same)
+            let video_id = st.current_track.as_ref().and_then(|t| get_youtube_video_id(&t.url));
+            (tr, st.current_stream_user_agent.clone(), same, video_id.unwrap_or_default())
         };
         if already_active {
             nvda::speak(&format!("Audio track: {}", track.display_name));
             return;
         }
 
-        let new_url = ytdlp::proxy_audio_track(&track, &ua);
+        let new_url = ytdlp::proxy_audio_track(&track, &ua, &video_id);
         let res = {
             let mut st = self.state.lock().unwrap();
             let pos_ms = st
@@ -3432,6 +3451,7 @@ impl MainUi {
                         let saved_pos = hot_swap_pos.or_else(|| {
                             if st.settings.remember_playback_position {
                                 st.settings.playback_positions.get(&track.url).copied()
+                                    .filter(|&pos| !is_finished_position(pos, track.duration))
                             } else {
                                 None
                             }
@@ -3836,6 +3856,8 @@ impl MainUi {
                 && !st.is_track_ended
                 && !video_open
                 && !self.url_refresh_in_flight.get()
+                // The local proxy renews its own URLs without interrupting playback.
+                && !st.current_stream_url.as_deref().is_some_and(stream_proxy::is_proxy_url_registered)
             {
                 if let Some(ref raw_url) = st.active_stream_raw_url {
                     if ytdlp::url_expires_within_secs(raw_url, 600) {
@@ -6567,6 +6589,11 @@ fn has_stream_stalled(state: PlayerState, last_progress: Option<Instant>) -> boo
         })
 }
 
+/// A track that was played to its last seconds starts over instead of ending right away.
+fn is_finished_position(position_ms: i64, duration_secs: u64) -> bool {
+    duration_secs > 0 && position_ms >= (duration_secs as i64).saturating_mul(1000) - 5_000
+}
+
 fn ended_before_track_finished(position_ms: i64, duration_ms: i64) -> bool {
     duration_ms > 0
         && duration_ms.saturating_sub(position_ms) > (duration_ms / 10).clamp(250, 1_500)
@@ -6590,5 +6617,12 @@ mod playback_tests {
         assert!(ended_before_track_finished(300_000, 420_000));
         assert!(!ended_before_track_finished(419_000, 420_000));
         assert!(!ended_before_track_finished(0, 0));
+    }
+
+    #[test]
+    fn a_finished_track_starts_over_instead_of_resuming_at_its_end() {
+        assert!(is_finished_position(299_000, 300));
+        assert!(!is_finished_position(200_000, 300));
+        assert!(!is_finished_position(200_000, 0));
     }
 }

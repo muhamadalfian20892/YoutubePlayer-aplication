@@ -707,6 +707,20 @@ fn run_yt_dlp_resolve(
             resolved.video_audio_url = Some(proxy_video_component(audio_format, audio, "audio", audio_agent, audio_size));
         }
         resolved.stream_url = proxy_video_component(video_format, &resolved.stream_url, "video", &resolved.user_agent, video_size);
+    } else {
+        // Without the proxy LibVLC keeps one open-ended request open, which YouTube slows down and drops.
+        let format = resolved_format(&val, &resolved.stream_url);
+        let size = video_component_size(format, &resolved.stream_url);
+        let container = if format.get("ext").and_then(Value::as_str) == Some("webm") { "webm" } else { "mp4" };
+        if let Some(local_url) = innertube::proxy_stream(
+            &get_youtube_video_id(url).unwrap_or_default(),
+            &resolved.stream_url,
+            size,
+            &format!("audio/{container}"),
+            &resolved.user_agent,
+        ) {
+            resolved.stream_url = local_url;
+        }
     }
     Ok(resolved)
 }
@@ -783,23 +797,21 @@ fn normalize_lang_key(preferred_lang: &str) -> String {
 
 /// Registers an individual `AudioTrackOption` through the local loopback Range proxy when eligible,
 /// allowing sub-200ms in-place audio language switching without re-querying InnerTube.
-pub fn proxy_audio_track(track: &AudioTrackOption, user_agent: &str) -> String {
-    if stream_proxy::is_proxyable_youtube_stream(&track.url, track.content_length) {
-        let ua = if user_agent.trim().is_empty() {
-            DEFAULT_TRACK_PROXY_UA
-        } else {
-            user_agent
-        };
-        if let Ok(local_url) = stream_proxy::register_stream(
-            track.url.clone(),
-            track.content_length.unwrap_or(0),
-            track.mime_type.clone(),
-            ua.to_string(),
-        ) {
-            return local_url;
-        }
-    }
-    track.url.clone()
+pub fn proxy_audio_track(track: &AudioTrackOption, user_agent: &str, video_id: &str) -> String {
+    let user_agent = if user_agent.trim().is_empty() { DEFAULT_TRACK_PROXY_UA } else { user_agent };
+    innertube::proxy_stream(video_id, &track.url, track.content_length, &track.mime_type, user_agent)
+        .unwrap_or_else(|| track.url.clone())
+}
+
+fn proxied_url(video_id: &str, stream: &innertube::FastAudioStream) -> String {
+    innertube::proxy_stream(
+        video_id,
+        &stream.stream_url,
+        stream.content_length,
+        &stream.mime_type,
+        &stream.user_agent,
+    )
+    .unwrap_or_else(|| stream.stream_url.clone())
 }
 
 /// Pure-Rust InnerTube + local chunked proxy resolution (never spawns yt-dlp.exe).
@@ -825,22 +837,7 @@ fn resolve_youtube_audio_fast_cached(
         }
         let fast =
             innertube::resolve_audio_stream_fast_with_lang(&video_id, prefer_high_bitrate, &lang_key)?;
-        let stream_url = if stream_proxy::is_proxyable_youtube_stream(
-            &fast.stream_url,
-            fast.content_length,
-        ) {
-            match stream_proxy::register_stream(
-                fast.stream_url.clone(),
-                fast.content_length.unwrap_or(0),
-                fast.mime_type.clone(),
-                fast.user_agent.clone(),
-            ) {
-                Ok(local_url) => local_url,
-                Err(_) => fast.stream_url,
-            }
-        } else {
-            fast.stream_url
-        };
+        let stream_url = proxied_url(&video_id, &fast);
 
         let resolved = ResolvedStream {
             video_audio_url: None,
@@ -859,7 +856,7 @@ fn resolve_youtube_audio_fast_cached(
     })
 }
 
-/// Pure-Rust InnerTube video+audio stream resolver (`VISIONOS 1.02` HLS / muxed MP4).
+/// Pure-Rust InnerTube video resolver (separate `VISIONOS` streams or muxed MP4).
 fn resolve_youtube_video_fast_cached(url: &str) -> Result<ResolvedStream, String> {
     if !is_youtube_url(url) && url.trim().len() != 11 {
         return Err("Not a YouTube URL".to_string());
@@ -875,25 +872,11 @@ fn resolve_youtube_video_fast_cached(url: &str) -> Result<ResolvedStream, String
         if let Some(hit) = get_cached_stream(&cache_key) {
             return Ok(hit);
         }
-        let fast = innertube::resolve_video_stream_fast(&video_id)?;
-        let stream_url = if stream_proxy::is_proxyable_youtube_stream(
-            &fast.stream_url,
-            fast.content_length,
-        ) {
-            match stream_proxy::register_stream(
-                fast.stream_url.clone(),
-                fast.content_length.unwrap_or(0),
-                fast.mime_type.clone(),
-                fast.user_agent.clone(),
-            ) {
-                Ok(local_url) => local_url,
-                Err(_) => fast.stream_url,
-            }
-        } else {
-            fast.stream_url
-        };
+        let found = innertube::resolve_video_stream_fast(&video_id)?;
+        let fast = found.video;
+        let stream_url = proxied_url(&video_id, &fast);
         let resolved = ResolvedStream {
-            video_audio_url: None,
+            video_audio_url: found.audio.as_ref().map(|audio| proxied_url(&video_id, audio)),
             stream_url,
             title: fast.title,
             uploader: fast.uploader,
@@ -1033,7 +1016,7 @@ fn ensure_prebuffer_worker() -> &'static Arc<PrebufferQueue> {
     })
 }
 
-/// Pure-Rust InnerTube + 256 KiB head-cache prewarmer with preferred audio language on a single serial worker thread.
+/// Pure-Rust InnerTube + head-cache prewarmer with preferred audio language on a single serial worker thread.
 /// Never spawns `yt-dlp.exe` and overwrites any unstarted older queued URL.
 pub fn prebuffer_async_with_lang(
     url: String,
@@ -1047,7 +1030,7 @@ pub fn prebuffer_async_with_lang(
     ensure_prebuffer_worker().enqueue(url, prefer_high_bitrate, preferred_lang);
 }
 
-/// Pure-Rust InnerTube + 256 KiB head-cache prewarmer on a single serial worker thread.
+/// Pure-Rust InnerTube + head-cache prewarmer on a single serial worker thread.
 /// Never spawns `yt-dlp.exe` and overwrites any unstarted older queued URL.
 pub fn prebuffer_async(url: String, cookies: Option<PathBuf>, prefer_high_bitrate: bool) {
     prebuffer_async_with_lang(url, cookies, prefer_high_bitrate, String::new());
@@ -1433,7 +1416,7 @@ mod tests {
             content_length: Some(1_000_000),
             mime_type: "audio/mp4".to_string(),
         };
-        assert_eq!(proxy_audio_track(&direct, ""), direct.url);
+        assert_eq!(proxy_audio_track(&direct, "", ""), direct.url);
 
         let yt = AudioTrackOption {
             id: "en.4".to_string(),
@@ -1444,7 +1427,7 @@ mod tests {
             content_length: Some(4_500_000),
             mime_type: "audio/mp4".to_string(),
         };
-        let proxied = proxy_audio_track(&yt, "");
+        let proxied = proxy_audio_track(&yt, "", "dQw4w9WgXcQ");
         assert!(proxied.starts_with("http://127.0.0.1:"));
         assert!(proxied.ends_with(".m4a"));
         assert!(stream_proxy::is_proxy_url_registered(&proxied));
@@ -1459,7 +1442,7 @@ mod tests {
             content_length: None,
             mime_type: "application/vnd.apple.mpegurl".to_string(),
         };
-        assert_eq!(proxy_audio_track(&hls, ""), hls.url);
+        assert_eq!(proxy_audio_track(&hls, "", ""), hls.url);
     }
 
     #[test]

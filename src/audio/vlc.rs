@@ -423,8 +423,16 @@ fn build_vlc_init_args() -> Vec<CString> {
 }
 
 fn build_media_options(source: &str, is_video_mode: bool) -> Vec<CString> {
+    // The local proxy already reads ahead, so LibVLC only has to cover decoding.
+    let proxied = stream_proxy::extract_token_from_proxy_url(source).is_some();
+    let caching = match (is_video_mode, proxied) {
+        (true, true) => ":network-caching=1000",
+        (true, false) => ":network-caching=2000",
+        (false, true) => ":network-caching=400",
+        (false, false) => ":network-caching=800",
+    };
     let mut opts = vec![
-        CString::new(if is_video_mode { ":network-caching=2000" } else { ":network-caching=800" }).unwrap(),
+        CString::new(caching).unwrap(),
         CString::new(":http-reconnect").unwrap(),
     ];
     if !is_video_mode {
@@ -432,7 +440,7 @@ fn build_media_options(source: &str, is_video_mode: bool) -> Vec<CString> {
         opts.push(CString::new(":no-spu").unwrap());
 
         // LibVLC 3's MP4 demuxer can stop early on these HTTP audio streams.
-        if source.ends_with(".m4a") && stream_proxy::extract_token_from_proxy_url(source).is_some() {
+        if source.ends_with(".m4a") && proxied {
             opts.push(CString::new(":demux=avformat").unwrap());
         }
     }
@@ -1353,6 +1361,14 @@ mod tests {
         assert!(net_video.iter().any(|o| o == ":http-reconnect"));
         assert!(!net_video.iter().any(|o| o == ":no-video"));
         assert!(!net_video.iter().any(|o| o == ":no-spu"));
+
+        let has_caching = |is_video_mode, option: &str| {
+            build_media_options("http://127.0.0.1:12345/stream/s1.m4a", is_video_mode)
+                .iter()
+                .any(|o| o.to_str() == Ok(option))
+        };
+        assert!(has_caching(false, ":network-caching=400"));
+        assert!(has_caching(true, ":network-caching=1000"));
     }
 
     #[test]

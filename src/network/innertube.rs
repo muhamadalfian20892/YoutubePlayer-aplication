@@ -16,10 +16,27 @@ const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWeb
 const IOS_UA: &str = "com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 const ANDROID_UA: &str = "com.google.android.youtube/21.02.35 (Linux; U; Android 11) gzip";
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
+/// A session that YouTube is known to serve complete streams to is worth keeping much longer.
+const VERIFIED_VISITOR_DATA_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// YouTube only serves the first minute or so to some sessions, so try a few before giving up.
+const MAX_VISITOR_ROTATIONS: u8 = 5;
 
 static SHARED_CLIENT: OnceLock<Client> = OnceLock::new();
 static FAST_PLAYER_CLIENT: OnceLock<Client> = OnceLock::new();
-static VISITOR_DATA_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+static VISITOR_DATA_CACHE: OnceLock<Mutex<Option<VisitorSession>>> = OnceLock::new();
+
+struct VisitorSession {
+    data: String,
+    fetched_at: Instant,
+    verified: bool,
+}
+
+impl VisitorSession {
+    fn is_fresh(&self) -> bool {
+        let ttl = if self.verified { VERIFIED_VISITOR_DATA_TTL } else { VISITOR_DATA_TTL };
+        self.fetched_at.elapsed() < ttl
+    }
+}
 
 fn http_client() -> Result<&'static Client, String> {
     if let Some(c) = SHARED_CLIENT.get() {
@@ -41,6 +58,7 @@ fn fast_player_client() -> Result<&'static Client, String> {
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(8))
+        .pool_idle_timeout(Duration::from_secs(4 * 60))
         .build()
         .map_err(|e| e.to_string())?;
     let _ = FAST_PLAYER_CLIENT.set(client);
@@ -71,7 +89,7 @@ pub struct FastAudioStream {
     pub active_audio_track_id: String,
 }
 
-fn visitor_data_cache() -> &'static Mutex<Option<(String, Instant)>> {
+fn visitor_data_cache() -> &'static Mutex<Option<VisitorSession>> {
     VISITOR_DATA_CACHE.get_or_init(|| Mutex::new(None))
 }
 
@@ -151,26 +169,48 @@ fn fetch_visitor_data_fresh(client: &Client) -> Result<String, String> {
         .ok_or_else(|| "Missing visitorData in InnerTube response".to_string())?
         .to_string();
     if let Ok(mut guard) = visitor_data_cache().lock() {
-        *guard = Some((vd.clone(), Instant::now()));
+        *guard = Some(VisitorSession {
+            data: vd.clone(),
+            fetched_at: Instant::now(),
+            verified: false,
+        });
     }
     Ok(vd)
 }
 
-/// Forces a fresh InnerTube `visitorData` token and updates the 30-minute session cache.
-pub fn refresh_visitor_data() -> Result<String, String> {
-    let client = fast_player_client()?;
-    fetch_visitor_data_fresh(client)
+fn cached_visitor_data() -> Option<String> {
+    let guard = visitor_data_cache().lock().ok()?;
+    guard.as_ref().filter(|session| session.is_fresh()).map(|session| session.data.clone())
 }
 
 fn get_visitor_data(client: &Client) -> Result<String, String> {
-    if let Ok(guard) = visitor_data_cache().lock() {
-        if let Some((vd, fetched_at)) = guard.as_ref() {
-            if fetched_at.elapsed() < VISITOR_DATA_TTL {
-                return Ok(vd.clone());
-            }
+    match cached_visitor_data() {
+        Some(vd) => Ok(vd),
+        None => fetch_visitor_data_fresh(client),
+    }
+}
+
+/// Replaces a session YouTube rejected, unless another request already replaced it.
+fn replace_visitor_data(client: &Client, rejected: &str) -> Result<String, String> {
+    match cached_visitor_data() {
+        Some(vd) if vd != rejected => Ok(vd),
+        _ => fetch_visitor_data_fresh(client),
+    }
+}
+
+fn mark_visitor_verified(visitor_data: &str) {
+    if let Ok(mut guard) = visitor_data_cache().lock() {
+        if let Some(session) = guard.as_mut().filter(|session| session.data == visitor_data) {
+            session.verified = true;
         }
     }
-    fetch_visitor_data_fresh(client)
+}
+
+/// Opens the InnerTube connection and session ahead of the first playback.
+pub fn prewarm_session() {
+    if let Ok(client) = fast_player_client() {
+        let _ = get_visitor_data(client);
+    }
 }
 
 fn extract_query_u64(url: &str, key: &str) -> Option<u64> {
@@ -671,9 +711,11 @@ fn fetch_hls_audio_tracks(
     if !manifest_url.starts_with("http://") && !manifest_url.starts_with("https://") {
         return Vec::new();
     }
+    // Playback waits for this list, so a slow answer is not worth more than a few seconds.
     for attempt in 0..2 {
         if let Ok(resp) = client
             .get(manifest_url)
+            .timeout(Duration::from_secs(2))
             .header("User-Agent", user_agent)
             .send()
         {
@@ -737,6 +779,16 @@ enum PlayerClientKind {
     VisionOs,
     Ios,
     Android,
+}
+
+impl PlayerClientKind {
+    fn user_agent(self) -> &'static str {
+        match self {
+            Self::VisionOs => SAFARI_UA,
+            Self::Ios => IOS_UA,
+            Self::Android => ANDROID_UA,
+        }
+    }
 }
 
 struct PlayerClientRequest {
@@ -876,42 +928,196 @@ pub(super) fn probe_candidate_bounded(
     }
 }
 
-fn probe_audio_candidate(client: &Client, stream: &FastAudioStream) -> bool {
-    if !probe_candidate_bounded(
-        client,
-        &stream.stream_url,
-        &stream.user_agent,
-        stream.content_length,
-    ) {
-        return false;
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateCheck {
+    Playable,
+    /// YouTube answered, but does not serve this stream to the end.
+    Refused,
+    Unreachable,
+}
 
-    const PROBE_BYTES: usize = 16 * 1024;
-    let Some(len) = stream.content_length else {
-        return true;
+/// Requests the last bytes of a stream. YouTube serves the beginning of streams it later refuses,
+/// so only the end shows whether all of it can be played.
+fn check_stream_end(
+    client: &Client,
+    url: &str,
+    user_agent: &str,
+    content_length: Option<u64>,
+) -> CandidateCheck {
+    const PROBE_BYTES: u64 = 16 * 1024;
+    let (start, end) = match content_length {
+        Some(len) if len > 0 => (len.saturating_sub(PROBE_BYTES), len - 1),
+        _ => (0, PROBE_BYTES - 1),
     };
-    let tail_start = len.saturating_sub(PROBE_BYTES as u64);
-    let (_, first_end) = probe_range_for_content_length(Some(len));
-    if tail_start <= first_end {
-        return true;
+    let mut response = match client
+        .get(stream_proxy::with_range_param(url, start, end))
+        .header("User-Agent", user_agent)
+        .send()
+    {
+        Ok(response) => response,
+        Err(_) => return CandidateCheck::Unreachable,
+    };
+    match response.status().as_u16() {
+        200 | 206 => {}
+        429 | 500..=599 => return CandidateCheck::Unreachable,
+        _ => return CandidateCheck::Refused,
     }
+    if content_length.is_none() {
+        return CandidateCheck::Playable;
+    }
+    let expected = end - start + 1;
+    if response.content_length().is_some_and(|len| len != expected) {
+        return CandidateCheck::Refused;
+    }
+    match std::io::copy(&mut response, &mut std::io::sink()) {
+        Ok(read) if read == expected => CandidateCheck::Playable,
+        _ => CandidateCheck::Unreachable,
+    }
+}
 
-    // A successful initial range does not guarantee that the rest of the stream is available.
-    let url = stream_proxy::with_range_param(&stream.stream_url, tail_start, len - 1);
-    let Ok(mut response) = client.get(url).header("User-Agent", &stream.user_agent).send()
-    else {
+/// Like [`check_stream_end`], but a network hiccup only counts against a stream when it repeats.
+fn is_stream_playable(url: &str, user_agent: &str, content_length: Option<u64>) -> bool {
+    let Some(client) = stream_proxy::upstream_client() else {
         return false;
     };
-    let mut last_bytes = [0; PROBE_BYTES];
-    matches!(response.status().as_u16(), 200 | 206)
-        && response.content_length().is_none_or(|len| len == PROBE_BYTES as u64)
-        && std::io::Read::read_exact(&mut response, &mut last_bytes).is_ok()
+    let mut check = check_stream_end(client, url, user_agent, content_length);
+    if check == CandidateCheck::Unreachable {
+        check = check_stream_end(client, url, user_agent, content_length);
+    }
+    check == CandidateCheck::Playable
+}
+
+/// Registers a stream with the local proxy, which resolves a new URL if this one stops working.
+/// Returns `None` for streams the proxy cannot serve.
+pub fn proxy_stream(
+    video_id: &str,
+    url: &str,
+    content_length: Option<u64>,
+    mime_type: &str,
+    user_agent: &str,
+) -> Option<String> {
+    if !stream_proxy::is_proxyable_youtube_stream(url, content_length) {
+        return None;
+    }
+    let refresh: Option<stream_proxy::RefreshFn> = (!video_id.is_empty()).then(|| {
+        let (video_id, url) = (video_id.to_string(), url.to_string());
+        std::sync::Arc::new(move || refresh_stream_url(&video_id, &url)) as stream_proxy::RefreshFn
+    });
+    stream_proxy::register_stream_with_refresh(
+        url.to_string(),
+        content_length?,
+        mime_type.to_string(),
+        user_agent.to_string(),
+        refresh,
+    )
+    .ok()
+}
+
+/// Finds the format with exactly the same bytes as `url`: same itag, size, revision, and track.
+fn find_same_format(val: &Value, url: &str) -> Option<String> {
+    fn identity(url: &str) -> Option<[Option<&str>; 4]> {
+        let (_, query) = url.split_once('?')?;
+        let get = |key: &str| {
+            query.split('&').find_map(|part| part.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
+        };
+        Some([Some(get("itag")?), Some(get("clen")?), get("lmt"), get("xtags")])
+    }
+    let wanted = identity(url)?;
+    ["/streamingData/adaptiveFormats", "/streamingData/formats"]
+        .into_iter()
+        .filter_map(|path| val.pointer(path).and_then(Value::as_array))
+        .flatten()
+        .filter_map(|format| format.get("url").and_then(Value::as_str))
+        .find(|candidate| identity(candidate).as_ref() == Some(&wanted))
+        .map(str::to_owned)
+}
+
+/// Resolves a new URL for the stream behind `url`, for when YouTube refuses or drops it mid-playback.
+fn refresh_stream_url(video_id: &str, url: &str) -> Option<(String, String)> {
+    let client = fast_player_client().ok()?;
+    let mut visitor_data = get_visitor_data(client).ok()?;
+    for _ in 0..=MAX_VISITOR_ROTATIONS {
+        let val =
+            request_player(client, PlayerClientKind::VisionOs, video_id, &mut visitor_data).ok()?;
+        let fresh = find_same_format(&val, url)?;
+        if is_stream_playable(&fresh, SAFARI_UA, extract_query_u64(&fresh, "clen")) {
+            mark_visitor_verified(&visitor_data);
+            return Some((fresh, SAFARI_UA.to_string()));
+        }
+        visitor_data = replace_visitor_data(client, &visitor_data).ok()?;
+    }
+    None
+}
+
+/// Requests `/youtubei/v1/player`, retrying once after a dropped response and replacing
+/// `visitor_data` once when YouTube rejects the session.
+fn request_player(
+    client: &Client,
+    kind: PlayerClientKind,
+    video_id: &str,
+    visitor_data: &mut String,
+) -> Result<Value, String> {
+    let mut retried = false;
+    let mut replaced_visitor = false;
+    loop {
+        let req = build_player_client_request(kind, video_id, visitor_data);
+        let response = client
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", req.ua)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Origin", "https://www.youtube.com")
+            .header("X-YouTube-Client-Name", req.client_name_id)
+            .header("X-YouTube-Client-Version", req.client_version)
+            .header("X-Goog-Visitor-Id", visitor_data.as_str())
+            .json(&req.payload)
+            .send();
+
+        let result = match response {
+            Ok(resp) if resp.status().as_u16() == 400 && !replaced_visitor => {
+                replaced_visitor = true;
+                if let Ok(fresh) = replace_visitor_data(client, visitor_data) {
+                    *visitor_data = fresh;
+                    continue;
+                }
+                return Err("InnerTube player rejected the session".to_string());
+            }
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok_resp) => ok_resp
+                    .bytes()
+                    .map_err(|e| format!("InnerTube player body read error: {}", e))
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<Value>(&bytes)
+                            .map_err(|e| format!("InnerTube player JSON error: {}", e))
+                    }),
+                Err(e) => return Err(format!("InnerTube player HTTP error: {}", e)),
+            },
+            Err(e) => Err(format!("InnerTube player request failed: {}", e)),
+        };
+
+        match result {
+            Ok(val) => {
+                if should_refresh_visitor_for_playability(&val) && !replaced_visitor {
+                    replaced_visitor = true;
+                    if let Ok(fresh) = replace_visitor_data(client, visitor_data) {
+                        *visitor_data = fresh;
+                        continue;
+                    }
+                }
+                return Ok(val);
+            }
+            Err(_) if !retried => retried = true,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Fast pure-Rust InnerTube `/youtubei/v1/player` audio stream resolver with language preference.
 /// Prioritizes `VISIONOS` 1.02 (which exposes all direct `audio/mp4` multi-audio dubs with full byte-range
-/// access plus `maudio/1` HLS fallback), falling back to `IOS` and `ANDROID`, and validates candidates
-/// past the 256 KiB PO-token boundary with a single bounded 16 KiB `&range=` probe.
+/// access plus `maudio/1` HLS fallback), falling back to `IOS` and `ANDROID`.
+///
+/// While the end of the stream is being checked, its beginning is already loaded into the local proxy.
+/// When YouTube refuses the rest of a stream, that is decided per session, so a new session is tried
+/// before another client.
 pub fn resolve_audio_stream_fast_with_lang(
     video_id: &str,
     prefer_high_bitrate: bool,
@@ -919,134 +1125,85 @@ pub fn resolve_audio_stream_fast_with_lang(
 ) -> Result<FastAudioStream, String> {
     let client = fast_player_client()?;
     let mut visitor_data = get_visitor_data(client)?;
-    let mut refreshed_visitor = false;
-
-    let kinds = [
-        PlayerClientKind::VisionOs,
-        PlayerClientKind::Ios,
-        PlayerClientKind::Android,
-    ];
-
     let mut last_err = String::from("No direct InnerTube audio stream available");
 
-    for kind in kinds {
-        let mut decode_retries = 0u8;
-        loop {
-            let req = build_player_client_request(kind, video_id, &visitor_data);
-            let resp = match client
-                .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-                .header("User-Agent", req.ua)
-                .header("Accept-Language", "en-US,en;q=0.9")
-                .header("Origin", "https://www.youtube.com")
-                .header("X-YouTube-Client-Name", req.client_name_id)
-                .header("X-YouTube-Client-Version", req.client_version)
-                .header("X-Goog-Visitor-Id", &visitor_data)
-                .json(&req.payload)
-                .send()
-            {
-                Ok(r) => r,
+    for (kind, rotations) in [
+        (PlayerClientKind::VisionOs, MAX_VISITOR_ROTATIONS),
+        (PlayerClientKind::Ios, 0),
+        (PlayerClientKind::Android, 0),
+    ] {
+        for rotation in 0..=rotations {
+            let val = match request_player(client, kind, video_id, &mut visitor_data) {
+                Ok(val) => val,
                 Err(e) => {
-                    last_err = format!("InnerTube player request failed: {}", e);
-                    if decode_retries == 0 {
-                        decode_retries += 1;
-                        continue;
-                    }
+                    last_err = e;
                     break;
                 }
             };
-
-            if resp.status().as_u16() == 400 && !refreshed_visitor {
-                refreshed_visitor = true;
-                if let Ok(fresh) = fetch_visitor_data_fresh(client) {
-                    visitor_data = fresh;
-                    continue;
-                }
-            }
-
-            let ok_resp = match resp.error_for_status() {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = format!("InnerTube player HTTP error: {}", e);
-                    break;
-                }
+            let Some(mut stream) =
+                parse_player_audio_stream_with_lang(&val, prefer_high_bitrate, preferred_lang)
+            else {
+                break;
             };
-            let bytes = match ok_resp.bytes() {
-                Ok(b) if !b.is_empty() => b,
-                Ok(_) => {
-                    last_err = "InnerTube player returned empty response body".to_string();
-                    if decode_retries == 0 {
-                        decode_retries += 1;
-                        continue;
-                    }
-                    break;
-                }
-                Err(e) => {
-                    last_err = format!("InnerTube player body read error: {}", e);
-                    if decode_retries == 0 {
-                        decode_retries += 1;
-                        continue;
-                    }
-                    break;
-                }
-            };
-            let val: Value = match serde_json::from_slice(&bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    last_err = format!("InnerTube player JSON error: {}", e);
-                    if decode_retries == 0 {
-                        decode_retries += 1;
-                        continue;
-                    }
-                    break;
-                }
-            };
-
-            if should_refresh_visitor_for_playability(&val) && !refreshed_visitor {
-                refreshed_visitor = true;
-                if let Ok(fresh) = fetch_visitor_data_fresh(client) {
-                    visitor_data = fresh;
-                    continue;
-                }
-            }
-
+            stream.user_agent = kind.user_agent().to_string();
             let hls_manifest_url = val
                 .pointer("/streamingData/hlsManifestUrl")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
+                .filter(|s| !s.is_empty() && stream.audio_tracks.len() < 2);
 
-            if let Some(mut stream) =
-                parse_player_audio_stream_with_lang(&val, prefer_high_bitrate, preferred_lang)
-            {
-                stream.user_agent = req.ua.to_string();
-                if probe_audio_candidate(client, &stream) {
-                    if stream.audio_tracks.len() < 2 {
-                        if let Some(ref hls_url) = hls_manifest_url {
-                            let hls_tracks = fetch_hls_audio_tracks(
-                                client,
-                                hls_url,
-                                &stream.user_agent,
-                                prefer_high_bitrate,
-                            );
-                            apply_hls_tracks_if_richer(&mut stream, hls_tracks, preferred_lang);
-                        }
-                    }
-                    return Ok(stream);
+            let (playable, hls_tracks) = std::thread::scope(|scope| {
+                let local_url = proxy_stream(
+                    video_id,
+                    &stream.stream_url,
+                    stream.content_length,
+                    &stream.mime_type,
+                    &stream.user_agent,
+                );
+                let head = local_url.clone().map(|local_url| {
+                    scope.spawn(move || {
+                        stream_proxy::extract_token_from_proxy_url(&local_url)
+                            .is_some_and(|token| stream_proxy::prewarm_head(&token))
+                    })
+                });
+                let hls = hls_manifest_url.map(|url| {
+                    let user_agent = stream.user_agent.as_str();
+                    scope.spawn(move || {
+                        fetch_hls_audio_tracks(client, url, user_agent, prefer_high_bitrate)
+                    })
+                });
+                let playable =
+                    is_stream_playable(&stream.stream_url, &stream.user_agent, stream.content_length);
+                if let Some(head) = head {
+                    let _ = head.join();
                 }
-                last_err = "InnerTube candidate rejected bounded range probe".to_string();
+                if !playable {
+                    if let Some(local_url) = local_url {
+                        stream_proxy::unregister_stream(&local_url);
+                    }
+                }
+                let hls_tracks = hls.and_then(|hls| hls.join().ok()).unwrap_or_default();
+                (playable, hls_tracks)
+            });
+
+            if playable {
+                mark_visitor_verified(&visitor_data);
+                apply_hls_tracks_if_richer(&mut stream, hls_tracks, preferred_lang);
+                return Ok(stream);
             }
-            break;
+            last_err = "YouTube does not serve this stream to the end".to_string();
+            if rotation < rotations {
+                match replace_visitor_data(client, &visitor_data) {
+                    Ok(fresh) => visitor_data = fresh,
+                    Err(e) => {
+                        last_err = e;
+                        break;
+                    }
+                }
+            }
         }
     }
 
     Err(last_err)
-}
-
-pub fn resolve_audio_stream_fast(
-    video_id: &str,
-    prefer_high_bitrate: bool,
-) -> Result<FastAudioStream, String> {
-    resolve_audio_stream_fast_with_lang(video_id, prefer_high_bitrate, "")
 }
 
 /// Extracts the best non-ciphered muxed video+audio format (e.g. MP4 itag=22/18)
@@ -1153,111 +1310,94 @@ pub fn parse_player_muxed_video_stream(val: &Value) -> Option<FastAudioStream> {
     })
 }
 
-fn video_client_order() -> [PlayerClientKind; 3] {
-    [
-        PlayerClientKind::Android,
-        PlayerClientKind::VisionOs,
-        PlayerClientKind::Ios,
-    ]
+/// A video stream, with its audio when YouTube only offers the two separately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastVideoStream {
+    pub video: FastAudioStream,
+    pub audio: Option<FastAudioStream>,
 }
 
-/// Fast pure-Rust InnerTube video+audio stream resolver (`ANDROID` -> `VISIONOS` -> `IOS`).
-/// Prefers a verified direct muxed `video/mp4` stream (`itag=22`/`18`, playable via `stream_proxy`
-/// with zero User-Agent/HLS issues in LibVLC 3.x) before letting `ytdlp` fall back to `yt-dlp.exe`.
-pub fn resolve_video_stream_fast(video_id: &str) -> Result<FastAudioStream, String> {
+/// Extracts the best H.264 video up to 360p, or the smallest one above it, plus the default audio.
+pub fn parse_player_split_video_stream(val: &Value) -> Option<FastVideoStream> {
+    const MAX_HEIGHT: u64 = 360;
+    let audio = parse_player_audio_stream(val, true)?;
+    let (_, url, content_length) = val
+        .pointer("/streamingData/adaptiveFormats")?
+        .as_array()?
+        .iter()
+        .filter_map(|format| {
+            let mime = format.get("mimeType")?.as_str()?;
+            let url = format.get("url")?.as_str()?;
+            if !mime.starts_with("video/mp4") || !mime.contains("avc1") || !url.starts_with("http") {
+                return None;
+            }
+            let height = format.get("height")?.as_u64()?;
+            let content_length = format
+                .get("contentLength")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                .or_else(|| extract_query_u64(url, "clen"));
+            let rank = if height <= MAX_HEIGHT { (1, height) } else { (0, u64::MAX - height) };
+            Some((rank, url, content_length))
+        })
+        .max_by_key(|(rank, _, _)| *rank)?;
+    let video = FastAudioStream {
+        stream_url: url.to_string(),
+        content_length,
+        mime_type: "video/mp4".to_string(),
+        audio_tracks: Vec::new(),
+        active_audio_track_id: String::new(),
+        ..audio.clone()
+    };
+    Some(FastVideoStream { video, audio: Some(audio) })
+}
+
+/// Fast pure-Rust InnerTube video resolver. `VISIONOS` offers separate H.264 and AAC streams for
+/// normal videos, and `ANDROID`/`IOS` still have a muxed `video/mp4` stream for some of them.
+/// Every candidate is checked to the end before `ytdlp` has to fall back to `yt-dlp.exe`.
+pub fn resolve_video_stream_fast(video_id: &str) -> Result<FastVideoStream, String> {
     let client = fast_player_client()?;
     let mut visitor_data = get_visitor_data(client)?;
-    let mut refreshed_visitor = false;
-
     let mut last_err = String::from("No direct InnerTube video stream available");
 
-    for kind in video_client_order() {
-        let mut retries = 0u8;
-        loop {
-            let req = build_player_client_request(kind, video_id, &visitor_data);
-            let resp = match client
-                .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-                .header("User-Agent", req.ua)
-                .header("Accept-Language", "en-US,en;q=0.9")
-                .header("Origin", "https://www.youtube.com")
-                .header("X-YouTube-Client-Name", req.client_name_id)
-                .header("X-YouTube-Client-Version", req.client_version)
-                .header("X-Goog-Visitor-Id", &visitor_data)
-                .json(&req.payload)
-                .send()
-            {
-                Ok(r) => r,
+    for (kind, rotations) in [
+        (PlayerClientKind::VisionOs, MAX_VISITOR_ROTATIONS),
+        (PlayerClientKind::Android, 0),
+        (PlayerClientKind::Ios, 0),
+    ] {
+        for rotation in 0..=rotations {
+            let val = match request_player(client, kind, video_id, &mut visitor_data) {
+                Ok(val) => val,
                 Err(e) => {
-                    last_err = format!("InnerTube video player request failed: {}", e);
-                    if retries == 0 {
-                        retries += 1;
-                        continue;
+                    last_err = e;
+                    break;
+                }
+            };
+            let found = parse_player_muxed_video_stream(&val)
+                .map(|video| FastVideoStream { video, audio: None })
+                .or_else(|| parse_player_split_video_stream(&val));
+            let Some(mut found) = found else {
+                break;
+            };
+            found.video.user_agent = kind.user_agent().to_string();
+            if let Some(audio) = found.audio.as_mut() {
+                audio.user_agent = kind.user_agent().to_string();
+            }
+            // YouTube refuses streams per session, so checking the video covers its audio too.
+            let video = &found.video;
+            if is_stream_playable(&video.stream_url, &video.user_agent, video.content_length) {
+                mark_visitor_verified(&visitor_data);
+                return Ok(found);
+            }
+            last_err = "YouTube does not serve this video to the end".to_string();
+            if rotation < rotations {
+                match replace_visitor_data(client, &visitor_data) {
+                    Ok(fresh) => visitor_data = fresh,
+                    Err(e) => {
+                        last_err = e;
+                        break;
                     }
-                    break;
-                }
-            };
-
-            if resp.status().as_u16() == 400 && !refreshed_visitor {
-                refreshed_visitor = true;
-                if let Ok(fresh) = fetch_visitor_data_fresh(client) {
-                    visitor_data = fresh;
-                    continue;
                 }
             }
-
-            let ok_resp = match resp.error_for_status() {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = format!("InnerTube video player HTTP error: {}", e);
-                    break;
-                }
-            };
-            let bytes = match ok_resp.bytes() {
-                Ok(b) if !b.is_empty() => b,
-                _ => {
-                    last_err = "InnerTube video player returned empty body".to_string();
-                    break;
-                }
-            };
-            let val: Value = match serde_json::from_slice(&bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    last_err = format!("InnerTube video player JSON error: {}", e);
-                    break;
-                }
-            };
-
-            if should_refresh_visitor_for_playability(&val) && !refreshed_visitor {
-                refreshed_visitor = true;
-                if let Ok(fresh) = fetch_visitor_data_fresh(client) {
-                    visitor_data = fresh;
-                    continue;
-                }
-            }
-
-            if let Some(status) = val
-                .pointer("/playabilityStatus/status")
-                .and_then(|v| v.as_str())
-            {
-                if !status.eq_ignore_ascii_case("OK") {
-                    last_err = format!("Video playability status: {}", status);
-                    break;
-                }
-            }
-
-            if let Some(mut muxed) = parse_player_muxed_video_stream(&val) {
-                muxed.user_agent = req.ua.to_string();
-                if probe_candidate_bounded(
-                    client,
-                    &muxed.stream_url,
-                    &muxed.user_agent,
-                    muxed.content_length,
-                ) {
-                    return Ok(muxed);
-                }
-                last_err = "InnerTube muxed video rejected bounded range probe".to_string();
-            }
-            break;
         }
     }
 
@@ -2127,7 +2267,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audio_probe_rejects_a_candidate_with_an_unavailable_tail() {
+    fn stream_check_rejects_a_candidate_with_an_unavailable_end() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
@@ -2135,8 +2275,9 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             for (range, reply) in [
-                ("262144-278527", "200 OK"),
                 ("1032192-1048575", "403 Forbidden"),
+                ("1032192-1048575", "503 Service Unavailable"),
+                ("0-9", "200 OK\r\nX-Short: yes"),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&stream);
@@ -2152,20 +2293,96 @@ mod tests {
                 write!(stream, "HTTP/1.1 {reply}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             }
         });
-        let stream = FastAudioStream {
-            stream_url: format!("http://{address}/videoplayback"),
-            content_length: Some(1_048_576),
-            mime_type: "audio/mp4".into(),
-            title: "Test audio".into(),
-            uploader: String::new(),
-            duration_secs: 60,
-            audio_tracks: Vec::new(),
-            active_audio_track_id: String::new(),
-            user_agent: SAFARI_UA.into(),
-        };
         let client = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
-        assert!(!probe_audio_candidate(&client, &stream));
+        let url = format!("http://{address}/videoplayback");
+        let check = |len| check_stream_end(&client, &url, SAFARI_UA, Some(len));
+        assert_eq!(check(1_048_576), CandidateCheck::Refused);
+        assert_eq!(check(1_048_576), CandidateCheck::Unreachable);
+        // The empty body is shorter than the ten bytes that were asked for.
+        assert_eq!(check(10), CandidateCheck::Refused);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn refreshed_url_must_serve_the_same_bytes() {
+        let url = |sig: &str, itag: u32, clen: u32, xtags: &str| {
+            format!("https://rr1.googlevideo.com/videoplayback?itag={itag}&clen={clen}&lmt=5&xtags={xtags}&sig={sig}")
+        };
+        let original = url("old", 140, 1000, "lang%3Did");
+        let formats = |urls: Vec<String>| {
+            let formats: Vec<_> = urls.into_iter().map(|url| json!({ "url": url })).collect();
+            json!({ "streamingData": { "adaptiveFormats": formats } })
+        };
+        let same = url("new", 140, 1000, "lang%3Did");
+        let val = formats(vec![
+            url("new", 251, 1000, "lang%3Did"),
+            url("new", 140, 1001, "lang%3Did"),
+            url("new", 140, 1000, "lang%3Den"),
+            same.clone(),
+        ]);
+        assert_eq!(find_same_format(&val, &original), Some(same));
+        assert_eq!(find_same_format(&formats(vec![url("new", 251, 1000, "")]), &original), None);
+        assert_eq!(find_same_format(&val, "https://example.invalid/audio"), None);
+    }
+
+    #[test]
+    fn keeps_a_verified_session_longer_than_an_unverified_one() {
+        let Some(fetched_at) = Instant::now().checked_sub(VISITOR_DATA_TTL * 2) else {
+            return;
+        };
+        let session = |verified| VisitorSession { data: "v".into(), fetched_at, verified };
+        assert!(!session(false).is_fresh());
+        assert!(session(true).is_fresh());
+    }
+
+    #[test]
+    fn parses_separate_video_and_audio_streams() {
+        let video = |itag: u32, height: u32, codec: &str| {
+            json!({
+                "itag": itag,
+                "mimeType": format!("video/mp4; codecs=\"{codec}\""),
+                "height": height,
+                "contentLength": "9000",
+                "url": format!("https://rr1.googlevideo.com/videoplayback?itag={itag}")
+            })
+        };
+        let audio = json!({
+            "itag": 140,
+            "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+            "bitrate": 128000,
+            "contentLength": "1000",
+            "url": "https://rr1.googlevideo.com/videoplayback?itag=140"
+        });
+        let response = |formats: Vec<Value>| {
+            json!({
+                "playabilityStatus": { "status": "OK" },
+                "videoDetails": { "title": "Demo", "author": "Creator", "lengthSeconds": "90" },
+                "streamingData": { "adaptiveFormats": formats }
+            })
+        };
+        let found = parse_player_split_video_stream(&response(vec![
+            video(137, 1080, "avc1.640028"),
+            video(396, 360, "av01.0.01M.08"),
+            video(134, 360, "avc1.4d401e"),
+            video(160, 144, "avc1.4d400c"),
+            audio.clone(),
+        ]))
+        .unwrap();
+        assert!(found.video.stream_url.ends_with("itag=134"));
+        assert_eq!(found.video.content_length, Some(9000));
+        assert_eq!(found.video.mime_type, "video/mp4");
+        assert_eq!(found.video.title, "Demo");
+        assert!(found.audio.unwrap().stream_url.ends_with("itag=140"));
+
+        // Without a small format, the least demanding larger one is used.
+        let tall = parse_player_split_video_stream(&response(vec![
+            video(137, 1080, "avc1.640028"),
+            video(136, 720, "avc1.4d401f"),
+            audio,
+        ]))
+        .unwrap();
+        assert!(tall.video.stream_url.ends_with("itag=136"));
+        assert!(parse_player_split_video_stream(&response(vec![video(134, 360, "avc1.4d401e")])).is_none());
     }
 
     #[test]
@@ -2703,8 +2920,6 @@ mod tests {
         assert_eq!(vid.mime_type, "video/mp4");
         assert_eq!(vid.title, "Demo Video");
         assert_eq!(vid.duration_secs, 125);
-
-        assert_eq!(video_client_order()[0], PlayerClientKind::Android);
     }
 
     #[test]

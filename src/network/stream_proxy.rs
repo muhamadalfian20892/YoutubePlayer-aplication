@@ -3,41 +3,58 @@
 //! LibVLC issues open-ended `Range: bytes=0-` requests, which YouTube GVS throttles down to
 //! ~25 KB/s on many tracks. This proxy translates LibVLC's byte-range requests into YouTube-native
 //! bounded `&range=start-end` chunks (up to 1 MiB) over a persistent
-//! keep-alive `reqwest::blocking::Client`, with a 2-entry (512 KiB max) RAM head cache plus a
-//! bounded 2 MiB (8 x 256 KiB) sliding chunk cache shared by concurrent audio and video requests.
+//! keep-alive `reqwest::blocking::Client`, with a 4-entry (512 KiB max) RAM head cache plus a
+//! bounded 4 MiB (16 x 256 KiB) sliding chunk cache shared by concurrent audio and video requests.
+//!
+//! Each connection downloads on its own thread into a bounded read-ahead buffer. YouTube drops
+//! connections that are drained at playback speed, so a chunk is only requested once there is room
+//! for all of it, and LibVLC keeps playing from the buffer while a dropped connection is retried.
+//! When YouTube refuses a URL partway through, the proxy swaps in a fresh one for the same bytes.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
 
 pub const FIRST_CHUNK_BYTES: u64 = 256 * 1024;
 pub const NEXT_CHUNK_BYTES: u64 = 1024 * 1024;
 pub const RECENT_CHUNK_BYTES: usize = 256 * 1024;
-pub const MAX_RECENT_CHUNKS: usize = 8;
+pub const MAX_RECENT_CHUNKS: usize = 16;
 pub const MAX_RECENT_CACHE_BYTES: usize = MAX_RECENT_CHUNKS * RECENT_CHUNK_BYTES;
-pub const MAX_REGISTRATIONS: usize = 16;
-pub const MAX_HEAD_CACHE_ENTRIES: usize = 2;
+pub const MAX_REGISTRATIONS: usize = 32;
+pub const MAX_HEAD_CACHE_ENTRIES: usize = 4;
+/// Enough to open the stream and start playing without delaying playback on slow connections.
+pub const HEAD_PREFETCH_BYTES: u64 = 128 * 1024;
+/// About two minutes of 128 kbps audio.
+const READ_AHEAD_BYTES: usize = 2 * 1024 * 1024;
 const MIN_PARTIAL_CACHE_BYTES: usize = 16 * 1024;
 const MIN_UPSTREAM_CHUNK_BYTES: u64 = 16 * 1024;
 const MAX_UPSTREAM_ATTEMPTS: u8 = 7;
-pub const UPSTREAM_RETRY_BUDGET: Duration = Duration::from_secs(35);
-const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_URL_REFRESHES: u8 = 2;
+pub const UPSTREAM_RETRY_BUDGET: Duration = Duration::from_secs(25);
+const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 
-#[derive(Debug, Clone)]
+/// Returns a new `(url, user_agent)` serving exactly the same bytes as the registered stream.
+pub type RefreshFn = Arc<dyn Fn() -> Option<(String, String)> + Send + Sync>;
+
+#[derive(Clone)]
 struct RegisteredStream {
     token: String,
+    /// The URL this stream was registered with, which also identifies it.
     upstream_url: String,
+    /// The URL to request now: a redirect target or a refreshed URL when there is one.
+    active_url: String,
+    refresh: Option<RefreshFn>,
     content_length: u64,
     mime_type: String,
     user_agent: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct StreamRegistry {
     entries: VecDeque<RegisteredStream>,
 }
@@ -50,6 +67,7 @@ impl StreamRegistry {
         content_length: u64,
         mime_type: String,
         user_agent: String,
+        refresh: Option<RefreshFn>,
     ) -> (String, Option<String>) {
         if let Some(pos) = self
             .entries
@@ -60,6 +78,9 @@ impl StreamRegistry {
                 existing.content_length = content_length;
                 existing.mime_type = mime_type;
                 existing.user_agent = user_agent;
+                if refresh.is_some() {
+                    existing.refresh = refresh;
+                }
                 let tok = existing.token.clone();
                 self.entries.push_back(existing);
                 return (tok, None);
@@ -76,7 +97,9 @@ impl StreamRegistry {
         let token = format!("s{}", id);
         self.entries.push_back(RegisteredStream {
             token: token.clone(),
+            active_url: upstream_url.clone(),
             upstream_url,
+            refresh,
             content_length,
             mime_type,
             user_agent,
@@ -94,6 +117,14 @@ impl StreamRegistry {
 
     fn contains(&self, token: &str) -> bool {
         self.entries.iter().any(|e| e.token == token)
+    }
+
+    fn find_mut(&mut self, token: &str) -> Option<&mut RegisteredStream> {
+        self.entries.iter_mut().find(|e| e.token == token)
+    }
+
+    fn remove(&mut self, token: &str) {
+        self.entries.retain(|e| e.token != token);
     }
 }
 
@@ -134,7 +165,7 @@ struct CachedChunk {
     data: Arc<Vec<u8>>,
 }
 
-/// Bounded 2 MiB (up to 8 x 256 KiB chunks) LRU cache keyed by stream token and byte offset.
+/// Bounded 4 MiB (up to 16 x 256 KiB chunks) LRU cache keyed by stream token and byte offset.
 #[derive(Debug, Default)]
 struct RecentChunkCache {
     chunks: VecDeque<CachedChunk>,
@@ -222,7 +253,103 @@ struct ProxyState {
     registry: Mutex<StreamRegistry>,
     head_cache: Mutex<HeadCache>,
     recent_cache: Mutex<RecentChunkCache>,
+    refresh_lock: Mutex<()>,
     client: Client,
+}
+
+struct ReadAheadInner {
+    pieces: VecDeque<Vec<u8>>,
+    queued: usize,
+    consumed: u64,
+    finished: bool,
+    closed: bool,
+}
+
+/// Bounded buffer between the thread downloading from YouTube and the one writing to LibVLC.
+struct ReadAhead {
+    inner: Mutex<ReadAheadInner>,
+    cond: Condvar,
+}
+
+impl ReadAhead {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(ReadAheadInner {
+                pieces: VecDeque::new(),
+                queued: 0,
+                consumed: 0,
+                finished: false,
+                closed: false,
+            }),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReadAheadInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits until `len` more bytes fit. Returns `false` once the client has gone away.
+    fn wait_for_room(&self, len: usize) -> bool {
+        let mut inner = self.lock();
+        loop {
+            if inner.closed {
+                return false;
+            }
+            // LibVLC opens short-lived connections while probing and seeking, so only read far
+            // ahead once a connection is really being played.
+            let limit = if inner.consumed >= FIRST_CHUNK_BYTES {
+                READ_AHEAD_BYTES
+            } else {
+                FIRST_CHUNK_BYTES as usize
+            };
+            if inner.queued == 0 || inner.queued + len <= limit {
+                return true;
+            }
+            inner = self.cond.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn push(&self, piece: Vec<u8>) -> bool {
+        let mut inner = self.lock();
+        if inner.closed {
+            return false;
+        }
+        inner.queued += piece.len();
+        inner.pieces.push_back(piece);
+        self.cond.notify_all();
+        true
+    }
+
+    /// Returns the next piece, or `None` when the download has ended and the buffer is empty.
+    fn pop(&self) -> Option<Vec<u8>> {
+        let mut inner = self.lock();
+        loop {
+            if let Some(piece) = inner.pieces.pop_front() {
+                inner.queued -= piece.len();
+                inner.consumed += piece.len() as u64;
+                self.cond.notify_all();
+                return Some(piece);
+            }
+            if inner.finished {
+                return None;
+            }
+            inner = self.cond.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn finish(&self) {
+        self.lock().finished = true;
+        self.cond.notify_all();
+    }
+
+    fn close(&self) {
+        let mut inner = self.lock();
+        inner.closed = true;
+        inner.pieces.clear();
+        inner.queued = 0;
+        self.cond.notify_all();
+    }
 }
 
 impl ProxyState {
@@ -231,6 +358,87 @@ impl ProxyState {
             .lock()
             .ok()
             .and_then(|mut reg| reg.get_and_touch(token))
+    }
+
+    /// Current URL and User-Agent for `reg`, which another connection may have refreshed.
+    fn active_source(&self, reg: &RegisteredStream) -> (String, String) {
+        self.registry
+            .lock()
+            .ok()
+            .and_then(|mut registry| {
+                registry
+                    .find_mut(&reg.token)
+                    .map(|e| (e.active_url.clone(), e.user_agent.clone()))
+            })
+            .unwrap_or_else(|| (reg.active_url.clone(), reg.user_agent.clone()))
+    }
+
+    fn set_active_url(&self, token: &str, url: String) {
+        if let Ok(mut registry) = self.registry.lock() {
+            if let Some(entry) = registry.find_mut(token) {
+                entry.active_url = url;
+            }
+        }
+    }
+
+    /// Keeps using the server YouTube redirected to instead of being redirected for every chunk.
+    fn remember_redirect(&self, token: &str, requested: &str, resp: &Response) {
+        let requested_host = reqwest::Url::parse(requested)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned));
+        if requested_host.as_deref() != resp.url().host_str() {
+            self.set_active_url(token, resp.url().to_string());
+        }
+    }
+
+    /// Replaces `failed_url` after YouTube refused it or it stopped responding. Goes back to the
+    /// registered URL when the failure came from a redirect target, else resolves a new URL.
+    fn replace_failed_url(&self, reg: &RegisteredStream, failed_url: &str) -> bool {
+        // Paired connections often fail together. Only the first one has to resolve a new URL.
+        let _refreshing = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.active_source(reg).0 != failed_url {
+            return true;
+        }
+        let redirected = {
+            let Ok(mut registry) = self.registry.lock() else {
+                return false;
+            };
+            let Some(entry) = registry.find_mut(&reg.token) else {
+                return false;
+            };
+            let redirected = is_redirect_of(failed_url, &entry.upstream_url);
+            if redirected {
+                entry.active_url = entry.upstream_url.clone();
+            }
+            redirected
+        };
+        if redirected {
+            return true;
+        }
+        let Some((url, user_agent)) = reg.refresh.as_ref().and_then(|refresh| refresh()) else {
+            return false;
+        };
+        if let Ok(mut registry) = self.registry.lock() {
+            if let Some(entry) = registry.find_mut(&reg.token) {
+                entry.active_url = url;
+                entry.user_agent = user_agent;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Copies buffered bytes starting at `pos`, if any, without going past `end`.
+    fn cached_bytes(&self, token: &str, pos: u64, end: u64) -> Option<Vec<u8>> {
+        if let Some(head) = self.head_cache_get(token) {
+            if pos < head.len() as u64 {
+                let slice_end = (end + 1).min(head.len() as u64) as usize;
+                return Some(head[pos as usize..slice_end].to_vec());
+            }
+        }
+        let (chunk, offset) = self.recent_cache_get(token, pos)?;
+        let take = ((chunk.len() - offset) as u64).min(end - pos + 1) as usize;
+        Some(chunk[offset..offset + take].to_vec())
     }
 
     fn head_cache_get(&self, token: &str) -> Option<Arc<Vec<u8>>> {
@@ -281,7 +489,7 @@ fn ensure_proxy() -> Result<&'static Arc<ProxyState>, String> {
         .map_err(|e| format!("Failed to query stream proxy port: {}", e))?
         .port();
     let client = Client::builder()
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(4))
         .timeout(UPSTREAM_REQUEST_TIMEOUT)
         .pool_max_idle_per_host(4)
         .build()
@@ -293,6 +501,7 @@ fn ensure_proxy() -> Result<&'static Arc<ProxyState>, String> {
         registry: Mutex::new(StreamRegistry::default()),
         head_cache: Mutex::new(HeadCache::default()),
         recent_cache: Mutex::new(RecentChunkCache::default()),
+        refresh_lock: Mutex::new(()),
         client,
     });
 
@@ -316,6 +525,11 @@ fn ensure_proxy() -> Result<&'static Arc<ProxyState>, String> {
     PROXY_STATE
         .get()
         .ok_or_else(|| "Stream proxy failed to initialize".to_string())
+}
+
+/// The HTTP client used for stream downloads. Checking a stream with it leaves a warm connection.
+pub fn upstream_client() -> Option<&'static Client> {
+    ensure_proxy().ok().map(|state| &state.client)
 }
 
 /// Returns true if `url` is a direct `googlevideo.com/videoplayback` stream with a known byte size.
@@ -391,6 +605,19 @@ pub fn parse_http_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
+/// A redirect keeps the signature of the original URL, while a refreshed URL has its own.
+fn is_redirect_of(url: &str, original: &str) -> bool {
+    fn signature(url: &str) -> Option<&str> {
+        let (_, query) = url.split_once('?')?;
+        query.split('&').find(|part| part.starts_with("sig=") || part.starts_with("lsig="))
+    }
+    url != original
+        && match (signature(url), signature(original)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+}
+
 fn extension_for_mime(mime: &str) -> &'static str {
     let low = mime.to_ascii_lowercase();
     if low.starts_with("video/mp4") {
@@ -441,6 +668,17 @@ pub fn register_stream(
     mime_type: String,
     user_agent: String,
 ) -> Result<String, String> {
+    register_stream_with_refresh(upstream_url, content_length, mime_type, user_agent, None)
+}
+
+/// Like [`register_stream`], with a callback that resolves a new URL when YouTube refuses this one.
+pub fn register_stream_with_refresh(
+    upstream_url: String,
+    content_length: u64,
+    mime_type: String,
+    user_agent: String,
+    refresh: Option<RefreshFn>,
+) -> Result<String, String> {
     if content_length == 0 {
         return Err("Cannot register stream with zero content length".to_string());
     }
@@ -457,6 +695,7 @@ pub fn register_stream(
             content_length,
             mime_type,
             user_agent,
+            refresh,
         )
     };
     if let Some(old_tok) = evicted {
@@ -473,7 +712,20 @@ pub fn register_stream(
     ))
 }
 
-/// Pre-fetches only the first 256 KiB (`&range=0-262143`) into the bounded 2-entry RAM head cache.
+/// Forgets a stream that turned out not to be playable.
+pub fn unregister_stream(url: &str) {
+    let (Some(token), Some(state)) = (extract_token_from_proxy_url(url), PROXY_STATE.get()) else {
+        return;
+    };
+    if let Ok(mut registry) = state.registry.lock() {
+        registry.remove(&token);
+    }
+    if let Ok(mut cache) = state.head_cache.lock() {
+        cache.remove(&token);
+    }
+}
+
+/// Pre-fetches only the first 128 KiB into the bounded RAM head cache.
 pub fn prewarm_head(token: &str) -> bool {
     let Some(state) = PROXY_STATE.get() else {
         return false;
@@ -488,24 +740,25 @@ pub fn prewarm_head(token: &str) -> bool {
         return false;
     }
 
-    let end = (stream.content_length - 1).min(FIRST_CHUNK_BYTES - 1);
-    let range_url = with_range_param(&stream.upstream_url, 0, end);
+    let end = (stream.content_length - 1).min(HEAD_PREFETCH_BYTES - 1);
+    let (url, user_agent) = state.active_source(&stream);
     let Ok(resp) = state
         .client
-        .get(&range_url)
-        .header("User-Agent", &stream.user_agent)
+        .get(with_range_param(&url, 0, end))
+        .header("User-Agent", user_agent)
         .send()
     else {
         return false;
     };
-    let status = resp.status().as_u16();
-    if status != 200 && status != 206 {
+    if !matches!(resp.status().as_u16(), 200 | 206) {
         return false;
     }
+    state.remember_redirect(token, &url, &resp);
 
-    let cap = (end + 1) as usize;
-    let mut bytes = Vec::with_capacity(cap);
-    if resp.take(FIRST_CHUNK_BYTES).read_to_end(&mut bytes).is_err() || bytes.is_empty() {
+    let mut bytes = Vec::with_capacity((end + 1) as usize);
+    // A dropped connection can still leave enough to start playing.
+    let _ = resp.take(end + 1).read_to_end(&mut bytes);
+    if bytes.is_empty() {
         return false;
     }
     state.head_cache_insert(stream.token, Arc::new(bytes));
@@ -525,7 +778,7 @@ fn write_simple_error(stream: &mut TcpStream, status: &str, extra_header: Option
 fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    // No write timeout: LibVLC stops reading while paused, and a closed socket still ends the write.
 
     let (method, path, range_header) = {
         let mut reader = BufReader::new(&stream);
@@ -612,163 +865,184 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) {
         return;
     }
 
-    let mut pos = start;
-    let mut buf = [0u8; 32 * 1024];
-    let mut upstream_chunk_bytes = FIRST_CHUNK_BYTES;
-    while pos <= end {
-        // Fast path 1: serve initial bytes immediately from the bounded 2-entry RAM head cache.
-        if let Some(head) = state.head_cache_get(&reg.token) {
-            let cached_len = head.len() as u64;
-            if pos < cached_len {
-                let slice_end = (end + 1).min(cached_len) as usize;
-                let slice_start = pos as usize;
-                if stream.write_all(&head[slice_start..slice_end]).is_err() {
-                    return;
-                }
-                let _ = stream.flush();
-                pos = slice_end as u64;
-                continue;
-            }
+    let buffer = Arc::new(ReadAhead::new());
+    let fetch_buffer = Arc::clone(&buffer);
+    let fetcher = std::thread::Builder::new()
+        .name("stream-proxy-fetch".to_string())
+        .spawn(move || {
+            fetch_range(&state, &reg, start, end, &fetch_buffer);
+            fetch_buffer.finish();
+        });
+    if fetcher.is_err() {
+        return;
+    }
+    while let Some(piece) = buffer.pop() {
+        if stream.write_all(&piece).is_err() {
+            buffer.close();
+            return;
         }
+    }
+    let _ = stream.flush();
+}
 
-        // Fast path 2: serve recent seek/playback bytes from the bounded 2 MiB RAM cache.
-        if let Some((chunk, offset)) = state.recent_cache_get(&reg.token, pos) {
-            let avail = (chunk.len() - offset) as u64;
-            let take = avail.min(end - pos + 1) as usize;
-            if stream.write_all(&chunk[offset..offset + take]).is_err() {
+/// Downloads `start..=end` into `out`, resuming at the first missing byte after every failure.
+/// Returns early when the client goes away or the upstream cannot be recovered.
+fn fetch_range(state: &ProxyState, reg: &RegisteredStream, start: u64, end: u64, out: &ReadAhead) {
+    let mut pos = start;
+    let mut chunk_bytes = FIRST_CHUNK_BYTES;
+    while pos <= end {
+        if let Some(cached) = state.cached_bytes(&reg.token, pos, end) {
+            let len = cached.len();
+            if !out.wait_for_room(len) || !out.push(cached) {
                 return;
             }
-            let _ = stream.flush();
-            pos += take as u64;
+            pos += len as u64;
             continue;
         }
 
-        let mut chunk_end = pos.saturating_add(upstream_chunk_bytes - 1).min(end);
+        let mut chunk_end = pos.saturating_add(chunk_bytes - 1).min(end);
         if let Some(next_cached) = state.recent_cache_next_start(&reg.token, pos) {
             if next_cached > pos && next_cached <= chunk_end {
                 chunk_end = next_cached - 1;
             }
         }
-        let mut fetched_ok = false;
+        if !out.wait_for_room((chunk_end - pos + 1) as usize) {
+            return;
+        }
+
         let started = Instant::now();
-        for attempt in 0..MAX_UPSTREAM_ATTEMPTS {
+        let mut attempt = 0u8;
+        let mut refreshes = 0u8;
+        let copied = loop {
             if attempt > 0 {
                 let delay = Duration::from_millis(250 << (attempt - 1).min(3));
-                if started.elapsed().saturating_add(delay) >= UPSTREAM_RETRY_BUDGET {
-                    break;
+                if attempt >= MAX_UPSTREAM_ATTEMPTS
+                    || started.elapsed().saturating_add(delay) >= UPSTREAM_RETRY_BUDGET
+                {
+                    return;
                 }
                 std::thread::sleep(delay);
                 // Smaller requests give a slow or intermittent connection a shorter span to fill.
-                upstream_chunk_bytes = ((chunk_end - pos + 1) / 4).max(MIN_UPSTREAM_CHUNK_BYTES);
-                chunk_end = chunk_end.min(pos.saturating_add(upstream_chunk_bytes - 1));
+                chunk_bytes = ((chunk_end - pos + 1) / 4).max(MIN_UPSTREAM_CHUNK_BYTES);
+                chunk_end = chunk_end.min(pos.saturating_add(chunk_bytes - 1));
             }
             let remaining = UPSTREAM_RETRY_BUDGET.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                break;
+            if remaining.is_zero() || !out.wait_for_room(0) {
+                return;
             }
-            let expected = chunk_end - pos + 1;
-            let range_url = with_range_param(&reg.upstream_url, pos, chunk_end);
+
+            let (url, user_agent) = state.active_source(reg);
             let resp = state
                 .client
-                .get(&range_url)
+                .get(with_range_param(&url, pos, chunk_end))
                 .timeout(remaining.min(UPSTREAM_REQUEST_TIMEOUT))
-                .header("User-Agent", &reg.user_agent)
+                .header("User-Agent", user_agent)
                 .send();
-            let mut resp = match resp {
-                Ok(r) if r.status().as_u16() == 200 || r.status().as_u16() == 206 => r,
-                Ok(r) if !r.status().is_server_error()
-                    && !matches!(r.status().as_u16(), 408 | 429) => return,
-                _ => continue,
-            };
-
-            let capture_head = pos == 0
-                && attempt == 0
-                && expected <= FIRST_CHUNK_BYTES
-                && (expected >= 64 * 1024 || expected == total_len);
-            let mut head_capture = if capture_head {
-                Some(Vec::with_capacity(expected as usize))
-            } else {
-                None
-            };
-
-            let mut cache_chunk_start = pos;
-            let mut cache_acc: Vec<u8> = Vec::with_capacity(
-                (expected as usize).min(RECENT_CHUNK_BYTES),
-            );
-
-            let mut copied: u64 = 0;
-            let mut upstream_err = false;
-            while copied < expected {
-                let want = ((expected - copied) as usize).min(buf.len());
-                match resp.read(&mut buf[..want]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Some(ref mut cap) = head_capture {
-                            cap.extend_from_slice(&buf[..n]);
-                        }
-                        let mut slice = &buf[..n];
-                        while !slice.is_empty() {
-                            let space = RECENT_CHUNK_BYTES - cache_acc.len();
-                            let take = space.min(slice.len());
-                            cache_acc.extend_from_slice(&slice[..take]);
-                            slice = &slice[take..];
-                            if cache_acc.len() == RECENT_CHUNK_BYTES {
-                                let completed = std::mem::replace(
-                                    &mut cache_acc,
-                                    Vec::with_capacity(RECENT_CHUNK_BYTES),
-                                );
-                                state.recent_cache_insert(&reg.token, cache_chunk_start, completed);
-                                cache_chunk_start += RECENT_CHUNK_BYTES as u64;
-                            }
-                        }
-                        if stream.write_all(&buf[..n]).is_err() {
-                            // Save any substantial partial chunk already fetched before client closed socket.
-                            if cache_acc.len() >= MIN_PARTIAL_CACHE_BYTES {
-                                state.recent_cache_insert(&reg.token, cache_chunk_start, cache_acc);
-                            }
-                            return;
-                        }
-                        copied += n as u64;
+            match resp.as_ref().map(|r| r.status().as_u16()) {
+                Ok(200 | 206) => {}
+                Ok(401 | 403 | 404 | 410) => {
+                    if refreshes >= MAX_URL_REFRESHES || !state.replace_failed_url(reg, &url) {
+                        return;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        upstream_err = true;
-                        break;
+                    refreshes += 1;
+                    continue;
+                }
+                Ok(status) if status < 500 && !matches!(status, 408 | 429) => return,
+                _ => {
+                    attempt += 1;
+                    // YouTube sometimes stops answering one URL altogether while a new one works.
+                    if attempt == 2 && refreshes < MAX_URL_REFRESHES {
+                        refreshes += 1;
+                        let _ = state.replace_failed_url(reg, &url);
                     }
+                    continue;
                 }
             }
+            let Ok(resp) = resp else { return };
+            state.remember_redirect(&reg.token, &url, &resp);
 
-            if !cache_acc.is_empty() && (!upstream_err || cache_acc.len() >= MIN_PARTIAL_CACHE_BYTES)
-            {
-                state.recent_cache_insert(&reg.token, cache_chunk_start, cache_acc);
+            match read_chunk(state, reg, resp, pos, chunk_end, out) {
+                Some(0) => attempt += 1,
+                Some(copied) => break copied,
+                None => return,
             }
+        };
 
-            if let Some(cap) = head_capture {
-                if !cap.is_empty() && copied == expected {
-                    state.head_cache_insert(reg.token.clone(), Arc::new(cap));
-                }
-            }
-
-            if copied > 0 {
-                pos += copied;
-                if copied < expected {
-                    // Resume at the first unsent byte while keeping the VLC response open.
-                    upstream_chunk_bytes = (copied * 2).clamp(MIN_UPSTREAM_CHUNK_BYTES, NEXT_CHUNK_BYTES);
-                } else if attempt == 0 && expected == upstream_chunk_bytes
-                    && started.elapsed() < UPSTREAM_REQUEST_TIMEOUT / 2
-                {
-                    upstream_chunk_bytes = (upstream_chunk_bytes * 2).min(NEXT_CHUNK_BYTES);
-                }
-                fetched_ok = true;
-                break;
-            }
-        }
-
-        if !fetched_ok {
-            return;
+        let expected = chunk_end - pos + 1;
+        pos += copied;
+        if copied < expected {
+            // Ask for what fits in one request, so slow connections stop running into the timeout.
+            chunk_bytes = copied.clamp(MIN_UPSTREAM_CHUNK_BYTES, NEXT_CHUNK_BYTES);
+        } else if attempt == 0
+            && expected == chunk_bytes
+            && started.elapsed() < UPSTREAM_REQUEST_TIMEOUT / 2
+        {
+            chunk_bytes = (chunk_bytes * 2).min(NEXT_CHUNK_BYTES);
         }
     }
-    let _ = stream.flush();
+}
+
+/// Moves one response body into `out` and the RAM caches. Returns the number of bytes received,
+/// or `None` when the client went away.
+fn read_chunk(
+    state: &ProxyState,
+    reg: &RegisteredStream,
+    mut resp: Response,
+    start: u64,
+    end: u64,
+    out: &ReadAhead,
+) -> Option<u64> {
+    let expected = end - start + 1;
+    let mut head = (start == 0 && (expected >= 64 * 1024 || expected == reg.content_length))
+        .then(|| Vec::with_capacity(expected as usize));
+    let mut cache_start = start;
+    let mut cache_acc: Vec<u8> = Vec::with_capacity((expected as usize).min(RECENT_CHUNK_BYTES));
+    let mut buf = [0u8; 32 * 1024];
+    let mut copied = 0u64;
+    let mut interrupted = false;
+    let mut client_open = true;
+
+    while copied < expected && client_open {
+        let want = ((expected - copied) as usize).min(buf.len());
+        let n = match resp.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                interrupted = true;
+                break;
+            }
+        };
+        copied += n as u64;
+        if let Some(head) = head.as_mut() {
+            head.extend_from_slice(&buf[..n]);
+        }
+        let mut rest = &buf[..n];
+        while !rest.is_empty() {
+            let take = (RECENT_CHUNK_BYTES - cache_acc.len()).min(rest.len());
+            cache_acc.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if cache_acc.len() == RECENT_CHUNK_BYTES {
+                let completed =
+                    std::mem::replace(&mut cache_acc, Vec::with_capacity(RECENT_CHUNK_BYTES));
+                state.recent_cache_insert(&reg.token, cache_start, completed);
+                cache_start += RECENT_CHUNK_BYTES as u64;
+            }
+        }
+        client_open = out.push(buf[..n].to_vec());
+    }
+
+    // Keep any substantial part that was already fetched when the connection dropped or closed.
+    let complete = client_open && !interrupted;
+    if !cache_acc.is_empty() && (complete || cache_acc.len() >= MIN_PARTIAL_CACHE_BYTES) {
+        state.recent_cache_insert(&reg.token, cache_start, cache_acc);
+    }
+    if copied == expected {
+        if let Some(head) = head {
+            state.head_cache_insert(reg.token.clone(), Arc::new(head));
+        }
+    }
+    client_open.then_some(copied)
 }
 
 #[cfg(test)]
@@ -850,6 +1124,145 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// Serves `respond(request_line)` as a complete HTTP response for every connection.
+    fn serve(respond: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let respond = Arc::new(respond);
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { continue };
+                let respond = Arc::clone(&respond);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(socket.try_clone().unwrap());
+                    let mut request = String::new();
+                    reader.read_line(&mut request).unwrap();
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    let _ = socket.write_all(&respond(&request));
+                });
+            }
+        });
+        address
+    }
+
+    fn requested_range(request: &str) -> (usize, usize) {
+        let range = request.split("range=").nth(1).unwrap();
+        let (start, end) = range.split([' ', '&']).next().unwrap().split_once('-').unwrap();
+        (start.parse().unwrap(), end.parse().unwrap())
+    }
+
+    fn ok_response(body: &[u8]) -> Vec<u8> {
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+                .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    fn sample_bytes(len: usize) -> Arc<Vec<u8>> {
+        Arc::new((0..len).map(|i| (i / 7 % 251) as u8).collect())
+    }
+
+    fn get(url: &str) -> Vec<u8> {
+        Client::builder().no_proxy().timeout(Duration::from_secs(20)).build().unwrap()
+            .get(url).send().unwrap().error_for_status().unwrap().bytes().unwrap().to_vec()
+    }
+
+    #[test]
+    fn swaps_in_a_fresh_url_when_youtube_refuses_the_rest_of_the_stream() {
+        let data = sample_bytes(3 * 1024 * 1024);
+        let served = Arc::clone(&data);
+        // Mirrors sessions that YouTube only lets read about the first minute.
+        let host = serve(move |request| {
+            let (start, end) = requested_range(request);
+            if request.contains("sig=old") && end >= 1_000_000 {
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else {
+                ok_response(&served[start..=end])
+            }
+        });
+        let refreshes = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&refreshes);
+        let fresh = format!("http://{host}/audio?sig=new");
+        let local = register_stream_with_refresh(
+            format!("http://{host}/audio?sig=old"),
+            data.len() as u64,
+            "audio/mp4".into(),
+            "test".into(),
+            Some(Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Some((fresh.clone(), "test".into()))
+            })),
+        )
+        .unwrap();
+        assert!(get(&local) == *data);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn keeps_using_the_server_a_stream_was_redirected_to() {
+        let data = sample_bytes(2 * 1024 * 1024);
+        let served = Arc::clone(&data);
+        let target = serve(move |request| {
+            let (start, end) = requested_range(request);
+            ok_response(&served[start..=end])
+        });
+        let target_port = target.rsplit(':').next().unwrap().to_string();
+        let redirects = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&redirects);
+        let origin = serve(move |request| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let path = request.split(' ').nth(1).unwrap();
+            format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{target_port}{path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+        });
+        let local = register_stream(
+            format!("http://{origin}/audio?sig=a"), data.len() as u64, "audio/mp4".into(), "test".into(),
+        ).unwrap();
+        assert!(get(&local) == *data);
+        assert_eq!(redirects.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn downloads_ahead_of_a_client_that_reads_at_playback_speed() {
+        let data = sample_bytes(3 * 1024 * 1024);
+        let served = Arc::clone(&data);
+        let furthest = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&furthest);
+        let host = serve(move |request| {
+            let (start, end) = requested_range(request);
+            seen.fetch_max(end as u64, Ordering::SeqCst);
+            ok_response(&served[start..=end])
+        });
+        let local = register_stream(
+            format!("http://{host}/slow"), data.len() as u64, "audio/mp4".into(), "test".into(),
+        ).unwrap();
+        let mut response = Client::builder().no_proxy().timeout(Duration::from_secs(20)).build().unwrap()
+            .get(&local).send().unwrap();
+        let mut played = vec![0; 512 * 1024];
+        response.read_exact(&mut played).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while furthest.load(Ordering::SeqCst) < 1_500_000 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(furthest.load(Ordering::SeqCst) >= 1_500_000);
+        response.read_to_end(&mut played).unwrap();
+        assert!(played == *data);
+    }
+
+    #[test]
+    fn recognizes_redirects_by_their_signature() {
+        let original = "https://rr1---sn-a.googlevideo.com/videoplayback?itag=140&sig=abc";
+        assert!(is_redirect_of(
+            "https://rr5---sn-b.googlevideo.com/videoplayback?itag=140&sig=abc&cms_redirect=yes",
+            original
+        ));
+        assert!(!is_redirect_of(original, original));
+        assert!(!is_redirect_of("https://rr1---sn-a.googlevideo.com/videoplayback?itag=140&sig=new", original));
+    }
+
     #[test]
     fn parses_valid_and_invalid_http_ranges() {
         assert_eq!(parse_http_range("bytes=0-", 1000), Some((0, 999)));
@@ -892,17 +1305,15 @@ mod tests {
     }
 
     #[test]
-    fn head_cache_evicts_oldest_beyond_two_entries() {
+    fn head_cache_evicts_oldest_beyond_its_limit() {
         let mut cache = HeadCache::default();
-        cache.insert("s1".to_string(), Arc::new(vec![1u8; 4]));
-        cache.insert("s2".to_string(), Arc::new(vec![2u8; 4]));
-        assert!(cache.get("s1").is_some());
-        assert!(cache.get("s2").is_some());
-
-        cache.insert("s3".to_string(), Arc::new(vec![3u8; 4]));
-        assert!(cache.get("s1").is_none());
-        assert_eq!(cache.get("s2").unwrap().as_slice(), &[2u8; 4]);
-        assert_eq!(cache.get("s3").unwrap().as_slice(), &[3u8; 4]);
+        for i in 0..=MAX_HEAD_CACHE_ENTRIES {
+            cache.insert(format!("s{i}"), Arc::new(vec![i as u8; 4]));
+        }
+        assert!(cache.get("s0").is_none());
+        for i in 1..=MAX_HEAD_CACHE_ENTRIES {
+            assert_eq!(cache.get(&format!("s{i}")).unwrap().as_slice(), &[i as u8; 4]);
+        }
     }
 
     #[test]
@@ -940,6 +1351,7 @@ mod tests {
                 1000,
                 "audio/mp4".to_string(),
                 "UA".to_string(),
+                None,
             );
             assert!(evicted.is_none());
         }
@@ -952,18 +1364,20 @@ mod tests {
             1000,
             "audio/mp4".to_string(),
             "UA".to_string(),
+            None,
         );
-        assert_eq!(tok, "s17");
+        let newest = format!("s{}", MAX_REGISTRATIONS + 1);
+        assert_eq!(tok, newest);
         assert_eq!(evicted.as_deref(), Some("s2"));
         assert!(reg.contains("s1"));
         assert!(!reg.contains("s2"));
-        assert!(reg.contains("s17"));
+        assert!(reg.contains(&newest));
     }
 
     #[test]
-    fn recent_chunk_cache_serves_sliding_ranges_and_enforces_2mib_cap() {
+    fn recent_chunk_cache_serves_sliding_ranges_and_enforces_its_cap() {
         let mut cache = RecentChunkCache::default();
-        for i in 0..10u64 {
+        for i in 0..MAX_RECENT_CHUNKS as u64 + 2 {
             let start = i * RECENT_CHUNK_BYTES as u64;
             cache.insert("s1", start, vec![i as u8; RECENT_CHUNK_BYTES]);
         }
