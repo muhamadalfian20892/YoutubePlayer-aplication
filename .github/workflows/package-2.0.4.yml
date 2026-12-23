@@ -1,0 +1,115 @@
+name: Verify and package Tunevia 2.0.4
+on:
+  push:
+    branches: [package/tunevia-2.0.4]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 24cf222b2fd4721af9fa463e22c42d4d73bfba45
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release
+      - run: cargo build --release
+      - name: Restore verified runtime from the prior public releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = Join-Path $env:RUNNER_TEMP 'base'
+          $known = [ordered]@{
+              '2.0.1' = '9dd38824f03b0bb6a6526335720e8ba2249d83fc83f1b888a9de2613690fc552'
+              '2.0.2' = '26d9262d1fb786f83ea41f2182cdb524121a435aa48a9782cb3a1b3d00f2207b'
+              '2.0.3' = '078059bb1c58224b39aa94d77fdf3a32b037809d73268230de0f3c607abe1ccb'
+          }
+          foreach ($version in $known.Keys) {
+              gh release download "v$version" --repo $env:GITHUB_REPOSITORY --dir $base --pattern "Tunevia-v$version-Windows.zip"
+              if ($LASTEXITCODE) { throw "Baseline $version download failed" }
+              if ((Get-FileHash (Join-Path $base "Tunevia-v$version-Windows.zip")).Hash -ne $known[$version]) { throw "Baseline $version SHA-256 mismatch" }
+          }
+          Expand-Archive -LiteralPath (Join-Path $base 'Tunevia-v2.0.3-Windows.zip') -DestinationPath $base
+          Copy-Item (Join-Path $base 'Tunevia/libs/*') -Destination libs -Recurse -Force
+      - name: Package ZIP, installer and partial updates
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path 'C:/Program Files (x86)/Inno Setup 6/ISCC.exe') -and !(Get-Command iscc -ErrorAction SilentlyContinue)) {
+              choco install innosetup --no-progress -y
+              if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
+          }
+          $bases = '2.0.1', '2.0.2', '2.0.3' | ForEach-Object { Join-Path $env:RUNNER_TEMP "base/Tunevia-v$_-Windows.zip" }
+          & .\build_release.ps1 -ExePath .\target\release\Tunevia.exe -BaseZip $bases
+      - name: Verify packages and exercise installation and upgrades
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem dist -File | Where-Object { $_.Name -match '^(Tunevia-v2\.0\.4-|Update-v2\.0\.4-)' -and $_.Extension -ne '.sha256' })
+          if ($files.Count -ne 5) { throw "Expected five packages, got $($files.Count)" }
+          foreach ($file in $files) {
+              $checksum = [IO.File]::ReadAllBytes("$($file.FullName).sha256")
+              $expected = "{0}  {1}" -f (Get-FileHash $file.FullName).Hash.ToLowerInvariant(), $file.Name
+              if ([Text.Encoding]::UTF8.GetString($checksum).TrimEnd() -cne $expected) { throw "Checksum mismatch for $file" }
+          }
+          $hash = (Get-FileHash target/release/Tunevia.exe).Hash
+          $sandbox = Join-Path $env:RUNNER_TEMP 'tunevia-release-check'
+          $installed = Join-Path $sandbox 'install'
+          New-Item -ItemType Directory -Path $installed -Force | Out-Null
+          $setup = Start-Process (Resolve-Path dist/Tunevia-v2.0.4-Setup.exe) -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$installed`"" -PassThru -Wait -WindowStyle Hidden
+          if ($setup.ExitCode -ne 0 -or (Get-FileHash (Join-Path $installed Tunevia.exe)).Hash -ne $hash) { throw 'Installer verification failed' }
+          $uninstall = Start-Process (Join-Path $installed unins000.exe) -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait -WindowStyle Hidden
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path (Join-Path $installed Tunevia.exe))) { throw 'Uninstall verification failed' }
+
+          $full = Join-Path $sandbox 'full'
+          Expand-Archive dist/Tunevia-v2.0.4-Windows.zip $full
+          $full = Join-Path $full 'Tunevia'
+          function Get-Tree($root) {
+              Get-ChildItem $root -Recurse -File | ForEach-Object { "$($_.FullName.Substring($root.Length)) $((Get-FileHash $_.FullName).Hash)" } | Sort-Object
+          }
+          $wanted = Get-Tree $full
+          $upgrades = @(
+              @('2.0.1', 'Update-v2.0.4-From-v2.0.1-Patch.zip'), @('2.0.2', 'Update-v2.0.4-From-v2.0.2-Patch.zip'),
+              @('2.0.3', 'Update-v2.0.4-From-v2.0.3-Patch.zip'), @('2.0.2', 'Tunevia-v2.0.4-Windows.zip')
+          )
+          foreach ($upgrade in $upgrades) {
+              $root = Join-Path $sandbox ([guid]::NewGuid())
+              Expand-Archive (Join-Path $env:RUNNER_TEMP "base/Tunevia-v$($upgrade[0])-Windows.zip") "$root/app"
+              Expand-Archive "dist/$($upgrade[1])" "$root/incoming"
+              $app = (Resolve-Path "$root/app/Tunevia").Path
+              Set-Content -LiteralPath "$app/portable.dat" -Value 'fixture'
+              Set-Content -LiteralPath "$app/youtube_player_settings.json" -Value '{"volume":19}'
+              robocopy "$root\incoming\Tunevia" $app /E /IS /IT /XF portable.dat portable.txt youtube_player_settings.json playlists.json cookies.txt www.youtube.com_cookies.txt /XD data /NFL /NDL /NJH /NJS /NP
+              if ($LASTEXITCODE -ge 8) { throw "Upgrade copy failed for $upgrade" }
+              if ((Get-Content "$app/portable.dat" -Raw).Trim() -ne 'fixture' -or (Get-Content "$app/youtube_player_settings.json" -Raw | ConvertFrom-Json).volume -ne 19) { throw "User files changed by $upgrade" }
+              Remove-Item "$app/portable.dat", "$app/youtube_player_settings.json"
+              if (Compare-Object $wanted (Get-Tree $app)) { throw "$upgrade does not match the full 2.0.4 package" }
+              Write-Host "Upgrade OK: $upgrade"
+          }
+          $global:LASTEXITCODE = 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tunevia-v2.0.4-verified-release
+          compression-level: 0
+          path: |
+            dist/Tunevia-v2.0.4-*
+            dist/Update-v2.0.4-*
+      - name: Stage the verified artifacts as a draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = (git rev-parse HEAD).Trim()
+          $notes = Join-Path $env:RUNNER_TEMP 'notes.txt'
+          $section = [regex]::Match((Get-Content docs/changelog_en.txt -Raw), '(?ms)^new in 2\.0\.4 \(.*?(?=^new in 2\.0\.3 |\z)')
+          if (!$section.Success) { throw 'Release notes section missing' }
+          [IO.File]::WriteAllText($notes, $section.Value.TrimEnd() + "`n")
+          $assets = @(Get-ChildItem dist -File | Where-Object { $_.Name -match '^(Tunevia-v2\.0\.4-|Update-v2\.0\.4-)' } | ForEach-Object FullName)
+          if ($assets.Count -ne 10) { throw "Expected ten assets, got $($assets.Count)" }
+          gh release create v2.0.4 @assets --repo $env:GITHUB_REPOSITORY --target $commit --draft --title 'Tunevia v2.0.4' --notes-file $notes
+          if ($LASTEXITCODE) { throw 'Draft staging failed' }
