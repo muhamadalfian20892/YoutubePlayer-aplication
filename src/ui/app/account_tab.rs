@@ -94,12 +94,12 @@ impl AccountTab {
         subclass_track_listbox(list);
         let play_all_btn = button("Play All", 8, 456, 100, 30, IDC_ACC_PLAY_ALL);
         let back_btn = button("Back", 114, 456, 90, 30, IDC_ACC_BACK);
-        let more_btn = button("Load More", 210, 456, 120, 30, IDC_ACC_MORE);
-        let refresh_btn = button("Refresh", 336, 456, 100, 30, IDC_ACC_REFRESH);
+        let more_btn = button("Load More", 210, 456, 150, 30, IDC_ACC_MORE);
+        let refresh_btn = button("Refresh", 366, 456, 100, 30, IDC_ACC_REFRESH);
         // What is rarely needed comes last, so the list is one Tab away from the sections.
-        let sync_check = create_control("BUTTON", &t("Add what I play to my YouTube watch history"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 497, 400, 24, p, IDC_ACC_SYNC, font);
-        let sign_in_btn = button("Sign in with Google", 416, 494, 190, 30, IDC_ACC_SIGN_IN);
-        let cookies_btn = button("Import cookies.txt...", 612, 494, 180, 30, IDC_ACC_COOKIES);
+        let sync_check = create_control("BUTTON", &t("Add what I play to my YouTube watch history"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 497, 440, 24, p, IDC_ACC_SYNC, font);
+        let sign_in_btn = button("Sign in with Google", 454, 494, 184, 30, IDC_ACC_SIGN_IN);
+        let cookies_btn = button("Import cookies.txt...", 644, 494, 180, 30, IDC_ACC_COOKIES);
         checkbox_set(sync_check, sync_watch_history);
         Self {
             section,
