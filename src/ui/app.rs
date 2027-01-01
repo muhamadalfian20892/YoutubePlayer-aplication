@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -82,6 +82,7 @@ use crate::core::utils::{
     parse_playlist_file, read_clipboard_text, sanitize_filename, save_playlist_file,
     ParsedPlaylistEntry,
 };
+use crate::network::ytdlp::{AudioKind, AudioTrackOption};
 use crate::network::{innertube, lyrics, sponsorblock, stream_proxy, ytdlp};
 
 mod account_tab;
@@ -186,7 +187,7 @@ const PLAYBACK_RATE_OPTIONS: &[(&str, f32)] = &[
 const COMMENT_LIMIT_OPTIONS: &[usize] = &[20, 50, 100, 200];
 
 const PREFERRED_AUDIO_LANG_OPTIONS: &[(&str, &str)] = &[
-    ("", "Default (Original)"),
+    ("", "Original Audio"),
     ("en", "English (en)"),
     ("id", "Indonesian (id)"),
     ("ja", "Japanese (ja)"),
@@ -200,6 +201,29 @@ const PREFERRED_AUDIO_LANG_OPTIONS: &[(&str, &str)] = &[
     ("hi", "Hindi (hi)"),
     ("ru", "Russian (ru)"),
 ];
+
+/// The name of a track, and whether it is the original audio or a dub.
+fn audio_track_label(track: &AudioTrackOption) -> String {
+    let name = track.display_name.trim();
+    let name = [" - original", " original", " - dubbed-auto", " - dubbed"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name);
+    match track.kind {
+        AudioKind::Original if name != "Original" => tf("{} (original)", &[&name]),
+        AudioKind::Dubbed => tf("{} (dubbed)", &[&name]),
+        AudioKind::AutoDubbed => tf("{} (automatic dub)", &[&name]),
+        _ => t(name),
+    }
+}
+
+/// Finds a track again after YouTube sent a new list, where its ID can be different.
+fn find_same_track<'a>(tracks: &'a [AudioTrackOption], wanted: &AudioTrackOption) -> Option<&'a AudioTrackOption> {
+    tracks
+        .iter()
+        .find(|track| track.id == wanted.id)
+        .or_else(|| tracks.iter().find(|track| track.lang_code == wanted.lang_code && track.kind == wanted.kind))
+}
 
 // Control IDs
 const IDC_TAB: isize = 2000;
@@ -397,6 +421,8 @@ struct MainUi {
     pl_rate: HWND,
     pl_device: HWND,
     pl_audio_track: HWND,
+    /// Tracks the user chose, by the address of the video. They last until Tunevia closes.
+    audio_track_choices: RefCell<HashMap<String, AudioTrackOption>>,
     pl_flags: HWND,
 
     // History tab
@@ -1804,6 +1830,7 @@ fn build_ui(
         pl_rate,
         pl_device,
         pl_audio_track,
+        audio_track_choices: RefCell::new(HashMap::new()),
         pl_flags,
         hist_filter,
         hist_list,
@@ -2947,11 +2974,7 @@ impl MainUi {
             if st.audio_tracks.is_empty() {
                 (vec![t("Default")], 0usize)
             } else {
-                let labels: Vec<String> = st
-                    .audio_tracks
-                    .iter()
-                    .map(|tr| tr.display_name.clone())
-                    .collect();
+                let labels: Vec<String> = st.audio_tracks.iter().map(audio_track_label).collect();
                 let active = st
                     .audio_tracks
                     .iter()
@@ -2978,7 +3001,7 @@ impl MainUi {
             (tr, st.current_stream_user_agent.clone(), same, video_id.unwrap_or_default())
         };
         if already_active {
-            nvda::speak(&tf("Audio track: {}", &[&track.display_name]));
+            nvda::speak(&tf("Audio track: {}", &[&audio_track_label(&track)]));
             return;
         }
 
@@ -2993,21 +3016,29 @@ impl MainUi {
                 .unwrap_or(st.last_known_pos_ms)
                 .max(0);
             let lossless = st.settings.lossless_mode;
-            let use_dsp = !lossless;
-            let r = if let Some(vlc) = st.vlc.as_mut() {
-                let load_res = vlc.load_and_play(&new_url, use_dsp, lossless, false);
-                if load_res.is_ok() && pos_ms > 0 {
-                    vlc.set_time_ms(pos_ms);
-                }
-                load_res
-            } else {
-                Err(t("Audio engine is not ready."))
+            // The Video Player window keeps its picture and only gets another sound.
+            let picture = st.current_stream_url.clone().filter(|_| st.current_video_audio_url.is_some());
+            let r = match st.vlc.as_mut() {
+                Some(vlc) => match &picture {
+                    Some(picture) => vlc.load_and_play_at(picture, lossless, true, pos_ms, &ua, Some(&new_url)),
+                    None => vlc.load_and_play_at(&new_url, lossless, false, pos_ms, &ua, None),
+                },
+                None => Err(t("Audio engine is not ready.")),
             };
             if r.is_ok() {
                 st.active_audio_track_id = track.id.clone();
-                st.current_stream_url = Some(new_url);
-                st.active_stream_raw_url = Some(track.url.clone());
                 st.last_known_pos_ms = pos_ms;
+                st.stream_progress_at = Some(Instant::now());
+                if picture.is_some() {
+                    st.current_video_audio_url = Some(new_url);
+                    st.video_resume_target = (pos_ms > 1500).then_some((pos_ms, None));
+                } else {
+                    st.current_stream_url = Some(new_url);
+                    st.active_stream_raw_url = Some(track.url.clone());
+                }
+                if let Some(current) = st.current_track.as_ref() {
+                    self.audio_track_choices.borrow_mut().insert(current.url.clone(), track.clone());
+                }
             }
             r
         };
@@ -3015,7 +3046,7 @@ impl MainUi {
         match res {
             Ok(()) => {
                 combobox_set_sel(self.pl_audio_track, idx);
-                let msg = tf("Audio track: {}", &[&track.display_name]);
+                let msg = tf("Audio track: {}", &[&audio_track_label(&track)]);
                 self.set_status(&msg);
                 nvda::speak(&msg);
             }
@@ -3587,10 +3618,31 @@ impl MainUi {
                     if is_silent_refresh {
                         self.url_refresh_in_flight.set(false);
                     }
+                    // Shorts and videos can be resolved before the user picks a track or changes the
+                    // preferred language, and a renewed stream must not go back to another track.
+                    let wanted = {
+                        let choices = self.audio_track_choices.borrow();
+                        let chosen = choices.get(&track.url).and_then(|choice| find_same_track(&audio_tracks, choice));
+                        let language = self.state.lock().unwrap().settings.preferred_audio_language.clone();
+                        chosen.or_else(|| ytdlp::select_audio_track(&audio_tracks, &language)).cloned()
+                    };
+                    let (mut stream_url, mut video_audio_url, mut active_audio_track_id) =
+                        (stream_url, video_audio_url, active_audio_track_id);
+                    if let Some(wanted) = wanted.filter(|wanted| wanted.id != active_audio_track_id) {
+                        let video_id = get_youtube_video_id(&track.url).unwrap_or_default();
+                        let url = ytdlp::proxy_audio_track(&wanted, &user_agent, &video_id);
+                        if video_mode {
+                            video_audio_url = Some(url);
+                        } else {
+                            stream_url = url;
+                        }
+                        active_audio_track_id = wanted.id;
+                    }
                     let raw_url = audio_tracks
                         .iter()
+                        .filter(|_| !video_mode)
                         .find(|tr| tr.id == active_audio_track_id && !tr.url.is_empty())
-                        .or_else(|| audio_tracks.iter().find(|tr| !tr.url.is_empty()))
+                        .or_else(|| audio_tracks.iter().filter(|_| !video_mode).find(|tr| !tr.url.is_empty()))
                         .map(|tr| tr.url.clone())
                         .unwrap_or_else(|| stream_url.clone());
                     let source_label = if video_mode {
@@ -4907,7 +4959,7 @@ impl MainUi {
                             .audio_tracks
                             .iter()
                             .find(|tr| tr.id == st.active_audio_track_id)
-                            .map(|tr| tf(", Track: {}", &[&tr.display_name]))
+                            .map(|tr| tf(", Track: {}", &[&audio_track_label(tr)]))
                             .unwrap_or_default();
                         let sleep_part = if let Some(deadline) = st.sleep_deadline {
                             let rem_secs = deadline.saturating_duration_since(Instant::now()).as_secs();
@@ -5008,7 +5060,7 @@ impl MainUi {
                     show_info(self.hwnd, &t("Audio Track"), &msg);
                     return;
                 }
-                let labels: Vec<String> = tracks.iter().map(|tr| tr.display_name.clone()).collect();
+                let labels: Vec<String> = tracks.iter().map(audio_track_label).collect();
                 if let Some(sel) = show_list_picker(
                     self.hwnd,
                     self.font,
@@ -6918,5 +6970,44 @@ mod playback_tests {
         assert!(is_finished_position(299_000, 300));
         assert!(!is_finished_position(200_000, 300));
         assert!(!is_finished_position(200_000, 0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(id: &str, name: &str, language: &str, kind: AudioKind) -> AudioTrackOption {
+        AudioTrackOption {
+            id: id.into(),
+            display_name: name.into(),
+            lang_code: language.into(),
+            kind,
+            is_default: kind == AudioKind::Original,
+            url: String::new(),
+            content_length: None,
+            mime_type: String::new(),
+        }
+    }
+
+    #[test]
+    fn labels_say_which_audio_is_the_original() {
+        let label = |name: &str, kind| audio_track_label(&track("x", name, "", kind));
+        assert_eq!(label("Indonesian original", AudioKind::Original), "Indonesian (original)");
+        assert_eq!(label("Indonesia - original", AudioKind::Original), "Indonesia (original)");
+        assert_eq!(label("English (US)", AudioKind::AutoDubbed), "English (US) (automatic dub)");
+        assert_eq!(label("American English - dubbed-auto", AudioKind::AutoDubbed), "American English (automatic dub)");
+        assert_eq!(label("Original", AudioKind::Unknown), "Original");
+    }
+
+    #[test]
+    fn finds_the_chosen_track_in_a_new_list() {
+        let chosen = track("en-US.10", "English (US)", "en-us", AudioKind::AutoDubbed);
+        let renewed = [
+            track("id.hls", "Indonesia - original", "id", AudioKind::Original),
+            track("en-us.hls", "American English - dubbed-auto", "en-us", AudioKind::AutoDubbed),
+        ];
+        assert_eq!(find_same_track(&renewed, &chosen).map(|t| t.id.as_str()), Some("en-us.hls"));
+        assert!(find_same_track(&renewed[..1], &chosen).is_none());
     }
 }

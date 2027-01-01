@@ -91,7 +91,7 @@ Di bawah tombol utama ada alat-alat audio dan pemutaran:
 - Playback Speed: Atur kecepatan putar mulai dari 0.25x sampai 2.0x.
 - Audio Output Device: Pilih perangkat speaker atau headphone Windows mana yang mau dipakai Tunevia buat mengeluarkan suara.
 - Equalizer (Ctrl + E): Membuka Equalizer 10-band bawaan yang berjalan real-time di 48 kHz. Kalian bisa pilih preset bawaan, simpan atau hapus preset sendiri, dan atur slider Pre-amp (0 sampai 200 persen, dipetakan ke -12 dB sampai +12 dB dengan 100 persen di 0 dB). Perubahan langsung terasa sekitar 40 sampai 60 ms tepat sebelum suara keluar tanpa perlu memutus lagu atau bikin waktu durasi lompat-lompat.
-- Audio Track: Kalau video YouTube punya beberapa trek bahasa (mendukung 13 bahasa atau lebih), tombol ini bisa dipakai buat ganti bahasa secara langsung. Kalian juga bisa mengatur Preferred Audio Language di Pengaturan (kosongkan kalau mau selalu muter bahasa asli videonya).
+- Audio Track: Kalau video YouTube punya beberapa trek bahasa (mendukung 13 bahasa atau lebih), kalian bisa ganti bahasa secara langsung di sini. Ctrl + Shift + T membuka daftar yang sama dari mana saja, juga buat Shorts dan di jendela Video Player. Daftarnya menyebutkan mana yang asli dan mana yang dub. Tunevia selalu mulai dengan audio asli, kecuali kalian memilih Bahasa Audio Pilihan di Pengaturan.
 - Mode Lossless (Ctrl + Shift + L): Mengaktifkan audio YouTube bitrate tinggi dan jalur Lossless Bit-Perfect bypass yang bersih kalau kalian mau suara mentah tanpa diproses efek.
 - Shuffle (Ctrl + S) dan Repeat (Ctrl + R): Acak urutan putar atau ganti mode ulang (Off, Repeat One, Repeat All).
 - Mono Audio (Ctrl + M): Menggabungkan stereo jadi satu saluran mono.
@@ -163,6 +163,7 @@ Shorts YouTube yang tidak ada habisnya. Pilih Shorts di kotak Tampilkan di tab Y
 - Tab buat keluar dari panel. Short-nya tetap diputar.
 - Gulir otomatis: Biasanya satu Short diulang terus sampai kalian menggulir. Centang kotak ini, dan Tunevia pindah sendiri ke yang berikutnya setiap kali satu Short selesai. Pilihan kalian tetap tersimpan.
 - Alt + Shift + N dan Alt + Shift + B juga pindah ke Short berikutnya dan sebelumnya, bahkan saat kalian di program lain.
+- Ctrl + Shift + T mengganti trek audio kalau Short-nya punya dub. Tunevia mulai dengan audio asli.
 - Menu konteksnya sama seperti di daftar lagu lain. Shorts tidak masuk ke Riwayat.
 
 

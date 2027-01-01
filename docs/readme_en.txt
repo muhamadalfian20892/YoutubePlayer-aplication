@@ -91,7 +91,7 @@ Below the main controls are your audio and playback tools:
 - Playback Speed: Adjust playback speed from 0.25x up to 2.0x.
 - Audio Output Device: Pick the exact Windows speaker or headphone device you want Tunevia to send audio to.
 - Equalizer (Ctrl + E): Opens the built-in 10-band Equalizer running in real time at 48 kHz. You can pick built-in presets, save and delete custom presets, and adjust the Pre-amp slider (0 to 200 percent, mapped across -12 dB to +12 dB with 100 percent at 0 dB). Changes apply right before audio output in about 40 to 60 ms without restarting playback or making the timestamp jump.
-- Audio Track: When a YouTube video includes multiple language tracks (supporting 13 or more languages), this button lets you switch languages on the fly. You can also configure a Preferred Audio Language in Settings (leave it blank to always play the video's original audio track).
+- Audio Track: When a YouTube video includes multiple language tracks (supporting 13 or more languages), this lets you switch languages on the fly. Ctrl + Shift + T opens the same list from anywhere, also for Shorts and in the Video Player window. The list says which track is the original and which ones are dubs. Tunevia always starts with the original audio, unless you choose a Preferred Audio Language in Settings.
 - Lossless Mode (Ctrl + Shift + L): Enables high-bitrate YouTube streaming and clean Lossless Bit-Perfect bypass when you want untouched audio output.
 - Shuffle (Ctrl + S) and Repeat (Ctrl + R): Toggle shuffle or cycle between Repeat Off, Repeat One, and Repeat All.
 - Mono Audio (Ctrl + M): Forces stereo audio into a single mono channel.
@@ -163,6 +163,7 @@ An endless feed of YouTube Shorts. Choose Shorts under Show on the My YouTube ta
 - Tab takes you out of the panel. The Short keeps playing.
 - Continuous scrolling: A Short normally repeats until you scroll on. Check this box and Tunevia goes to the next one by itself when a Short ends. Your choice is remembered.
 - Alt + Shift + N and Alt + Shift + B also go to the next and previous Short, even when you're in another program.
+- Ctrl + Shift + T changes the audio track when a Short has dubs. Tunevia starts with the original audio.
 - The context menu has the same actions as every other track list. Shorts aren't added to History.
 
 

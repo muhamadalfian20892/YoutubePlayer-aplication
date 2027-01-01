@@ -1734,9 +1734,6 @@ msgstr "Ubah Penguatan Bass\tCtrl+Shift+B"
 msgid "Cycle Repeat Mode\tCtrl+R"
 msgstr "Ganti Mode Ulang\tCtrl+R"
 
-msgid "Default (Original)"
-msgstr "Default (Asli)"
-
 msgid "Default Search Source:"
 msgstr "Sumber Pencarian Default:"
 
@@ -3617,3 +3614,18 @@ msgstr "Panel Gulir untuk Shorts:"
 
 msgid "Sign in to see your recommendations, subscriptions, playlists, and watch history. Shorts also work without signing in."
 msgstr "Masuk untuk melihat rekomendasi, subscription, playlist, dan histori tontonan kamu. Shorts juga bisa dipakai tanpa masuk."
+
+msgid "Original Audio"
+msgstr "Audio Asli"
+
+msgid "Original"
+msgstr "Asli"
+
+msgid "{} (original)"
+msgstr "{} (asli)"
+
+msgid "{} (dubbed)"
+msgstr "{} (dub)"
+
+msgid "{} (automatic dub)"
+msgstr "{} (dub otomatis)"

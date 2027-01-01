@@ -15,7 +15,7 @@ use crate::core::paths;
 use crate::core::utils::{get_youtube_video_id, is_youtube_url};
 use crate::network::{account, innertube, stream_proxy};
 
-pub use crate::network::innertube::{url_expires_within_secs, AudioTrackOption};
+pub use crate::network::innertube::{select_audio_track, url_expires_within_secs, AudioKind, AudioTrackOption};
 
 const DEFAULT_TRACK_PROXY_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
@@ -932,8 +932,9 @@ fn resolve_youtube_with_account(
         duration_secs: main.duration_secs,
         chapters: Vec::new(),
         fetched_at: Instant::now(),
-        audio_tracks: main.audio_tracks,
-        active_audio_track_id: main.active_audio_track_id,
+        // The sound of a separate video stream can be changed too.
+        audio_tracks: audio.as_ref().map_or(main.audio_tracks, |audio| audio.audio_tracks.clone()),
+        active_audio_track_id: audio.map_or(main.active_audio_track_id, |audio| audio.active_audio_track_id),
         user_agent: main.user_agent,
     })
 }
@@ -965,8 +966,9 @@ fn resolve_youtube_video_fast_cached(url: &str) -> Result<ResolvedStream, String
             duration_secs: fast.duration_secs,
             chapters: Vec::new(),
             fetched_at: Instant::now(),
-            audio_tracks: fast.audio_tracks,
-            active_audio_track_id: fast.active_audio_track_id,
+            // The sound can be changed when YouTube sends it separately.
+            audio_tracks: found.audio.as_ref().map(|audio| audio.audio_tracks.clone()).unwrap_or_default(),
+            active_audio_track_id: found.audio.map(|audio| audio.active_audio_track_id).unwrap_or_default(),
             user_agent: fast.user_agent,
         };
         cache_resolved(cache_key.clone(), &resolved);
@@ -1720,6 +1722,7 @@ mod tests {
             id: "id.3".to_string(),
             display_name: "Indonesian".to_string(),
             lang_code: "id".to_string(),
+            kind: innertube::AudioKind::Unknown,
             is_default: false,
             url: "https://example.invalid/direct.m4a".to_string(),
             content_length: Some(1_000_000),
@@ -1731,6 +1734,7 @@ mod tests {
             id: "en.4".to_string(),
             display_name: "English original".to_string(),
             lang_code: "en".to_string(),
+            kind: innertube::AudioKind::Unknown,
             is_default: true,
             url: "https://rr1---sn-demo.googlevideo.com/videoplayback?itag=140&id=abc".to_string(),
             content_length: Some(4_500_000),
@@ -1745,6 +1749,7 @@ mod tests {
             id: "id.hls".to_string(),
             display_name: "Indonesian".to_string(),
             lang_code: "id".to_string(),
+            kind: innertube::AudioKind::Unknown,
             is_default: false,
             url: "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8"
                 .to_string(),

@@ -67,11 +67,24 @@ fn fast_player_client() -> Result<&'static Client, String> {
     Ok(FAST_PLAYER_CLIENT.get().expect("player client initialized"))
 }
 
+/// What YouTube says about an audio track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioKind {
+    Original,
+    Dubbed,
+    AutoDubbed,
+    /// Other recordings of the same video, such as audio descriptions.
+    Other,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioTrackOption {
     pub id: String,
     pub display_name: String,
     pub lang_code: String,
+    pub kind: AudioKind,
+    /// The original audio. YouTube's own default can be a dub instead.
     pub is_default: bool,
     pub url: String,
     pub content_length: Option<u64>,
@@ -268,7 +281,64 @@ fn extract_lang_code_from_track_id(track_id: &str) -> String {
     code.to_ascii_lowercase()
 }
 
-fn select_audio_track<'a>(
+/// Reads the kind of a track from its address, or else from its ID and name.
+fn audio_kind(id: &str, url: &str, name: &str) -> AudioKind {
+    let url = url.to_ascii_lowercase();
+    // The tags look like `acont=dubbed-auto:lang=en-US`, usually with encoded separators.
+    let content = url.split_once("acont").map(|(_, rest)| {
+        let value = rest.strip_prefix("%3d").or_else(|| rest.strip_prefix("%253d")).or_else(|| rest.strip_prefix('='));
+        value.unwrap_or("").split(|c: char| !c.is_ascii_alphanumeric() && c != '-').next().unwrap_or("")
+    });
+    match content {
+        Some("original") => return AudioKind::Original,
+        Some("dubbed") => return AudioKind::Dubbed,
+        Some("dubbed-auto") => return AudioKind::AutoDubbed,
+        Some(other) if !other.is_empty() => return AudioKind::Other,
+        _ => {}
+    }
+    match id.rsplit_once('.').map(|(_, number)| number) {
+        Some("4") => return AudioKind::Original,
+        Some("3") => return AudioKind::Dubbed,
+        Some("10") => return AudioKind::AutoDubbed,
+        _ => {}
+    }
+    let name = name.to_ascii_lowercase();
+    if name.contains("descriptive") {
+        AudioKind::Other
+    } else if name.contains("original") {
+        AudioKind::Original
+    } else {
+        AudioKind::Unknown
+    }
+}
+
+/// Marks the original audio as the default track and puts it first. For listeners with another
+/// language, YouTube often marks an automatic dub as the default.
+fn prefer_original_track(tracks: &mut [AudioTrackOption]) {
+    tracks.sort_by_cached_key(|t| (t.display_name.to_ascii_lowercase(), t.id.clone()));
+    let original = tracks
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, t)| match (t.kind, t.is_default) {
+            (AudioKind::Original, _) => 0,
+            (AudioKind::Unknown, true) => 1,
+            (AudioKind::Unknown, false) => 2,
+            (_, true) => 3,
+            (_, false) => 4,
+        })
+        .map(|(idx, _)| idx);
+    for (idx, track) in tracks.iter_mut().enumerate() {
+        track.is_default = Some(idx) == original;
+    }
+    tracks.sort_by_key(|t| !t.is_default);
+}
+
+fn has_original_track(tracks: &[AudioTrackOption]) -> bool {
+    tracks.iter().any(|t| t.is_default && matches!(t.kind, AudioKind::Original | AudioKind::Unknown))
+}
+
+/// The track in the preferred language, or the original audio.
+pub fn select_audio_track<'a>(
     tracks: &'a [AudioTrackOption],
     preferred_lang: &str,
 ) -> Option<&'a AudioTrackOption> {
@@ -288,7 +358,8 @@ fn select_audio_track<'a>(
                     3
                 } else if !lang_primary.is_empty() && lang_primary == pref_primary {
                     2
-                } else if name_low.contains(&pref) {
+                } else if pref.len() > 3 && name_low.contains(&pref) {
+                    // A short code would also be found inside other names, like "es" in "Japanese".
                     1
                 } else {
                     0
@@ -296,8 +367,14 @@ fn select_audio_track<'a>(
                 if tier == 0 {
                     None
                 } else {
-                    let non_descriptive = !name_low.contains("descriptive");
-                    Some(((tier, non_descriptive, t.is_default), t))
+                    let quality: u8 = match t.kind {
+                        AudioKind::Original => 4,
+                        AudioKind::Unknown => 3,
+                        AudioKind::Dubbed => 2,
+                        AudioKind::AutoDubbed => 1,
+                        AudioKind::Other => 0,
+                    };
+                    Some(((tier, quality, t.is_default), t))
                 }
             })
             .max_by_key(|(score, _)| *score)
@@ -465,6 +542,7 @@ pub fn parse_player_audio_stream_with_lang(
             }
         };
         audio_tracks.push(AudioTrackOption {
+            kind: audio_kind(&best.track_id, best.url, &best.display_name),
             id: best.track_id,
             display_name: best.display_name,
             lang_code: best.lang_code,
@@ -475,27 +553,7 @@ pub fn parse_player_audio_stream_with_lang(
         });
     }
 
-    if !audio_tracks.iter().any(|t| t.is_default) {
-        if let Some(orig) = audio_tracks
-            .iter_mut()
-            .find(|t| t.display_name.to_ascii_lowercase().contains("original"))
-        {
-            orig.is_default = true;
-        } else if let Some(first) = audio_tracks.first_mut() {
-            first.is_default = true;
-        }
-    }
-
-    audio_tracks.sort_by(|a, b| {
-        b.is_default
-            .cmp(&a.is_default)
-            .then_with(|| {
-                a.display_name
-                    .to_ascii_lowercase()
-                    .cmp(&b.display_name.to_ascii_lowercase())
-            })
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    prefer_original_track(&mut audio_tracks);
 
     let chosen = select_audio_track(&audio_tracks, preferred_lang)?.clone();
 
@@ -711,11 +769,13 @@ pub fn parse_hls_audio_tracks(manifest: &str, prefer_high_bitrate: bool) -> Vec<
         };
         let key = (lang_code.clone(), display_name.to_ascii_lowercase());
         let quality_rank = hls_audio_quality_rank(group_id, uri);
+        let kind = audio_kind(get("YT-EXT-AUDIO-CONTENT-ID").unwrap_or(""), uri, &display_name);
         grouped.entry(key).or_default().push(HlsCandidate {
             option: AudioTrackOption {
                 id,
                 display_name,
                 lang_code,
+                kind,
                 is_default,
                 url: uri.to_string(),
                 content_length: None,
@@ -737,27 +797,7 @@ pub fn parse_hls_audio_tracks(manifest: &str, prefer_high_bitrate: bool) -> Vec<
         }
     }
 
-    if !tracks.is_empty() && !tracks.iter().any(|t| t.is_default) {
-        if let Some(orig) = tracks
-            .iter_mut()
-            .find(|t| t.display_name.to_ascii_lowercase().contains("original"))
-        {
-            orig.is_default = true;
-        } else if let Some(first) = tracks.first_mut() {
-            first.is_default = true;
-        }
-    }
-
-    tracks.sort_by(|a, b| {
-        b.is_default
-            .cmp(&a.is_default)
-            .then_with(|| {
-                a.display_name
-                    .to_ascii_lowercase()
-                    .cmp(&b.display_name.to_ascii_lowercase())
-            })
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    prefer_original_track(&mut tracks);
     tracks
 }
 
@@ -799,7 +839,8 @@ fn apply_hls_tracks_if_richer(
     hls_tracks: Vec<AudioTrackOption>,
     preferred_lang: &str,
 ) {
-    if hls_tracks.len() <= stream.audio_tracks.len() {
+    let adds_original = !has_original_track(&stream.audio_tracks) && has_original_track(&hls_tracks);
+    if hls_tracks.len() <= stream.audio_tracks.len() && !adds_original {
         return;
     }
     let prev_default = stream.audio_tracks.iter().find(|t| t.is_default).cloned();
@@ -1090,7 +1131,13 @@ fn download_info(val: &Value, video_id: &str) -> Option<Value> {
             let codec = codec.trim_end_matches('"');
             let (media, container) = kind.split_once('/')?;
             let is_audio = media == "audio";
-            let original = format.pointer("/audioTrack/audioIsDefault").and_then(Value::as_bool) != Some(false);
+            let track = |key: &str| format.pointer(&format!("/audioTrack/{key}"));
+            let text = |key: &str| track(key).and_then(Value::as_str).unwrap_or("");
+            let original = match audio_kind(text("id"), url, text("displayName")) {
+                AudioKind::Original => true,
+                AudioKind::Unknown => track("audioIsDefault").and_then(Value::as_bool) != Some(false),
+                _ => false,
+            };
             Some(json!({
                 "format_id": number(format, "itag")?.to_string(),
                 "url": url,
@@ -1419,7 +1466,8 @@ pub fn resolve_audio_stream_fast_with_lang(
             let hls_manifest_url = val
                 .pointer("/streamingData/hlsManifestUrl")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty() && stream.audio_tracks.len() < 2);
+                .filter(|s| !s.is_empty())
+                .filter(|_| stream.audio_tracks.len() < 2 || !has_original_track(&stream.audio_tracks));
 
             let (playable, hls_tracks) = std::thread::scope(|scope| {
                 let local_url = proxy_stream(
@@ -1587,7 +1635,7 @@ pub struct FastVideoStream {
     pub audio: Option<FastAudioStream>,
 }
 
-/// Extracts the best H.264 video up to 360p, or the smallest one above it, plus the default audio.
+/// Extracts the best H.264 video up to 360p, or the smallest one above it, plus the original audio.
 pub fn parse_player_split_video_stream(val: &Value) -> Option<FastVideoStream> {
     const MAX_HEIGHT: u64 = 360;
     if is_segmented_stream(val) {
@@ -3419,6 +3467,68 @@ mod tests {
         assert_eq!(fallback.active_audio_track_id, "en.4");
     }
 
+    fn dubbed_response(tracks: &[(&str, &str, bool, &str)]) -> Value {
+        let formats: Vec<Value> = tracks
+            .iter()
+            .map(|(id, name, default, tags)| {
+                json!({
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "averageBitrate": 128000,
+                    "contentLength": "1000",
+                    "url": format!("https://rr1.googlevideo.com/videoplayback?itag=140&id={id}&xtags={tags}"),
+                    "audioTrack": { "id": id, "displayName": name, "audioIsDefault": default }
+                })
+            })
+            .collect();
+        json!({ "playabilityStatus": { "status": "OK" }, "streamingData": { "adaptiveFormats": formats } })
+    }
+
+    #[test]
+    fn plays_the_original_audio_when_youtube_prefers_an_automatic_dub() {
+        // What the ANDROID and IOS clients send for an Indonesian video.
+        let val = dubbed_response(&[
+            ("en-US.10", "English (US)", true, "acont%3Ddubbed-auto%3Alang%3Den-US"),
+            ("id.4", "Indonesian original", false, "acont%3Doriginal%3Alang%3Did"),
+        ]);
+        let stream = parse_player_audio_stream_with_lang(&val, true, "").unwrap();
+        assert_eq!(stream.active_audio_track_id, "id.4");
+        assert_eq!(stream.audio_tracks[0].kind, AudioKind::Original);
+        assert_eq!(stream.audio_tracks[1].kind, AudioKind::AutoDubbed);
+        assert!(!stream.audio_tracks[1].is_default);
+        // A dub only plays when its language was chosen.
+        let dub = parse_player_audio_stream_with_lang(&val, true, "en").unwrap();
+        assert_eq!(dub.active_audio_track_id, "en-US.10");
+        let other = parse_player_audio_stream_with_lang(&val, true, "ja").unwrap();
+        assert_eq!(other.active_audio_track_id, "id.4");
+    }
+
+    #[test]
+    fn short_language_codes_do_not_match_other_names() {
+        let val = dubbed_response(&[
+            ("id.4", "Indonesian original", true, ""),
+            ("ja.3", "Japanese", false, ""),
+            ("fr.3", "French", false, ""),
+        ]);
+        for language in ["es", "en"] {
+            let stream = parse_player_audio_stream_with_lang(&val, true, language).unwrap();
+            assert_eq!(stream.active_audio_track_id, "id.4");
+        }
+    }
+
+    #[test]
+    fn finds_the_original_audio_in_the_manifest_when_only_dubs_are_direct() {
+        let val = dubbed_response(&[("en-US.10", "English (US)", true, "acont%3Ddubbed-auto"), ("ja.10", "Japanese", false, "acont%3Ddubbed-auto")]);
+        let mut stream = parse_player_audio_stream_with_lang(&val, true, "").unwrap();
+        assert!(!has_original_track(&stream.audio_tracks));
+        let manifest = r#"#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/itag/234/sgoap/xtags%3Dacont%3Ddubbed-auto:lang%3Den-US/index.m3u8",TYPE=AUDIO,GROUP-ID="234",LANGUAGE="en-US",NAME="American English - dubbed-auto",YT-EXT-AUDIO-CONTENT-ID="en-US.10",DEFAULT=YES
+#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/itag/234/sgoap/xtags%3Dacont%3Doriginal:lang%3Did/index.m3u8",TYPE=AUDIO,GROUP-ID="234",LANGUAGE="id",NAME="Indonesia - original",YT-EXT-AUDIO-CONTENT-ID="id.4",DEFAULT=NO"#;
+        let tracks = parse_hls_audio_tracks(manifest, true);
+        assert_eq!(tracks.iter().map(|t| t.kind).collect::<Vec<_>>(), [AudioKind::Original, AudioKind::AutoDubbed]);
+        apply_hls_tracks_if_richer(&mut stream, tracks, "");
+        assert_eq!(stream.active_audio_track_id, "id.hls");
+        assert!(stream.stream_url.contains("original"));
+    }
+
     #[test]
     fn parses_hls_ext_x_media_audio_tracks_regardless_of_attribute_order() {
         let manifest = r#"#EXTM3U
@@ -3460,6 +3570,7 @@ mod tests {
                 id: "en.4".to_string(),
                 display_name: "English original".to_string(),
                 lang_code: "en".to_string(),
+                kind: AudioKind::Original,
                 is_default: true,
                 url: "https://rr1.googlevideo.com/videoplayback?itag=140".to_string(),
                 content_length: Some(8_000_000),

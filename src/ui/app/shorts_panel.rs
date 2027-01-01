@@ -128,14 +128,16 @@ impl MainUi {
         }
     }
 
+    fn shorts_audio_choice(&self) -> AudioChoice {
+        let st = self.state.lock().unwrap();
+        AudioChoice {
+            high_bitrate: st.settings.prefer_high_bitrate_audio,
+            language: st.settings.preferred_audio_language.clone(),
+        }
+    }
+
     fn load_new_shorts(&self) {
-        let audio = {
-            let st = self.state.lock().unwrap();
-            AudioChoice {
-                high_bitrate: st.settings.prefer_high_bitrate_audio,
-                language: st.settings.preferred_audio_language.clone(),
-            }
-        };
+        let audio = self.shorts_audio_choice();
         let generation = {
             let mut loader = self.shorts.loader.borrow_mut();
             let loader = loader.get_or_insert_with(|| {
@@ -243,6 +245,7 @@ impl MainUi {
         tab.heard.set(false);
         tab.last_pos_ms.set(0);
         if let Some(loader) = tab.loader.borrow().as_ref() {
+            loader.set_audio(self.shorts_audio_choice());
             loader.prepare(idx + 1 + AHEAD, nearby);
         }
 

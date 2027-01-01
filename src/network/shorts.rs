@@ -350,6 +350,11 @@ impl Loader {
         generation
     }
 
+    /// Uses another audio choice for the Shorts that are not prepared yet.
+    pub fn set_audio(&self, audio: AudioChoice) {
+        self.shared.plan().audio = audio;
+    }
+
     /// Makes sure that `total` Shorts exist, and that the given earlier streams are in memory.
     pub fn prepare(&self, total: usize, revisit: Vec<String>) {
         let mut plan = self.shared.plan();

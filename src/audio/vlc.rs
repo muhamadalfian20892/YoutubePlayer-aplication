@@ -944,16 +944,6 @@ impl VlcEngine {
         })
     }
 
-    pub fn load_and_play(
-        &mut self,
-        source: &str,
-        _use_dsp_pipeline: bool,
-        lossless_bypass: bool,
-        is_video_mode: bool,
-    ) -> Result<(), String> {
-        self.load_and_play_at(source, lossless_bypass, is_video_mode, 0, "", None)
-    }
-
     pub fn load_and_play_at(
         &mut self,
         source: &str,
