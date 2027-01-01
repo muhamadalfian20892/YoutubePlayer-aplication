@@ -66,6 +66,7 @@ Tunevia stands on the work of many people who share what they make:
 - **NV Access** and the **NVDA** community, for the screen reader that started all of this
 - **SponsorBlock** and everyone who marks sponsor segments there
 - **LRCLIB** for the lyrics
+- **Pixabay** and its creators, for most of the sound effects
 
 And thank you to everyone who tests Tunevia, sends bug reports, and tells their friends about it.
 
@@ -79,4 +80,4 @@ Tunevia is free and open source under the [GNU General Public License, version 3
 - You can share it, look at how it works, and change it.
 - If you share your own version, it has to stay open source under the same license, with its source code available.
 
-That summary is only here to help, and the license itself is what counts. Tunevia 2.0.4 and earlier were released under the MIT License, and those versions keep it. The projects that come with Tunevia have their own licenses, which are listed in [licenses/README.txt](licenses/README.txt).
+That summary is only here to help, and the license itself is what counts. Tunevia 2.0.4 and earlier were released under the MIT License, and those versions keep it. The sound effects and the projects that come with Tunevia have their own licenses, which are listed in [licenses/README.txt](licenses/README.txt).

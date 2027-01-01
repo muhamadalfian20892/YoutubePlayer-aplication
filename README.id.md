@@ -66,6 +66,7 @@ Tunevia berdiri di atas karya banyak orang yang mau berbagi:
 - **NV Access** dan komunitas **NVDA**, untuk pembaca layar yang jadi awal dari semua ini
 - **SponsorBlock** dan semua orang yang menandai bagian sponsor di sana
 - **LRCLIB** untuk liriknya
+- **Pixabay** dan para kreatornya, untuk sebagian besar efek suaranya
 
 Dan makasih buat semua yang sudah mencoba Tunevia, mengirim laporan bug, dan mengenalkannya ke teman-teman.
 
@@ -79,4 +80,4 @@ Tunevia gratis dan open source dengan lisensi [GNU General Public License versi 
 - Kalian boleh membagikannya, melihat cara kerjanya, dan mengubahnya.
 - Kalau kalian membagikan versi buatan sendiri, versi itu juga harus open source dengan lisensi yang sama, dan kode sumbernya harus tersedia.
 
-Ringkasan ini hanya untuk membantu. Yang berlaku tetap isi lisensinya. Tunevia 2.0.4 dan sebelumnya dirilis dengan Lisensi MIT, dan versi-versi itu tetap memakainya. Proyek lain yang ikut dibagikan bersama Tunevia punya lisensinya masing-masing, dan daftarnya ada di [licenses/README.txt](licenses/README.txt).
+Ringkasan ini hanya untuk membantu. Yang berlaku tetap isi lisensinya. Tunevia 2.0.4 dan sebelumnya dirilis dengan Lisensi MIT, dan versi-versi itu tetap memakainya. Efek suara dan proyek lain yang ikut dibagikan bersama Tunevia punya lisensinya masing-masing, dan daftarnya ada di [licenses/README.txt](licenses/README.txt).

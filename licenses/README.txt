@@ -38,6 +38,10 @@ Source code: https://github.com/nvaccess/nvda/tree/master/extras/controllerClien
 
 Smaller parts inside Tunevia.exe, including the yt-dlp EJS solver, are listed with their licenses and source addresses in components.txt. The Symphonia audio packages use the license in MPL-2.0.txt.
 
+Sound effects (the sound folder)
+Most of them come from Pixabay (https://pixabay.com/sound-effects/) and its creators, under the Pixabay Content License: https://pixabay.com/service/license/
+They are NOT covered by Tunevia's GPL license. You may pass them on as part of Tunevia, but don't sell or share them on their own.
+
 If a source link no longer works, open an issue in the Tunevia repository and you'll get a copy.
 
 
