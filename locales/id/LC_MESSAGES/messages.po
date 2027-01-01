@@ -3521,3 +3521,21 @@ msgstr "Butuh Node.js atau Deno untuk memutar video ini dengan akun kamu. Pasang
 
 msgid "Opening this video with your account. This can take up to half a minute."
 msgstr "Membuka video ini dengan akun kamu. Ini bisa sampai setengah menit."
+
+msgid "Your browser opens. Choose your Google account there and allow access. Google may call it YouTube on TV. If it asks for a code, enter {}."
+msgstr "Browser kamu terbuka. Pilih akun Google di sana, lalu izinkan aksesnya. Google mungkin menyebutnya YouTube di TV. Kalau diminta kode, masukkan {}."
+
+msgid "This video needs one more sign-in. Press Unlock Restricted Videos on the My YouTube tab, then play it again."
+msgstr "Video ini butuh login sekali lagi. Tekan Buka Video Terbatas di tab YouTube Saya, lalu putar lagi."
+
+msgid "Unlock Restricted Videos"
+msgstr "Buka Video Terbatas"
+
+msgid "Access was not allowed in the browser."
+msgstr "Akses tidak diizinkan di browser."
+
+msgid "The sign-in code has expired. Please try again."
+msgstr "Kode untuk masuk sudah kedaluwarsa. Silakan coba lagi."
+
+msgid "YouTube did not renew the sign-in. Please try again later."
+msgstr "YouTube tidak memperpanjang login. Coba lagi nanti."

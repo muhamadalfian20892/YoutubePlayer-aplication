@@ -1,9 +1,11 @@
 //! The My YouTube tab and every action that needs the signed-in account.
 
 use super::*;
-use crate::network::account::{self, Entry, PageResult, Rating, Section, View};
+use crate::network::account::{self, Entry, PageResult, Rating, Section, SignInStep, View};
+use crate::network::tv_account;
 use crate::ui::state::AccountAction;
 
+const SIGN_IN_WINDOW: &str = "Your browser opens for sign-in. Sign in with Google there. The window closes by itself when you are done. If it stays open, close it.";
 const ERR_SIGN_IN_FIRST: &str = "Sign in to your YouTube account first. You can do that in the My YouTube tab.";
 
 struct BackPage {
@@ -165,6 +167,9 @@ impl MainUi {
         }
         let signed_in = acc.signed_in();
         set_text(acc.sign_in_btn, &t(if signed_in { "Sign Out" } else { "Sign in with Google" }));
+        // Signing in normally does not cover restricted videos. The same button then offers the rest.
+        let can_unlock = signed_in && !account::has_browser_session();
+        set_text(acc.cookies_btn, &t(if can_unlock { "Unlock Restricted Videos" } else { "Import cookies.txt..." }));
         let can_go_back = signed_in && !acc.back.borrow().is_empty();
         let has_more = signed_in && acc.next_page.borrow().is_some();
         let has_videos = signed_in && acc.entries.borrow().iter().any(|e| matches!(e, Entry::Video(_)));
@@ -175,7 +180,7 @@ impl MainUi {
             (acc.play_all_btn, has_videos),
             (acc.more_btn, has_more),
             (acc.sync_check, signed_in),
-            (acc.cookies_btn, !signed_in),
+            (acc.cookies_btn, !signed_in || can_unlock),
         ] {
             unsafe {
                 // Keyboard input goes nowhere when the focused control is disabled.
@@ -418,11 +423,9 @@ impl MainUi {
                 save_settings_debounced(&st.settings);
             }
             IDC_ACC_SIGN_IN if self.acc.signed_in() => self.sign_out_of_youtube(),
-            IDC_ACC_SIGN_IN => {
-                self.start_sign_in(
-                    "Your browser opens for sign-in. Sign in with Google there. The window closes by itself when you are done. If it stays open, close it.",
-                    account::sign_in_with_browser,
-                );
+            IDC_ACC_SIGN_IN => self.start_google_sign_in(),
+            IDC_ACC_COOKIES if self.acc.signed_in() => {
+                self.start_sign_in(SIGN_IN_WINDOW, account::sign_in_with_browser);
             }
             IDC_ACC_COOKIES => {
                 let filter = "Cookies Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
@@ -439,6 +442,7 @@ impl MainUi {
             nvda::speak(&t("The sign-in window is already open."));
             return;
         }
+        tv_account::cancel_sign_in();
         set_text(self.acc.status, &t(message));
         nvda::speak(&t(message));
         let tx = self.tx.clone();
@@ -449,7 +453,47 @@ impl MainUi {
         });
     }
 
+    /// Signs in through the normal browser. Pressing the button again starts over, because nothing
+    /// tells Tunevia when the page was closed.
+    fn start_google_sign_in(&self) {
+        if self.acc.signing_in.get() {
+            nvda::speak(&t("The sign-in window is already open."));
+            return;
+        }
+        set_text(self.acc.status, &t("Signing in..."));
+        nvda::speak(&t("Signing in..."));
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = account::sign_in_with_google(|step| match step {
+                SignInStep::Approve { code, page } => {
+                    Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::AccountSignInStep(Some(code.to_string())));
+                    // The browser takes the focus, which would cut off what NVDA is saying.
+                    std::thread::sleep(Duration::from_secs(4));
+                    Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::AccountOpenBrowser(page.to_string()));
+                }
+                SignInStep::Window => Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::AccountSignInStep(None)),
+            });
+            Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::AccountSignIn(result));
+        });
+    }
+
+    pub(super) fn on_account_sign_in_step(&self, code: Option<&str>) {
+        let message = match code {
+            Some(code) => tf(
+                "Your browser opens. Choose your Google account there and allow access. Google may call it YouTube on TV. If it asks for a code, enter {}.",
+                &[&code],
+            ),
+            None => t(SIGN_IN_WINDOW),
+        };
+        set_text(self.acc.status, &message);
+        nvda::speak(&message);
+    }
+
     pub(super) fn on_account_sign_in(&self, result: Result<String, String>) {
+        if matches!(&result, Err(e) if e == tv_account::ERR_REPLACED) {
+            return;
+        }
         self.acc.signing_in.set(false);
         unsafe {
             let _ = SetForegroundWindow(self.hwnd);

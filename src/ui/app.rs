@@ -3314,6 +3314,8 @@ impl MainUi {
                         let _ = self.tx.send(waiting);
                     }
                 }
+                UiEvent::AccountSignInStep(code) => self.on_account_sign_in_step(code.as_deref()),
+                UiEvent::AccountOpenBrowser(page) => open_url_in_browser(&page),
                 UiEvent::AccountSignIn(result) => self.on_account_sign_in(result),
                 UiEvent::AccountPage { request_id, append, result } => {
                     self.on_account_page(request_id, append, result);

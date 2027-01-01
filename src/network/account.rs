@@ -1,11 +1,13 @@
 //! Signed-in YouTube account: session storage, library pages, and actions such as Like and Subscribe.
 //!
-//! Google's own sign-in page runs in the installed browser (`browser_login`). Tunevia never sees the
-//! password, only the youtube.com cookies, which are kept encrypted for the current Windows user.
+//! The normal way to sign in is a code that the user approves in their browser (`tv_account`), and it
+//! covers every page and action here. Videos that YouTube restricts need a browser session as well. For
+//! that, Google's own sign-in page runs in a separate window (`browser_login`). Tunevia never sees the
+//! password in either case, and what it keeps is encrypted for the current Windows user.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 
+use super::tv_account;
 use super::innertube::{collect_video_renderers, page_continuation_token, runs_text};
 use crate::core::paths;
 use crate::core::settings::TrackItem;
@@ -28,6 +31,9 @@ const BROWSER_PROFILE_DIR: &str = "signin-browser";
 const RENEW_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Returned by every call when YouTube no longer accepts the saved session.
 pub const ERR_SIGNED_OUT: &str = "Your YouTube sign-in has expired. Please sign in again.";
+pub const ERR_NOT_ALLOWED: &str = "YouTube does not allow this with your account.";
+/// Shown when the account is signed in, but without the browser session that restricted videos need.
+pub const ERR_NEEDS_BROWSER_SESSION: &str = "This video needs one more sign-in. Press Unlock Restricted Videos on the My YouTube tab, then play it again.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -168,33 +174,54 @@ fn dpapi(_data: &[u8], _encrypt: bool) -> Option<Vec<u8>> {
     None
 }
 
+/// Reads a file that only the current Windows user can decrypt.
+pub(super) fn read_sealed<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let plain = dpapi(&fs::read(path).ok()?, false)?;
+    serde_json::from_slice(&plain).ok()
+}
+
+pub(super) fn write_sealed<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let plain = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    let sealed = dpapi(&plain, true).ok_or("Windows could not encrypt the YouTube session.")?;
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, sealed).and_then(|_| fs::rename(&tmp, path)).map_err(|e| e.to_string())
+}
+
 fn load_session() -> Option<Session> {
-    let plain = dpapi(&fs::read(session_path()).ok()?, false)?;
-    serde_json::from_slice::<Session>(&plain).ok().filter(|s| has_login_cookies(&s.cookies))
+    read_sealed::<Session>(&session_path()).filter(|s| has_login_cookies(&s.cookies))
 }
 
 fn store_session(session: Session) -> Result<(), String> {
-    let plain = serde_json::to_vec(&session).map_err(|e| e.to_string())?;
-    let sealed = dpapi(&plain, true).ok_or("Windows could not encrypt the YouTube session.")?;
-    let path = session_path();
-    let tmp = path.with_extension("tmp");
     // Publish under the lock, so an older session can never overwrite a newer file.
     let mut slot = session_slot().lock().unwrap_or_else(|e| e.into_inner());
-    fs::write(&tmp, sealed).and_then(|_| fs::rename(&tmp, &path)).map_err(|e| e.to_string())?;
+    write_sealed(&session_path(), &session)?;
     *slot = Some(Arc::new(session));
     Ok(())
 }
 
 pub fn is_signed_in() -> bool {
+    tv_account::is_signed_in() || has_browser_session()
+}
+
+/// Whether restricted videos can be opened with the account.
+pub fn has_browser_session() -> bool {
     current_session().is_some()
 }
 
 pub fn account_name() -> String {
+    if tv_account::is_signed_in() {
+        return tv_account::account_name();
+    }
     current_session().map(|s| s.name.clone()).unwrap_or_default()
 }
 
 /// Forgets the account on this computer, including what the sign-in window remembers.
 pub fn sign_out() {
+    tv_account::sign_out();
+    forget_browser_session();
+}
+
+fn forget_browser_session() {
     *session_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
     let _ = fs::remove_file(session_path());
     std::thread::spawn(|| {
@@ -235,7 +262,7 @@ pub fn parse_cookies_txt(text: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn client() -> Result<&'static Client, String> {
+pub(super) fn client() -> Result<&'static Client, String> {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     if let Some(client) = CLIENT.get() {
         return Ok(client);
@@ -251,7 +278,7 @@ fn client() -> Result<&'static Client, String> {
     Ok(CLIENT.get_or_init(|| client))
 }
 
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
@@ -338,7 +365,26 @@ fn ytcfg_value(html: &str, key: &str) -> Option<String> {
     })
 }
 
-/// Signs in with Google's own page in the installed browser. Blocks until the user is done.
+/// What the user has to do next during a sign-in.
+pub enum SignInStep<'a> {
+    /// Approve this code on the given page, in the user's normal browser.
+    Approve { code: &'a str, page: &'a str },
+    /// Sign in through the separate window, because YouTube gave no code.
+    Window,
+}
+
+/// Signs in with an account from the user's normal browser. Blocks until the user is done.
+pub fn sign_in_with_google(on_step: impl Fn(SignInStep)) -> Result<String, String> {
+    match tv_account::sign_in(|code, page| on_step(SignInStep::Approve { code, page })) {
+        Err(e) if e == tv_account::ERR_UNAVAILABLE => {
+            on_step(SignInStep::Window);
+            sign_in_with_browser()
+        }
+        result => result,
+    }
+}
+
+/// Signs in with Google's own page in a separate browser window. Blocks until the user is done.
 pub fn sign_in_with_browser() -> Result<String, String> {
     sign_in_with_cookies(super::browser_login::sign_in(&browser_profile_dir())?)
 }
@@ -394,7 +440,7 @@ fn parse_account_name(menu: &Value) -> Option<String> {
         .find(|name| !name.is_empty())
 }
 
-fn find_key<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
+pub(super) fn find_key<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
     match val {
         Value::Object(map) => map.get(key).or_else(|| map.values().find_map(|v| find_key(v, key))),
         Value::Array(items) => items.iter().find_map(|v| find_key(v, key)),
@@ -443,7 +489,7 @@ fn post(session: &Session, endpoint: &str, mut payload: Value) -> Result<Value, 
     }
     // The sign-in itself is fine here, for example when a playlist belongs to someone else.
     if status.as_u16() == 403 {
-        return Err("YouTube does not allow this with your account.".to_string());
+        return Err(ERR_NOT_ALLOWED.to_string());
     }
     if !status.is_success() {
         return Err(format!("YouTube returned an error ({}).", status.as_u16()));
@@ -461,6 +507,13 @@ fn reports_signed_out(val: &Value) -> bool {
 }
 
 fn call(endpoint: &str, payload: Value) -> Result<Value, String> {
+    if tv_account::is_signed_in() {
+        return tv_account::call(endpoint, &payload);
+    }
+    call_with_cookies(endpoint, payload)
+}
+
+fn call_with_cookies(endpoint: &str, payload: Value) -> Result<Value, String> {
     let session = current_session().ok_or("Sign in to your YouTube account first.")?;
     match post(&session, endpoint, payload.clone()) {
         Err(e) if e == ERR_SIGNED_OUT => {
@@ -475,7 +528,14 @@ fn call(endpoint: &str, payload: Value) -> Result<Value, String> {
 /// Checks that the sign-in still works and returns it as a yt-dlp option. It is meant for yt-dlp's
 /// standard input only, so the cookies are never written to disk or visible in the process list.
 pub fn yt_dlp_login() -> Result<String, String> {
-    call("account/account_menu", json!({}))?;
+    call_with_cookies("account/account_menu", json!({})).map_err(|e| {
+        if e != ERR_SIGNED_OUT || !tv_account::is_signed_in() {
+            return e;
+        }
+        // The account itself is still fine, so only the session for restricted videos is asked for again.
+        forget_browser_session();
+        ERR_NEEDS_BROWSER_SESSION.to_string()
+    })?;
     let session = current_session().ok_or(ERR_SIGNED_OUT)?;
     Ok(yt_dlp_login_option(&session.cookies))
 }
@@ -512,17 +572,34 @@ fn renew_session(expired: &Arc<Session>) -> Result<(), String> {
 
 /// Loads one page of a view. Pass the returned token back in to get the next page.
 pub fn load_view(view: &View, continuation: Option<&str>) -> PageResult {
-    if let View::Channel { id, .. } = view {
+    let tv = tv_account::is_signed_in();
+    let channel_page = match view {
+        View::Channel { id, .. } => tv_account::channel_page(id),
+        _ => None,
+    };
+    if let (View::Channel { id, .. }, None) = (view, &channel_page) {
         let (items, next) = super::innertube::fetch_channel_videos_paged(id, continuation)?;
         return Ok((items.into_iter().map(Entry::Video).collect(), next));
     }
     let payload = match (continuation, view) {
         (Some(token), _) => json!({ "continuation": token }),
+        // The TV app has no page for channels. Its Subscriptions page lists them.
+        (None, View::Section(Section::Channels)) if tv => json!({ "browseId": Section::Subscriptions.browse_id() }),
         (None, View::Section(section)) => json!({ "browseId": section.browse_id() }),
         (None, View::Playlist { id, .. }) => json!({ "browseId": format!("VL{}", id) }),
-        (None, View::Channel { .. }) => unreachable!("channels are loaded above"),
+        (None, View::Channel { .. }) => channel_page.unwrap_or_default(),
     };
     let val = call("browse", payload)?;
+    if tv {
+        return Ok(match view {
+            View::Section(Section::Playlists) => (tv_account::parse_playlists(&val), tv_account::next_page(&val)),
+            View::Section(Section::Channels) => (tv_account::parse_channels(&val), None),
+            _ => {
+                let videos = tv_account::parse_videos(&val).into_iter().map(Entry::Video).collect();
+                (videos, tv_account::next_page(&val))
+            }
+        });
+    }
     let entries = match view {
         View::Section(Section::Playlists) => parse_playlists(&val),
         View::Section(Section::Channels) => parse_channels(&val),
@@ -695,22 +772,12 @@ fn parse_save_targets(val: &Value) -> Vec<(String, String)> {
 
 /// Adds a video to the account's watch history, the same way the website does when playback starts.
 pub fn add_to_watch_history(video_id: &str) -> Result<(), String> {
+    if tv_account::is_signed_in() {
+        return tv_account::add_to_watch_history(video_id);
+    }
     let session = current_session().ok_or("Sign in to your YouTube account first.")?;
     let val = post(&session, "player", json!({ "videoId": video_id }))?;
-    let base = val
-        .pointer("/playbackTracking/videostatsPlaybackUrl/baseUrl")
-        .and_then(Value::as_str)
-        .ok_or("YouTube did not provide a history link for this video.")?;
-    let mut url = reqwest::Url::parse(base).map_err(|e| e.to_string())?;
-    // The account's cookies go along with this request, so it may only go to YouTube itself.
-    let host_ok = url.host_str().is_some_and(|h| h == "youtube.com" || h.ends_with(".youtube.com"));
-    if url.scheme() != "https" || !host_ok {
-        return Err("YouTube returned an unexpected history link.".to_string());
-    }
-    url.query_pairs_mut()
-        .append_pair("ver", "2")
-        .append_pair("cpn", &playback_nonce())
-        .append_pair("cmt", "0");
+    let url = watch_history_url(&val)?;
     let resp = client()?
         .get(url)
         .header("Cookie", cookie_header(&session.cookies))
@@ -722,6 +789,25 @@ pub fn add_to_watch_history(video_id: &str) -> Result<(), String> {
     } else {
         Err(format!("YouTube returned an error ({}).", resp.status().as_u16()))
     }
+}
+
+/// The link from a player answer that counts a video as watched.
+pub(super) fn watch_history_url(val: &Value) -> Result<reqwest::Url, String> {
+    let base = val
+        .pointer("/playbackTracking/videostatsPlaybackUrl/baseUrl")
+        .and_then(Value::as_str)
+        .ok_or("YouTube did not provide a history link for this video.")?;
+    let mut url = reqwest::Url::parse(base).map_err(|e| e.to_string())?;
+    // The sign-in goes along with this request, so it may only go to YouTube itself.
+    let host_ok = url.host_str().is_some_and(|h| h == "youtube.com" || h.ends_with(".youtube.com"));
+    if url.scheme() != "https" || !host_ok {
+        return Err("YouTube returned an unexpected history link.".to_string());
+    }
+    url.query_pairs_mut()
+        .append_pair("ver", "2")
+        .append_pair("cpn", &playback_nonce())
+        .append_pair("cmt", "0");
+    Ok(url)
 }
 
 fn playback_nonce() -> String {

@@ -657,7 +657,7 @@ fn can_use_account(url: &str) -> bool {
             parsed.scheme() == "https"
                 && parsed.host_str().is_some_and(|host| host == "youtube.com" || host.ends_with(".youtube.com"))
         })
-        && account::is_signed_in()
+        && account::has_browser_session()
 }
 
 /// Starts yt-dlp, passing the account through its standard input when there is one.
@@ -995,7 +995,13 @@ pub fn resolve_stream_notify(
         }
         let use_account = can_use_account(url) && !js_runtime_base_args().is_empty();
         if needs_account && !use_account && cookies.is_none() {
-            let reason = if account::is_signed_in() { ERR_NO_JS_RUNTIME } else { innertube::ERR_NEEDS_ACCOUNT };
+            let reason = if account::has_browser_session() {
+                ERR_NO_JS_RUNTIME
+            } else if account::is_signed_in() {
+                account::ERR_NEEDS_BROWSER_SESSION
+            } else {
+                innertube::ERR_NEEDS_ACCOUNT
+            };
             return Err(reason.to_string());
         }
 

@@ -77,6 +77,9 @@ pub enum UiEvent {
     },
     UpdateDownloadProgress(u8),
     UpdateDownloadDone(Result<PathBuf, String>),
+    /// The code to approve, or `None` when the separate sign-in window opens instead.
+    AccountSignInStep(Option<String>),
+    AccountOpenBrowser(String),
     /// The name of the account that was signed in.
     AccountSignIn(Result<String, String>),
     AccountPage {

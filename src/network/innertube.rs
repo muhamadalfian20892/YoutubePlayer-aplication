@@ -1770,7 +1770,7 @@ pub(super) fn page_continuation_token(val: &Value, is_playlist: bool) -> Option<
 }
 
 /// Finds the channel a video card links to.
-fn linked_channel_id(val: &Value) -> Option<&str> {
+pub(super) fn linked_channel_id(val: &Value) -> Option<&str> {
     match val {
         Value::Object(map) => map
             .get("browseEndpoint")
