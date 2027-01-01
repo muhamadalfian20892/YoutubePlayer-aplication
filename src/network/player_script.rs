@@ -40,6 +40,11 @@ const ERR_NO_BROWSER: &str = "Microsoft Edge, Google Chrome, or Brave is needed 
 const ERR_BROWSER: &str = "The browser that prepares this video did not start. Please try again.";
 const ERR_SOLVE: &str = "YouTube changed its player, and Tunevia cannot open this video yet. Please try again later.";
 
+/// Whether the video itself is fine and only preparing it failed here.
+pub fn is_own_error(error: &str) -> bool {
+    [ERR_NO_BROWSER, ERR_BROWSER, ERR_SOLVE].contains(&error)
+}
+
 const FORMAT_LISTS: [&str; 2] = ["/streamingData/adaptiveFormats", "/streamingData/formats"];
 
 fn script_dir() -> PathBuf {

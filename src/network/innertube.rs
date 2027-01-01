@@ -960,6 +960,15 @@ fn needs_account(val: &Value) -> bool {
     }
 }
 
+const ERR_NO_STREAM: &str = "YouTube did not send a playable stream for this video.";
+const ERR_CUT_SHORT: &str = "YouTube does not serve this stream to the end";
+
+/// Whether another way of opening the video may still work. An expired sign-in or a video that the
+/// account may not watch stays that way, so the user should hear about it at once.
+pub fn is_worth_another_try(error: &str) -> bool {
+    [ERR_NO_STREAM, ERR_CUT_SHORT].contains(&error) || player_script::is_own_error(error)
+}
+
 /// Gets a video with the signed-in account, with streams that are ready to use.
 fn account_player(video_id: &str) -> Result<Value, String> {
     std::thread::scope(|scope| {
@@ -987,7 +996,7 @@ fn check_account_playability(val: &Value) -> Result<(), String> {
     let text = |key: &str| val.pointer(&format!("/playabilityStatus/{key}")).and_then(Value::as_str);
     match text("status") {
         Some("OK") => Ok(()),
-        _ => Err(text("reason").filter(|r| !r.is_empty()).unwrap_or("YouTube does not allow this with your account.").to_string()),
+        _ => Err(text("reason").filter(|r| !r.is_empty()).unwrap_or(account::ERR_NOT_ALLOWED).to_string()),
     }
 }
 
@@ -1007,12 +1016,12 @@ pub fn resolve_audio_with_account(
         return Ok(live);
     }
     let mut stream = parse_player_audio_stream_with_lang(&val, prefer_high_bitrate, preferred_lang)
-        .ok_or("YouTube did not send a playable stream for this video.")?;
+        .ok_or(ERR_NO_STREAM)?;
     stream.user_agent = tv_account::TV_UA.to_string();
     if is_stream_playable(&stream.stream_url, &stream.user_agent, stream.content_length) {
         Ok(stream)
     } else {
-        Err("YouTube does not serve this stream to the end".to_string())
+        Err(ERR_CUT_SHORT.to_string())
     }
 }
 
@@ -1024,7 +1033,7 @@ pub fn resolve_video_with_account(video_id: &str) -> Result<FastVideoStream, Str
     } else {
         parse_player_split_video_stream(&val)
     }
-    .ok_or("YouTube did not send a playable stream for this video.")?;
+    .ok_or(ERR_NO_STREAM)?;
     for stream in std::iter::once(&mut found.video).chain(found.audio.as_mut()) {
         stream.user_agent = tv_account::TV_UA.to_string();
     }
@@ -1033,14 +1042,14 @@ pub fn resolve_video_with_account(video_id: &str) -> Result<FastVideoStream, Str
     if video.content_length.is_none() || is_stream_playable(&video.stream_url, &video.user_agent, video.content_length) {
         Ok(found)
     } else {
-        Err("YouTube does not serve this video to the end".to_string())
+        Err(ERR_CUT_SHORT.to_string())
     }
 }
 
 /// Describes a video for yt-dlp, which can then download it without an account of its own.
 pub fn account_download_info(video_id: &str) -> Result<Value, String> {
     let val = account_player(video_id)?;
-    download_info(&val, video_id).ok_or_else(|| "YouTube did not send a playable stream for this video.".to_string())
+    download_info(&val, video_id).ok_or_else(|| ERR_NO_STREAM.to_string())
 }
 
 fn download_info(val: &Value, video_id: &str) -> Option<Value> {
@@ -2791,6 +2800,8 @@ mod tests {
         let members = json!({ "playabilityStatus": { "status": "UNPLAYABLE", "reason": "Join this channel" } });
         assert_eq!(check_account_playability(&members), Err("Join this channel".to_string()));
         assert!(check_account_playability(&json!({})).is_err());
+        assert!(!is_worth_another_try("Join this channel") && !is_worth_another_try(account::ERR_SIGNED_OUT));
+        assert!(is_worth_another_try(ERR_NO_STREAM));
     }
 
     #[test]

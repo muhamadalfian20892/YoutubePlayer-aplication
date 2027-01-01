@@ -1034,6 +1034,7 @@ pub fn resolve_stream_notify(
                     return Ok(resolved);
                 }
                 Err(e) if !use_account && cookies.is_none() => return Err(e),
+                Err(e) if account::is_signed_in() && !innertube::is_worth_another_try(&e) => return Err(e),
                 Err(_) => {}
             }
         }
