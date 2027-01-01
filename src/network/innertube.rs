@@ -1000,8 +1000,24 @@ fn check_account_playability(val: &Value) -> Result<(), String> {
     }
 }
 
+/// YouTube now and then refuses an address it has just handed out. A new one then works.
+fn retry_when_cut_short<T>(resolve: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    match resolve() {
+        Err(e) if e == ERR_CUT_SHORT => resolve(),
+        result => result,
+    }
+}
+
 /// Resolves audio that only the signed-in account may play.
 pub fn resolve_audio_with_account(
+    video_id: &str,
+    prefer_high_bitrate: bool,
+    preferred_lang: &str,
+) -> Result<FastAudioStream, String> {
+    retry_when_cut_short(|| request_audio_with_account(video_id, prefer_high_bitrate, preferred_lang))
+}
+
+fn request_audio_with_account(
     video_id: &str,
     prefer_high_bitrate: bool,
     preferred_lang: &str,
@@ -1027,6 +1043,10 @@ pub fn resolve_audio_with_account(
 
 /// Resolves a video that only the signed-in account may play.
 pub fn resolve_video_with_account(video_id: &str) -> Result<FastVideoStream, String> {
+    retry_when_cut_short(|| request_video_with_account(video_id))
+}
+
+fn request_video_with_account(video_id: &str) -> Result<FastVideoStream, String> {
     let val = account_player(video_id)?;
     let mut found = if is_segmented_stream(&val) {
         parse_live_stream(&val).map(|video| FastVideoStream { video, audio: None })
@@ -2802,6 +2822,21 @@ mod tests {
         assert!(check_account_playability(&json!({})).is_err());
         assert!(!is_worth_another_try("Join this channel") && !is_worth_another_try(account::ERR_SIGNED_OUT));
         assert!(is_worth_another_try(ERR_NO_STREAM));
+    }
+
+    #[test]
+    fn asks_again_only_after_a_refused_address() {
+        let calls = std::cell::Cell::new(0);
+        let run = |error: &str| {
+            calls.set(0);
+            retry_when_cut_short(|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 { Err(error.to_string()) } else { Ok(()) }
+            })
+        };
+        assert!(run(ERR_CUT_SHORT).is_ok());
+        assert!(run("Join this channel").is_err());
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
