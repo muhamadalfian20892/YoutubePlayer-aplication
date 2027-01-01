@@ -49,6 +49,8 @@ pub enum UiEvent {
         video_mode: bool,
     },
     StreamError { request_id: u64, message: String },
+    /// The video can only be opened with the signed-in account, which takes longer.
+    StreamNeedsAccount { request_id: u64 },
     SponsorSegments(String, Vec<SponsorSegment>),
     LyricsDone(Result<LyricsResult, String>),
     LyricsCandidatesDone(Result<Vec<LyricsResult>, String>),

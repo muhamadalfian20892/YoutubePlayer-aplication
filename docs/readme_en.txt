@@ -139,7 +139,7 @@ A built-in viewer for the user guide and keyboard shortcuts, alongside menu acti
 
 TAB 10: MY YOUTUBE (Ctrl + 0)
 -----------------------------
-Sign in with your Google account to use YouTube the way you're used to. Press Sign in with Google and Google's sign-in page opens in the Edge, Chrome, or Brave that's already on your computer. The window closes by itself when you're done. Tunevia never sees your password, and the sign-in is stored encrypted for your Windows user only. You can also press Import cookies.txt and pick a file you exported from your browser.
+Sign in with your Google account to use YouTube the way you're used to. Press Sign in with Google and Google's sign-in page opens in your default browser. It has to be Chrome, Edge, or Brave, and if it's something else, Tunevia uses whichever of those is installed. It opens as a separate window without your usual bookmarks and accounts, so you do need to type your Google account in once. The window closes by itself when you're done. Tunevia never sees your password, and the sign-in is stored encrypted for your Windows user only. You can also press Import cookies.txt and pick a file you exported from your browser.
 
 - Show: Choose Home, Subscriptions, Watch Later, Liked Videos, Watch History, Your Playlists, or Subscribed Channels.
 - Enter plays a video, or opens a playlist or channel. Backspace or the Back button takes you back to the previous list.
@@ -189,7 +189,7 @@ While a video is playing, you can open the Video Comments window to read comment
 
 A NOTE ON BUGS AND AGE-RESTRICTED VIDEOS
 ----------------------------------------
-I build Tunevia in my spare time, so if a YouTube video fails to play or skips, most of the time it is because the video is Age-Restricted or requires signing in. Signing in on the My YouTube tab does not unlock age-restricted videos yet. You can work around this by exporting a `cookies.txt` file from your browser and selecting it in Settings.
+I build Tunevia in my spare time, so if a YouTube video fails to play or skips, most of the time it is because the video is Age-Restricted or requires signing in. Sign in on the My YouTube tab and Tunevia will open those videos with your account. This takes longer than usual and needs Node.js or Deno on your computer. Your account also has to be allowed to watch the video, so YouTube may ask you to confirm your age on its website first. You can also export a `cookies.txt` file from your browser and select it in Settings.
 
 
 CONTACT AND OPEN SOURCE

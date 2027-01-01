@@ -3489,8 +3489,8 @@ msgstr "YouTube tidak menerima login ini. Silakan coba lagi."
 msgid "YouTube could not change this playlist."
 msgstr "YouTube tidak bisa mengubah playlist ini."
 
-msgid "Microsoft Edge, Google Chrome, or Brave is needed to sign in. You can also import a cookies.txt file."
-msgstr "Untuk masuk dibutuhkan Microsoft Edge, Google Chrome, atau Brave. Kamu juga bisa mengimpor file cookies.txt."
+msgid "Google Chrome, Microsoft Edge, or Brave is needed to sign in. You can also import a cookies.txt file."
+msgstr "Untuk masuk dibutuhkan Google Chrome, Microsoft Edge, atau Brave. Kamu juga bisa mengimpor file cookies.txt."
 
 msgid "The sign-in window closed before sign-in was finished."
 msgstr "Jendela login tertutup sebelum proses masuk selesai."
@@ -3512,3 +3512,12 @@ msgstr "Langsung"
 
 msgid "YouTube does not allow this with your account."
 msgstr "YouTube tidak mengizinkan ini untuk akun kamu."
+
+msgid "This video needs a YouTube account. Sign in on the My YouTube tab, then play it again."
+msgstr "Video ini butuh akun YouTube. Masuk dulu di tab YouTube Saya, lalu putar lagi."
+
+msgid "Node.js or Deno is needed to play this video with your account. Install one of them, then restart Tunevia."
+msgstr "Butuh Node.js atau Deno untuk memutar video ini dengan akun kamu. Pasang salah satunya, lalu buka ulang Tunevia."
+
+msgid "Opening this video with your account. This can take up to half a minute."
+msgstr "Membuka video ini dengan akun kamu. Ini bisa sampai setengah menit."

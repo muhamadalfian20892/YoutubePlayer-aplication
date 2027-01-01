@@ -2771,12 +2771,15 @@ impl MainUi {
         let track_clone = track.clone();
         let lang_for_resolve = preferred_lang.clone();
         std::thread::spawn(move || {
-            match ytdlp::resolve_stream_with_lang(
+            let announce_account =
+                || Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamNeedsAccount { request_id });
+            match ytdlp::resolve_stream_notify(
                 &track_clone.url,
                 cookies.as_deref(),
                 prefer_hi || video_mode,
                 video_mode,
                 &lang_for_resolve,
+                announce_account,
             ) {
                 Ok(resolved) => {
                     let mut updated = track_clone;
@@ -3661,10 +3664,18 @@ impl MainUi {
                         }
                     }
                 }
+                UiEvent::StreamNeedsAccount { request_id } => {
+                    if request_id == self.stream_request_id.get() {
+                        let msg = t("Opening this video with your account. This can take up to half a minute.");
+                        self.set_status(&msg);
+                        nvda::speak(&msg);
+                    }
+                }
                 UiEvent::StreamError { request_id, message: err } => {
                     if request_id != self.stream_request_id.get() {
                         continue;
                     }
+                    let err = t(&err);
                     if self.url_refresh_in_flight.get() {
                         self.url_refresh_in_flight.set(false);
                         self.set_status(&tf("Stream refresh failed: {}", &[&err]));

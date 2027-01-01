@@ -1,4 +1,4 @@
-//! Google sign-in through the browser that is already installed (Edge, Chrome, or Brave).
+//! Google sign-in through the browser that is already installed (Chrome, Edge, or Brave).
 //!
 //! The browser opens with a profile of its own, so the user's normal browser data is never touched and
 //! Tunevia carries no browser component. After sign-in the window closes, and the youtube.com cookies
@@ -21,24 +21,64 @@ const SIGN_IN_URL: &str = "https://accounts.google.com/ServiceLogin?service=yout
 const PORT_FILE: &str = "DevToolsActivePort";
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
 
-pub const ERR_NO_BROWSER: &str = "Microsoft Edge, Google Chrome, or Brave is needed to sign in. You can also import a cookies.txt file.";
+pub const ERR_NO_BROWSER: &str = "Google Chrome, Microsoft Edge, or Brave is needed to sign in. You can also import a cookies.txt file.";
 pub const ERR_NOT_FINISHED: &str = "The sign-in window closed before sign-in was finished.";
 const ERR_READ: &str = "Tunevia could not read the sign-in from the browser. Close the sign-in window and try again.";
 
 /// Only one browser may use the profile at a time.
 static PROFILE_IN_USE: Mutex<()> = Mutex::new(());
 
+/// Programs that can be used for sign-in, and the name of their profile folder.
+const BROWSERS: [(&str, &str); 3] = [("chrome.exe", "chrome"), ("msedge.exe", "edge"), ("brave.exe", "brave")];
+
+/// Browsers cannot share a profile, so each one gets a folder of its own.
+fn profile_name(exe: &Path) -> Option<&'static str> {
+    let file = exe.file_name()?.to_str()?;
+    BROWSERS.iter().find(|(name, _)| name.eq_ignore_ascii_case(file)).map(|(_, profile)| *profile)
+}
+
+/// The program Windows opens web links with.
+#[cfg(windows)]
+fn default_browser() -> Option<PathBuf> {
+    use windows::core::{w, PWSTR};
+    use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_NONE, ASSOCSTR_EXECUTABLE};
+
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let result = unsafe {
+        AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, w!("https"), w!("open"), PWSTR(buf.as_mut_ptr()), &mut len)
+    };
+    if !result.is_ok() {
+        return None;
+    }
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+}
+
+#[cfg(not(windows))]
+fn default_browser() -> Option<PathBuf> {
+    None
+}
+
+/// The user's own browser if it can be used for sign-in, or else another one that is installed.
 fn find_browser() -> Option<PathBuf> {
-    const PATHS: [&str; 3] = [
-        r"Microsoft\Edge\Application\msedge.exe",
+    default_browser().filter(|exe| profile_name(exe).is_some() && exe.is_file()).or_else(|| installed_browsers().next())
+}
+
+fn installed_browsers() -> impl Iterator<Item = PathBuf> {
+    static PATHS: [&str; 3] = [
         r"Google\Chrome\Application\chrome.exe",
+        r"Microsoft\Edge\Application\msedge.exe",
         r"BraveSoftware\Brave-Browser\Application\brave.exe",
     ];
     let roots: Vec<PathBuf> = ["ProgramFiles(x86)", "ProgramFiles", "ProgramW6432", "LOCALAPPDATA"]
         .iter()
         .filter_map(|key| std::env::var_os(key).map(PathBuf::from))
         .collect();
-    PATHS.iter().flat_map(|path| roots.iter().map(move |root| root.join(path))).find(|path| path.is_file())
+    PATHS
+        .iter()
+        .flat_map(move |path| roots.iter().map(|root| root.join(path)).collect::<Vec<_>>())
+        .filter(|path| path.is_file())
 }
 
 /// A browser process that never outlives the code that started it.
@@ -89,6 +129,9 @@ pub fn sign_in(profile: &Path) -> Result<BTreeMap<String, String>, String> {
     let Ok(_guard) = PROFILE_IN_USE.try_lock() else {
         return Err("The sign-in window is already open.".to_string());
     };
+    // Start clean, so a sign-in that was never finished or used another browser cannot get in the way.
+    let _ = std::fs::remove_dir_all(profile);
+    let profile = &profile.join(profile_name(&exe).ok_or(ERR_NO_BROWSER)?);
     std::fs::create_dir_all(profile).map_err(|e| e.to_string())?;
     let mut browser = Browser::start(&exe, profile, &["--new-window", SIGN_IN_URL])?;
     wait_for_user(&mut browser);
@@ -104,14 +147,17 @@ pub fn sign_in(profile: &Path) -> Result<BTreeMap<String, String>, String> {
 
 /// Lets the sign-in profile renew an expired session without showing a window.
 pub fn renew(profile: &Path) -> Result<BTreeMap<String, String>, String> {
-    if !profile.is_dir() {
-        return Err(ERR_NOT_FINISHED.to_string());
-    }
-    let exe = find_browser().ok_or(ERR_NO_BROWSER)?;
+    // The default browser may have changed since, but only the one used for sign-in knows the account.
+    let (exe, profile) = find_browser()
+        .into_iter()
+        .chain(installed_browsers())
+        .filter_map(|exe| profile_name(&exe).map(|name| (exe, profile.join(name))))
+        .find(|(_, profile)| profile.is_dir())
+        .ok_or(ERR_NOT_FINISHED)?;
     let Ok(_guard) = PROFILE_IN_USE.try_lock() else {
         return Err(ERR_NOT_FINISHED.to_string());
     };
-    let cookies = read_cookies(&exe, profile, "https://www.youtube.com/", Duration::from_secs(6))?;
+    let cookies = read_cookies(&exe, &profile, "https://www.youtube.com/", Duration::from_secs(6))?;
     super::account::has_login_cookies(&cookies).then_some(cookies).ok_or_else(|| ERR_NOT_FINISHED.to_string())
 }
 

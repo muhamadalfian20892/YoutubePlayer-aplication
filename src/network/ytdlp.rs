@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::core::constants::{APP_NAME, APP_VERSION};
 use crate::core::paths;
 use crate::core::utils::{get_youtube_video_id, is_youtube_url};
-use crate::network::{innertube, stream_proxy};
+use crate::network::{account, innertube, stream_proxy};
 
 pub use crate::network::innertube::{url_expires_within_secs, AudioTrackOption};
 
@@ -640,11 +640,61 @@ fn build_ytdlp_fallback_attempts<'a>(fmt: &'a str, fallback_fmt: &'a str) -> [Yt
     ]
 }
 
+/// yt-dlp can only use an account together with a JavaScript runtime.
+const ERR_NO_JS_RUNTIME: &str = "Node.js or Deno is needed to play this video with your account. Install one of them, then restart Tunevia.";
+
+/// The address yt-dlp gets for a signed-in request. It sends the cookies only to the host in it.
+fn account_url(url: &str) -> String {
+    match get_youtube_video_id(url) {
+        Some(id) => format!("https://www.youtube.com/watch?v={id}"),
+        None => url.to_string(),
+    }
+}
+
+fn can_use_account(url: &str) -> bool {
+    (is_youtube_url(url) || url.trim().len() == 11)
+        && reqwest::Url::parse(&account_url(url)).is_ok_and(|parsed| {
+            parsed.scheme() == "https"
+                && parsed.host_str().is_some_and(|host| host == "youtube.com" || host.ends_with(".youtube.com"))
+        })
+        && account::is_signed_in()
+}
+
+/// Starts yt-dlp, passing the account through its standard input when there is one.
+fn spawn_yt_dlp(cmd: &mut Command, login: Option<&str>) -> std::io::Result<Child> {
+    let Some(login) = login else {
+        return cmd.stdin(Stdio::null()).spawn();
+    };
+    let mut child = cmd.args(["--config-locations", "-"]).stdin(Stdio::piped()).spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // When this fails yt-dlp has already stopped, and its own error says more.
+        let _ = stdin.write_all(login.as_bytes());
+    }
+    Ok(child)
+}
+
+/// The reason yt-dlp gives, without its video ID prefix and command-line advice.
+fn yt_dlp_error(stderr: &str) -> String {
+    let line = stderr
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("ERROR:"))
+        .or_else(|| stderr.lines().last())
+        .unwrap_or("unknown error");
+    let text = line.trim_start_matches("ERROR:").trim();
+    let text = match text.strip_prefix("[youtube] ").and_then(|rest| rest.split_once(": ")) {
+        Some((_, reason)) => reason,
+        None => text,
+    };
+    text.split(" Use --").next().unwrap_or(text).trim().to_string()
+}
+
 fn run_yt_dlp_resolve(
     exe: &Path,
     url: &str,
     fmt: &str,
     cookies: Option<&Path>,
+    login: Option<&str>,
     extractor_args: Option<&str>,
     video_mode: bool,
     use_js_runtime: bool,
@@ -678,12 +728,12 @@ fn run_yt_dlp_resolve(
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = cmd
-        .output()
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = spawn_yt_dlp(&mut cmd, login)
+        .and_then(Child::wait_with_output)
         .map_err(|e| format!("Failed to start yt-dlp: {}", e))?;
     if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("yt-dlp error: {}", err.lines().last().unwrap_or("unknown error")));
+        return Err(format!("yt-dlp error: {}", yt_dlp_error(&String::from_utf8_lossy(&output.stderr))));
     }
 
     let val: Value = serde_json::from_slice(&output.stdout)
@@ -899,6 +949,19 @@ pub fn resolve_stream_with_lang(
     video_mode: bool,
     preferred_lang: &str,
 ) -> Result<ResolvedStream, String> {
+    resolve_stream_notify(url, cookies, prefer_high_bitrate, video_mode, preferred_lang, || {})
+}
+
+/// Like [`resolve_stream_with_lang`]. `on_account` runs before a video is opened with the signed-in
+/// account, which takes much longer than usual.
+pub fn resolve_stream_notify(
+    url: &str,
+    cookies: Option<&Path>,
+    prefer_high_bitrate: bool,
+    video_mode: bool,
+    preferred_lang: &str,
+    on_account: impl Fn(),
+) -> Result<ResolvedStream, String> {
     let lang_key = normalize_lang_key(preferred_lang);
     let cache_key = format!("{}|{}|{}|{}", url, prefer_high_bitrate, video_mode, lang_key);
     if let Some(hit) = get_cached_stream(&cache_key) {
@@ -911,19 +974,29 @@ pub fn resolve_stream_with_lang(
         }
 
         // Fast pure-Rust InnerTube resolution for YouTube audio AND video playback.
+        let mut needs_account = false;
         if is_youtube_url(url) || url.trim().len() == 11 {
             if video_mode {
                 if prefer_high_bitrate {
-                    if let Ok(resolved) = resolve_youtube_video_fast_cached(url) {
-                        cache_resolved(cache_key.clone(), &resolved);
-                        return Ok(resolved);
+                    match resolve_youtube_video_fast_cached(url) {
+                        Ok(resolved) => {
+                            cache_resolved(cache_key.clone(), &resolved);
+                            return Ok(resolved);
+                        }
+                        Err(e) => needs_account = e == innertube::ERR_NEEDS_ACCOUNT,
                     }
                 }
-            } else if let Ok(resolved) =
-                resolve_youtube_audio_fast_cached(url, prefer_high_bitrate, &lang_key)
-            {
-                return Ok(resolved);
+            } else {
+                match resolve_youtube_audio_fast_cached(url, prefer_high_bitrate, &lang_key) {
+                    Ok(resolved) => return Ok(resolved),
+                    Err(e) => needs_account = e == innertube::ERR_NEEDS_ACCOUNT,
+                }
             }
+        }
+        let use_account = can_use_account(url) && !js_runtime_base_args().is_empty();
+        if needs_account && !use_account && cookies.is_none() {
+            let reason = if account::is_signed_in() { ERR_NO_JS_RUNTIME } else { innertube::ERR_NEEDS_ACCOUNT };
+            return Err(reason.to_string());
         }
 
         let exe = ensure_or_update_yt_dlp(false)?;
@@ -943,17 +1016,41 @@ pub fn resolve_stream_with_lang(
 
         let mut last_err = None;
         let mut attempts = build_ytdlp_fallback_attempts(fmt, fallback_fmt);
-        if video_mode {
+        if video_mode && !use_account {
             // Let the installed yt-dlp select its current clients before trying legacy clients.
             attempts.swap(0, 1);
         }
+        let resolve_with_account = |exe: &Path| {
+            on_account();
+            let login = account::yt_dlp_login()?;
+            run_yt_dlp_resolve(exe, &account_url(url), fmt, None, Some(&login), None, video_mode, true, true)
+        };
+        let mut account_tried = false;
         for attempt in attempts {
+            if needs_account && !attempt.use_cookies {
+                continue;
+            }
+            if use_account && attempt.use_cookies {
+                // The signed-in account takes the place of a cookies file.
+                if !account_tried {
+                    account_tried = true;
+                    match resolve_with_account(&exe) {
+                        Ok(resolved) => {
+                            cache_resolved(cache_key.clone(), &resolved);
+                            return Ok(resolved);
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                continue;
+            }
             let attempt_cookies = if attempt.use_cookies { cookies } else { None };
             match run_yt_dlp_resolve(
                 &exe,
                 url,
                 attempt.fmt,
                 attempt_cookies,
+                None,
                 attempt.extractor_args,
                 video_mode,
                 attempt.use_js_runtime,
@@ -972,9 +1069,12 @@ pub fn resolve_stream_with_lang(
         // If an outdated yt-dlp binary failed or returned only 403 streams, download latest once and retry.
         if !AUTO_UPDATED_YTDLP.swap(true, Ordering::SeqCst) {
             if let Ok(fresh_exe) = ensure_or_update_yt_dlp(true) {
-                if let Ok(resolved) =
-                    run_yt_dlp_resolve(&fresh_exe, url, fmt, cookies, None, video_mode, true, true)
-                {
+                let retried = if use_account {
+                    resolve_with_account(&fresh_exe)
+                } else {
+                    run_yt_dlp_resolve(&fresh_exe, url, fmt, cookies, None, None, video_mode, true, true)
+                };
+                if let Ok(resolved) = retried {
                     cache_resolved(cache_key.clone(), &resolved);
                     return Ok(resolved);
                 }
@@ -1163,9 +1263,31 @@ pub fn download_media_cancellable(
         return Err("Download cancelled".to_string());
     }
     fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
+
+    let first = run_download(&exe, url, output_dir, video_mode, audio_format, cookies, None, cancel, &mut on_progress);
+    if first.is_ok() || cancel.load(Ordering::Relaxed) || !can_use_account(url) || js_runtime_base_args().is_empty() {
+        return first;
+    }
+    // It may be a video or playlist that only the account can open.
+    let login = account::yt_dlp_login()?;
+    let url = account_url(url);
+    run_download(&exe, &url, output_dir, video_mode, audio_format, None, Some(&login), cancel, &mut on_progress)
+}
+
+fn run_download(
+    exe: &Path,
+    url: &str,
+    output_dir: &Path,
+    video_mode: bool,
+    audio_format: &str,
+    cookies: Option<&Path>,
+    login: Option<&str>,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(&str),
+) -> Result<String, String> {
     let template = output_dir.join("%(title)s.%(ext)s");
 
-    let mut cmd = Command::new(&exe);
+    let mut cmd = Command::new(exe);
     cmd.args(build_download_format_args(video_mode, audio_format));
     cmd.args(["--encoding", "utf-8"]);
     if is_single_video_url(url) {
@@ -1189,8 +1311,7 @@ pub fn download_media_cancellable(
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_yt_dlp(&mut cmd, login)
         .map_err(|e| format!("Failed to start download: {}", e))?;
 
     let status = run_child_with_cancel(&mut child, cancel, |line| {
@@ -1252,7 +1373,22 @@ pub fn humanize_progress_line(line: &str) -> Option<String> {
 
 pub fn fetch_comments(url: &str, limit: usize, cookies: Option<&Path>) -> Result<Vec<CommentItem>, String> {
     let exe = ensure_or_update_yt_dlp(false)?;
-    let mut cmd = Command::new(&exe);
+    let first = run_fetch_comments(&exe, url, limit, cookies, None);
+    if first.is_ok() || !can_use_account(url) {
+        return first;
+    }
+    let login = account::yt_dlp_login()?;
+    run_fetch_comments(&exe, &account_url(url), limit, None, Some(&login))
+}
+
+fn run_fetch_comments(
+    exe: &Path,
+    url: &str,
+    limit: usize,
+    cookies: Option<&Path>,
+    login: Option<&str>,
+) -> Result<Vec<CommentItem>, String> {
+    let mut cmd = Command::new(exe);
     cmd.args([
         "--dump-single-json",
         "--skip-download",
@@ -1270,7 +1406,8 @@ pub fn fetch_comments(url: &str, limit: usize, cookies: Option<&Path>) -> Result
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd.output().map_err(|e| e.to_string())?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = spawn_yt_dlp(&mut cmd, login).and_then(Child::wait_with_output).map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err("Could not load video comments.".to_string());
     }
@@ -1316,6 +1453,23 @@ mod tests {
         assert!(lines[0].ends_with(".webm"));
         assert_eq!(humanize_progress_line(&lines[1]), Some("Downloading, 42.5% complete".to_string()));
         assert_eq!(lines[2], "last");
+    }
+
+    #[test]
+    fn account_requests_always_go_to_youtube_itself() {
+        assert_eq!(account_url("https://youtu.be/dQw4w9WgXcQ"), "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        // Without a sign-in there is never an account to use.
+        assert!(!can_use_account("https://example.com/?u=youtube.com/"));
+    }
+
+    #[test]
+    fn yt_dlp_errors_are_shortened_to_the_reason() {
+        assert_eq!(
+            yt_dlp_error("WARNING: a\nERROR: [youtube] HtVdAasjOgU: Sign in to confirm your age. Use --cookies for it\n"),
+            "Sign in to confirm your age."
+        );
+        assert_eq!(yt_dlp_error("something else"), "something else");
+        assert_eq!(yt_dlp_error(""), "unknown error");
     }
 
     #[test]

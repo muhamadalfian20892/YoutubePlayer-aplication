@@ -139,7 +139,7 @@ Penampil panduan pengguna dan daftar pintasan keyboard langsung di dalam aplikas
 
 TAB 10: YOUTUBE SAYA (Ctrl + 0)
 -------------------------------
-Masuk pakai akun Google supaya kalian bisa pakai YouTube seperti biasanya. Tekan Masuk dengan Google, lalu halaman login Google terbuka di Edge, Chrome, atau Brave yang sudah ada di komputer kalian. Jendelanya menutup sendiri kalau sudah selesai. Tunevia tidak pernah melihat password kalian, dan data login disimpan terenkripsi khusus untuk akun Windows kalian. Kalian juga bisa tekan Impor cookies.txt dan memilih file yang diekspor dari browser.
+Masuk pakai akun Google supaya kalian bisa pakai YouTube seperti biasanya. Tekan Masuk dengan Google, lalu halaman login Google terbuka di browser default kalian. Browsernya harus Chrome, Edge, atau Brave, dan kalau bukan salah satunya, Tunevia memakai yang mana pun yang terpasang. Halamannya terbuka sebagai jendela terpisah tanpa bookmark dan akun yang biasa kalian pakai, jadi kalian perlu mengetik akun Google sekali. Jendelanya menutup sendiri kalau sudah selesai. Tunevia tidak pernah melihat password kalian, dan data login disimpan terenkripsi khusus untuk akun Windows kalian. Kalian juga bisa tekan Impor cookies.txt dan memilih file yang diekspor dari browser.
 
 - Tampilkan: Pilih Beranda, Subscription, Tonton Nanti, Video yang Disukai, Histori Tontonan, Playlist Kamu, atau Channel yang Di-subscribe.
 - Enter memutar video, atau membuka playlist dan channel. Backspace atau tombol Kembali membawa kalian ke daftar sebelumnya.
@@ -189,7 +189,7 @@ Waktu video lagi diputar, kalian bisa buka jendela Komentar Video buat baca kome
 
 CATATAN SOAL BUG DAN VIDEO BATASAN USIA
 ---------------------------------------
-Aku bikin Tunevia di waktu luang, jadi kalau ada video YouTube yang gagal diputar atau ke-skip, sebagian besar penyebabnya karena video itu dibatasi usia (Age-Restricted) atau butuh login. Masuk lewat tab YouTube Saya belum membuka video yang dibatasi usia. Kalian bisa mengakalinya dengan mengekspor file `cookies.txt` dari browser lalu memilihnya di tab Pengaturan.
+Aku bikin Tunevia di waktu luang, jadi kalau ada video YouTube yang gagal diputar atau ke-skip, sebagian besar penyebabnya karena video itu dibatasi usia (Age-Restricted) atau butuh login. Masuk lewat tab YouTube Saya, lalu Tunevia membuka video itu dengan akun kalian. Ini lebih lama dari biasanya dan butuh Node.js atau Deno di komputer kalian. Akun kalian juga harus diizinkan menonton videonya, jadi YouTube mungkin meminta kalian mengonfirmasi usia di situsnya dulu. Kalian juga bisa mengekspor file `cookies.txt` dari browser lalu memilihnya di tab Pengaturan.
 
 
 KONTAK DAN OPEN SOURCE

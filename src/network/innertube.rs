@@ -942,7 +942,28 @@ fn build_player_client_request(
     }
 }
 
+/// Returned for videos that YouTube only plays for a signed-in account.
+pub const ERR_NEEDS_ACCOUNT: &str = "This video needs a YouTube account. Sign in on the My YouTube tab, then play it again.";
+
+/// Age-restricted, private, and members-only videos. A check for bots is about the session instead.
+fn needs_account(val: &Value) -> bool {
+    let text = |key: &str| {
+        val.pointer(&format!("/playabilityStatus/{key}")).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase()
+    };
+    let reason = text("reason");
+    match text("status").as_str() {
+        "login_required" | "age_verification_required" | "age_check_required" => {
+            !reason.is_empty() && !reason.contains("bot")
+        }
+        "unplayable" => reason.contains("member"),
+        _ => false,
+    }
+}
+
 fn should_refresh_visitor_for_playability(val: &Value) -> bool {
+    if needs_account(val) {
+        return false;
+    }
     val.pointer("/playabilityStatus/status")
         .and_then(|v| v.as_str())
         .map(|s| {
@@ -1199,6 +1220,9 @@ pub fn resolve_audio_stream_fast_with_lang(
                     break;
                 }
             };
+            if needs_account(&val) {
+                return Err(ERR_NEEDS_ACCOUNT.to_string());
+            }
             if is_segmented_stream(&val) {
                 let Some(mut live) = parse_live_stream(&val) else {
                     last_err = "No playable live stream available".to_string();
@@ -1449,6 +1473,9 @@ pub fn resolve_video_stream_fast(video_id: &str) -> Result<FastVideoStream, Stri
                     break;
                 }
             };
+            if needs_account(&val) {
+                return Err(ERR_NEEDS_ACCOUNT.to_string());
+            }
             let found = parse_player_muxed_video_stream(&val)
                 .map(|video| FastVideoStream { video, audio: None })
                 .or_else(|| parse_player_split_video_stream(&val));
@@ -2558,6 +2585,19 @@ pub(super) fn collect_video_renderers(val: &Value, out: &mut Vec<TrackItem>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_restricted_videos_ask_for_an_account() {
+        let check = |status: &str, reason: &str| {
+            needs_account(&json!({ "playabilityStatus": { "status": status, "reason": reason } }))
+        };
+        assert!(check("LOGIN_REQUIRED", "Sign in to confirm your age"));
+        assert!(check("LOGIN_REQUIRED", "This video is private"));
+        assert!(check("UNPLAYABLE", "Join this channel to get access to members-only content"));
+        assert!(!check("LOGIN_REQUIRED", "Sign in to confirm you\u{2019}re not a bot"));
+        assert!(!check("UNPLAYABLE", "The uploader has not made this video available in your country"));
+        assert!(!check("OK", ""));
+    }
 
     #[test]
     fn live_broadcasts_use_their_manifest_instead_of_a_few_seconds() {

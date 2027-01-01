@@ -20,7 +20,7 @@ use crate::core::paths;
 use crate::core::settings::TrackItem;
 
 const ORIGIN: &str = "https://www.youtube.com";
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0";
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 const FALLBACK_CLIENT_VERSION: &str = "2.20261222.00.00";
 const SESSION_FILE: &str = "account.dat";
 const BROWSER_PROFILE_DIR: &str = "signin-browser";
@@ -472,6 +472,24 @@ fn call(endpoint: &str, payload: Value) -> Result<Value, String> {
     }
 }
 
+/// Checks that the sign-in still works and returns it as a yt-dlp option. It is meant for yt-dlp's
+/// standard input only, so the cookies are never written to disk or visible in the process list.
+pub fn yt_dlp_login() -> Result<String, String> {
+    call("account/account_menu", json!({}))?;
+    let session = current_session().ok_or(ERR_SIGNED_OUT)?;
+    Ok(yt_dlp_login_option(&session.cookies))
+}
+
+fn yt_dlp_login_option(cookies: &BTreeMap<String, String>) -> String {
+    let usable: BTreeMap<String, String> = cookies
+        .iter()
+        .filter(|(name, value)| !name.chars().chain(value.chars()).any(|c| c.is_control() || c == ';'))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let header = cookie_header(&usable).replace('\\', "\\\\").replace('"', "\\\"");
+    format!("--add-headers \"Cookie:{}\"\n", header)
+}
+
 /// Gets fresh cookies from the sign-in profile, so an expired session rarely needs a new sign-in.
 fn renew_session(expired: &Arc<Session>) -> Result<(), String> {
     static LAST_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -719,6 +737,15 @@ mod tests {
 
     fn cookies(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn yt_dlp_login_stays_one_quoted_option() {
+        let cookies = BTreeMap::from([
+            ("PREF".to_string(), "a\"b\\c".to_string()),
+            ("SID".to_string(), "x\n--exec calc".to_string()),
+        ]);
+        assert_eq!(yt_dlp_login_option(&cookies), "--add-headers \"Cookie:PREF=a\\\"b\\\\c\"\n");
     }
 
     #[test]
