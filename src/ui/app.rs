@@ -3242,15 +3242,17 @@ impl MainUi {
         };
         let line = tf(
             "Spatial: {} | EQ: {} | Bass: {}% | Vocal: {} | Mono: {} | Lossless: {} | Repeat: {} | Shuffle: {} | {}",
-            spatial_label,
-            if s.equalizer_enabled { &on_txt } else { &off_txt },
-            s.bass_boost,
-            if s.vocal_clarity_enabled { &on_txt } else { &off_txt },
-            if s.mono_audio { &on_txt } else { &off_txt },
-            if s.lossless_mode { &on_txt } else { &off_txt },
-            rep,
-            if s.shuffle_mode { &on_txt } else { &off_txt },
-            ab
+            &[
+                &spatial_label,
+                if s.equalizer_enabled { &on_txt } else { &off_txt },
+                &s.bass_boost,
+                if s.vocal_clarity_enabled { &on_txt } else { &off_txt },
+                if s.mono_audio { &on_txt } else { &off_txt },
+                if s.lossless_mode { &on_txt } else { &off_txt },
+                &rep,
+                if s.shuffle_mode { &on_txt } else { &off_txt },
+                &ab,
+            ],
         );
         set_text(self.pl_flags, &line);
     }

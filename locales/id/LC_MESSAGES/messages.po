@@ -3266,3 +3266,243 @@ msgstr "Mesin audio belum siap."
 
 msgid "Could not load New Releases. Try again."
 msgstr "Rilisan baru gagal dimuat. Coba lagi."
+
+msgid "&YouTube"
+msgstr "&YouTube"
+
+msgid "My YouTube"
+msgstr "YouTube Saya"
+
+msgid "YouTube Account"
+msgstr "Akun YouTube"
+
+msgid "Add what I play to my YouTube watch history"
+msgstr "Tambahkan yang saya putar ke histori tontonan YouTube saya"
+
+msgid "Bass Boost {}%"
+msgstr "Bass Boost {}%"
+
+msgid "Volume {}%"
+msgstr "Volume {}%"
+
+msgid "Spatial: {}"
+msgstr "Spatial: {}"
+
+msgid "Spatial: {} | EQ: {} | Bass: {}% | Vocal: {} | Mono: {} | Lossless: {} | Repeat: {} | Shuffle: {} | {}"
+msgstr "Spatial: {} | EQ: {} | Bass: {}% | Vokal: {} | Mono: {} | Lossless: {} | Ulangi: {} | Acak: {} | {}"
+
+msgid "Ctrl+1 .. Ctrl+9, Ctrl+0: Switch Tabs"
+msgstr "Ctrl+1 .. Ctrl+9, Ctrl+0: Pindah Tab"
+
+msgid "Ctrl+L: Like Current Video on YouTube"
+msgstr "Ctrl+L: Sukai Video Saat Ini di YouTube"
+
+msgid "Ctrl+Shift+W: Save Current Video to Watch Later"
+msgstr "Ctrl+Shift+W: Simpan Video Saat Ini ke Tonton Nanti"
+
+msgid "Like Current Video\tCtrl+L"
+msgstr "Sukai Video Saat Ini\tCtrl+L"
+
+msgid "Dislike Current Video"
+msgstr "Jangan Sukai Video Saat Ini"
+
+msgid "Save Current Video to Watch Later\tCtrl+Shift+W"
+msgstr "Simpan Video Saat Ini ke Tonton Nanti\tCtrl+Shift+W"
+
+msgid "Save Current Video to YouTube Playlist..."
+msgstr "Simpan Video Saat Ini ke Playlist YouTube..."
+
+msgid "Subscribe to Current Channel"
+msgstr "Subscribe ke Channel Saat Ini"
+
+msgid "Open My YouTube"
+msgstr "Buka YouTube Saya"
+
+msgid "YouTube: Open My YouTube"
+msgstr "YouTube: Buka YouTube Saya"
+
+msgid "YouTube: Like Current Video (Ctrl+L)"
+msgstr "YouTube: Sukai Video Saat Ini (Ctrl+L)"
+
+msgid "YouTube: Dislike Current Video"
+msgstr "YouTube: Jangan Sukai Video Saat Ini"
+
+msgid "YouTube: Save Current Video to Watch Later (Ctrl+Shift+W)"
+msgstr "YouTube: Simpan Video Saat Ini ke Tonton Nanti (Ctrl+Shift+W)"
+
+msgid "YouTube: Save Current Video to YouTube Playlist"
+msgstr "YouTube: Simpan Video Saat Ini ke Playlist YouTube"
+
+msgid "YouTube: Subscribe to Current Channel"
+msgstr "YouTube: Subscribe ke Channel Saat Ini"
+
+msgid "Liked {}"
+msgstr "{} disukai"
+
+msgid "Disliked {}"
+msgstr "{} tidak disukai"
+
+msgid "Rating removed from {}"
+msgstr "Penilaian untuk {} dihapus"
+
+msgid "Removed {}"
+msgstr "{} dihapus"
+
+msgid "Subscribed to {}"
+msgstr "Sudah subscribe ke {}"
+
+msgid "Unsubscribed from {}"
+msgstr "Berhenti subscribe dari {}"
+
+msgid "Loaded {} more"
+msgstr "{} item lagi dimuat"
+
+msgid "Loading your YouTube playlists..."
+msgstr "Memuat playlist YouTube kamu..."
+
+msgid "Nothing here yet."
+msgstr "Belum ada apa-apa di sini."
+
+msgid "Radio mode stopped"
+msgstr "Mode radio berhenti"
+
+msgid "Stop Radio"
+msgstr "Hentikan Radio"
+
+msgid "Save to YouTube Playlist"
+msgstr "Simpan ke Playlist YouTube"
+
+msgid "Show:"
+msgstr "Tampilkan:"
+
+msgid "Sign Out"
+msgstr "Keluar dari Akun"
+
+msgid "Signed out"
+msgstr "Sudah keluar dari akun"
+
+msgid "Sign in with Google"
+msgstr "Masuk dengan Google"
+
+msgid "Sign out of {}? Nothing changes on YouTube itself."
+msgstr "Keluar dari akun {}? Tidak ada yang berubah di YouTube-nya."
+
+msgid "Signed in as {}"
+msgstr "Masuk sebagai {}"
+
+msgid "Signing in..."
+msgstr "Sedang masuk..."
+
+msgid "Import cookies.txt..."
+msgstr "Impor cookies.txt..."
+
+msgid "The My YouTube tab is hidden. You can show it with Manage Tabs in Settings."
+msgstr "Tab YouTube Saya sedang disembunyikan. Kamu bisa menampilkannya lewat Kelola Tab di Pengaturan."
+
+msgid "The sign-in window is already open."
+msgstr "Jendela untuk masuk sudah terbuka."
+
+msgid "This only works for YouTube videos."
+msgstr "Ini hanya bisa untuk video YouTube."
+
+msgid "Watch Later"
+msgstr "Tonton Nanti"
+
+msgid "You have no YouTube playlists yet."
+msgstr "Kamu belum punya playlist YouTube."
+
+msgid "{}: {} items"
+msgstr "{}: {} item"
+
+msgid "Home"
+msgstr "Beranda"
+
+msgid "Subscriptions"
+msgstr "Subscription"
+
+msgid "Liked Videos"
+msgstr "Video yang Disukai"
+
+msgid "Watch History"
+msgstr "Histori Tontonan"
+
+msgid "Your Playlists"
+msgstr "Playlist Kamu"
+
+msgid "Subscribed Channels"
+msgstr "Channel yang Di-subscribe"
+
+msgid "Back"
+msgstr "Kembali"
+
+msgid "Refresh"
+msgstr "Muat Ulang"
+
+msgid "Like"
+msgstr "Suka"
+
+msgid "Dislike"
+msgstr "Tidak Suka"
+
+msgid "Remove Like or Dislike"
+msgstr "Hapus Suka atau Tidak Suka"
+
+msgid "Save to Watch Later"
+msgstr "Simpan ke Tonton Nanti"
+
+msgid "Save to YouTube Playlist..."
+msgstr "Simpan ke Playlist YouTube..."
+
+msgid "Subscribe to Channel"
+msgstr "Subscribe ke Channel"
+
+msgid "Unsubscribe from Channel"
+msgstr "Berhenti Subscribe dari Channel"
+
+msgid "Remove from This List"
+msgstr "Hapus dari Daftar Ini"
+
+msgid "Sign in to see your recommendations, subscriptions, playlists, and watch history."
+msgstr "Masuk untuk melihat rekomendasi, subscription, playlist, dan histori tontonan kamu."
+
+msgid "Your browser opens for sign-in. Sign in with Google there. The window closes by itself when you are done."
+msgstr "Browser terbuka untuk masuk. Masuk dengan akun Google di sana. Jendelanya menutup sendiri kalau sudah selesai."
+
+msgid "Sign in to your YouTube account first. You can do that in the My YouTube tab."
+msgstr "Masuk ke akun YouTube dulu. Kamu bisa melakukannya di tab YouTube Saya."
+
+msgid "Sign in to your YouTube account first."
+msgstr "Masuk ke akun YouTube dulu."
+
+msgid "Your YouTube sign-in has expired. Please sign in again."
+msgstr "Sesi YouTube kamu sudah berakhir. Silakan masuk lagi."
+
+msgid "Windows could not encrypt the YouTube session."
+msgstr "Windows gagal mengenkripsi sesi YouTube."
+
+msgid "These cookies do not contain a signed-in YouTube session."
+msgstr "Cookies ini tidak berisi sesi YouTube yang sudah masuk."
+
+msgid "YouTube did not accept this sign-in. Please try again."
+msgstr "YouTube tidak menerima login ini. Silakan coba lagi."
+
+msgid "YouTube could not change this playlist."
+msgstr "YouTube tidak bisa mengubah playlist ini."
+
+msgid "Microsoft Edge, Google Chrome, or Brave is needed to sign in. You can also import a cookies.txt file."
+msgstr "Untuk masuk dibutuhkan Microsoft Edge, Google Chrome, atau Brave. Kamu juga bisa mengimpor file cookies.txt."
+
+msgid "The sign-in window closed before sign-in was finished."
+msgstr "Jendela login tertutup sebelum proses masuk selesai."
+
+msgid "Tunevia could not read the sign-in from the browser. Close the sign-in window and try again."
+msgstr "Tunevia gagal membaca login dari browser. Tutup jendela login-nya, lalu coba lagi."
+
+msgid "YouTube returned no videos for this mix."
+msgstr "YouTube tidak memberi video untuk mix ini."
+
+msgid "No channel was found for this video."
+msgstr "Channel untuk video ini tidak ditemukan."
+
+msgid "Sign in to see your recommendations, subscriptions, playlists, and history."
+msgstr "Masuk untuk melihat rekomendasi, subscription, playlist, dan histori kamu."
