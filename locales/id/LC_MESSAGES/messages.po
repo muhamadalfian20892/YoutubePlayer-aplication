@@ -3465,8 +3465,8 @@ msgstr "Hapus dari Daftar Ini"
 msgid "Sign in to see your recommendations, subscriptions, playlists, and watch history."
 msgstr "Masuk untuk melihat rekomendasi, subscription, playlist, dan histori tontonan kamu."
 
-msgid "Your browser opens for sign-in. Sign in with Google there. The window closes by itself when you are done."
-msgstr "Browser terbuka untuk masuk. Masuk dengan akun Google di sana. Jendelanya menutup sendiri kalau sudah selesai."
+msgid "Your browser opens for sign-in. Sign in with Google there. The window closes by itself when you are done. If it stays open, close it."
+msgstr "Browser terbuka untuk masuk. Masuk dengan akun Google di sana. Jendelanya menutup sendiri kalau sudah selesai. Kalau masih terbuka, tutup saja."
 
 msgid "Sign in to your YouTube account first. You can do that in the My YouTube tab."
 msgstr "Masuk ke akun YouTube dulu. Kamu bisa melakukannya di tab YouTube Saya."
@@ -3509,3 +3509,6 @@ msgstr "Masuk untuk melihat rekomendasi, subscription, playlist, dan histori kam
 
 msgid "Live"
 msgstr "Langsung"
+
+msgid "YouTube does not allow this with your account."
+msgstr "YouTube tidak mengizinkan ini untuk akun kamu."

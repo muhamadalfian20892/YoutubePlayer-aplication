@@ -420,7 +420,7 @@ impl MainUi {
             IDC_ACC_SIGN_IN if self.acc.signed_in() => self.sign_out_of_youtube(),
             IDC_ACC_SIGN_IN => {
                 self.start_sign_in(
-                    "Your browser opens for sign-in. Sign in with Google there. The window closes by itself when you are done.",
+                    "Your browser opens for sign-in. Sign in with Google there. The window closes by itself when you are done. If it stays open, close it.",
                     account::sign_in_with_browser,
                 );
             }

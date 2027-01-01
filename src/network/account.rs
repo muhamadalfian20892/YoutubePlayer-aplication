@@ -378,6 +378,9 @@ fn sign_in_with_cookies(cookies: BTreeMap<String, String>) -> Result<String, Str
     if let Ok(menu) = post(&session, "account/account_menu", json!({})) {
         session.name = parse_account_name(&menu).unwrap_or_default();
     }
+    if session.name.is_empty() {
+        session.name = "YouTube".to_string();
+    }
     let name = session.name.clone();
     store_session(session)?;
     Ok(name)
@@ -435,8 +438,12 @@ fn post(session: &Session, endpoint: &str, mut payload: Value) -> Result<Value, 
         .map_err(|e| format!("Could not reach YouTube: {}", e.without_url()))?;
     let status = resp.status();
     remember_renewed_cookies(session, &response_cookies(&resp));
-    if status.as_u16() == 401 || status.as_u16() == 403 {
+    if status.as_u16() == 401 {
         return Err(ERR_SIGNED_OUT.to_string());
+    }
+    // The sign-in itself is fine here, for example when a playlist belongs to someone else.
+    if status.as_u16() == 403 {
+        return Err("YouTube does not allow this with your account.".to_string());
     }
     if !status.is_success() {
         return Err(format!("YouTube returned an error ({}).", status.as_u16()));
