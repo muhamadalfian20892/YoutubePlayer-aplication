@@ -1,7 +1,7 @@
 T U N E V I A
 =============
 
-Version: 2.0.4
+Version: 2.1.0
 Author: Muhammad Alfian (Technokers Lab)
 
 
@@ -31,11 +31,11 @@ Finally, if you want to keep Tunevia completely portable on a USB drive or insid
 
 THE MAIN INTERFACE
 ------------------
-When you open Tunevia, you see a classic, clean Windows interface with 9 tabs across the top. You can click any tab with the mouse, or hold Control and press 1 through 9 (`Ctrl + 1` to `Ctrl + 9`) to jump straight to that tab.
+When you open Tunevia, you see a classic, clean Windows interface with 10 tabs across the top. You can click any tab with the mouse, or hold Control and press 1 through 9 (`Ctrl + 1` to `Ctrl + 9`) to jump straight to that tab. Control and 0 (`Ctrl + 0`) opens the tenth.
 
 On your very first launch, Tunevia opens an Onboarding dialog so you can pick a preset (such as Recommended Settings, Music Player, Music + Discovery, or Power User) and choose whether you want UI sound effects turned on. You can change any of those choices later in Settings.
 
-Let's walk through all 9 tabs and what you can do in each one.
+Let's walk through all 10 tabs and what you can do in each one.
 
 
 TAB 1: YOUTUBE SEARCH (Ctrl + 1)
@@ -137,6 +137,21 @@ TAB 9: HELP (Ctrl + 9)
 A built-in viewer for the user guide and keyboard shortcuts, alongside menu actions for opening the full Readme, reading the Changelog, checking for app updates with the built-in Update installer, and viewing About info.
 
 
+TAB 10: MY YOUTUBE (Ctrl + 0)
+-----------------------------
+Sign in with your Google account to use YouTube the way you're used to. Press Sign in with Google and Google's sign-in page opens in the Edge, Chrome, or Brave that's already on your computer. The window closes by itself when you're done. Tunevia never sees your password, and the sign-in is stored encrypted for your Windows user only. You can also press Import cookies.txt and pick a file you exported from your browser.
+
+- Show: Choose Home, Subscriptions, Watch Later, Liked Videos, Watch History, Your Playlists, or Subscribed Channels.
+- Enter plays a video, or opens a playlist or channel. Backspace or the Back button takes you back to the previous list.
+- Play All plays the first video and adds the rest to the Up-Next Queue. Load More adds the next page.
+- Delete removes the selected video from Watch Later, Liked Videos, or the playlist you have open.
+- The context menu of every track list has a My YouTube submenu for likes, Watch Later, YouTube playlists, and subscriptions.
+- Ctrl + L likes the video that's playing, and Ctrl + Shift + W saves it to Watch Later.
+- What you play is added to your YouTube watch history. Uncheck the box at the bottom of the tab if you don't want that.
+
+Google can end a sign-in at any time. If that happens, Tunevia tells you to sign in again.
+
+
 THE DOWNLOADER WINDOW (Ctrl + D)
 --------------------------------
 Open the Downloader from `Ctrl + D`, the YouTube Search tab, any track's context menu ("Download with Downloader"), the menu bar, or the Command Palette.
@@ -174,7 +189,7 @@ While a video is playing, you can open the Video Comments window to read comment
 
 A NOTE ON BUGS AND AGE-RESTRICTED VIDEOS
 ----------------------------------------
-I build Tunevia in my spare time, so if a YouTube video fails to play or skips, most of the time it is because the video is Age-Restricted or requires signing in. Because Tunevia does not have a YouTube login screen, YouTube blocks anonymous access to those videos. You can work around this by exporting a `cookies.txt` file from your browser and selecting it in Settings.
+I build Tunevia in my spare time, so if a YouTube video fails to play or skips, most of the time it is because the video is Age-Restricted or requires signing in. Signing in on the My YouTube tab does not unlock age-restricted videos yet. You can work around this by exporting a `cookies.txt` file from your browser and selecting it in Settings.
 
 
 CONTACT AND OPEN SOURCE
