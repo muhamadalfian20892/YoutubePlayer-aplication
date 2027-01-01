@@ -1557,9 +1557,6 @@ msgstr "Daftar Penanda..."
 msgid "Built-in presets cannot be deleted."
 msgstr "Preset bawaan tidak dapat dihapus."
 
-msgid "By"
-msgstr "Oleh"
-
 msgid "Cancel Download"
 msgstr "Batalkan Unduhan"
 
@@ -3629,3 +3626,9 @@ msgstr "{} (dub)"
 
 msgid "{} (automatic dub)"
 msgstr "{} (dub otomatis)"
+
+msgid "Tunevia is free and open source under the GNU General Public License, version 3 or later. It comes without any warranty. The license and credits are in the folder where Tunevia is installed."
+msgstr "Tunevia gratis dan open source dengan lisensi GNU General Public License versi 3 atau yang lebih baru, tanpa jaminan apa pun. Lisensi dan kreditnya ada di folder tempat Tunevia dipasang."
+
+msgid "Tunevia is an independent project. It isn't made, sponsored, or endorsed by YouTube or Google."
+msgstr "Tunevia adalah proyek independen. Aplikasi ini tidak dibuat, disponsori, atau didukung oleh YouTube maupun Google."

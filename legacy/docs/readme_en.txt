@@ -2,12 +2,12 @@ T U N E V I A
 =============
 
 Version: 1.7.5
-Author: Muhammad Alfian (Technokers Lab)
+Author: Muhamad Alfian
 
 
 HELLO AND WELCOME
 -----------------
-Hey there. I'm Muhammad Alfian, the guy who spends way too much time coding this project. Thank you for downloading Tunevia. I want to take some time to properly explain what this program is, why I built it, and how everything inside it actually works. 
+Hey there. I'm Muhamad Alfian, the guy who spends way too much time coding this project. Thank you for downloading Tunevia. I want to take some time to properly explain what this program is, why I built it, and how everything inside it actually works. 
 
 I am totally blind, and I rely on a screen reader called NVDA to use my computer every single day. I started making Tunevia because I was getting really annoyed with using regular web browsers to listen to YouTube. Browsers eat up so much RAM, the tabs get lost when you have fifty things open, and honestly, the web interfaces are a total nightmare for screen reader users when you just want to listen to music in the background while you work.
 
@@ -194,4 +194,4 @@ Or you can find me on GitHub at: muhamadalfian20892
 
 Thank you so much for giving Tunevia a try. I hope you enjoy listening to your music with it as much as I enjoyed building it. 
 
-- Muhammad Alfian (Technokers Lab)
+- Muhamad Alfian

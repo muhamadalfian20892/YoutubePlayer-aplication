@@ -1,0 +1,34 @@
+name: Bug report
+description: Something doesn't work (Ada yang tidak berfungsi)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        You can write in English or Indonesian. Kalian boleh menulis dalam Bahasa Indonesia.
+        Never post your cookies.txt or passwords. Jangan pernah mengirim cookies.txt atau kata sandi.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? (Apa yang terjadi?)
+      description: Tell me what you did, what happened, and what you expected.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Tunevia version (Versi Tunevia)
+      description: You can find it in Help, About Tunevia.
+      placeholder: 2.1.0
+    validations:
+      required: true
+  - type: input
+    id: video
+    attributes:
+      label: Video link and time (Link video dan menitnya)
+      description: Only if it happens with a certain video.
+  - type: input
+    id: system
+    attributes:
+      label: Windows and screen reader version (Versi Windows dan pembaca layar)
+      placeholder: Windows 11, NVDA 2026.3

@@ -3,10 +3,10 @@
   <assemblyIdentity
       version="2.0.0.0"
       processorArchitecture="*"
-      name="TechnokersLab.Tunevia"
+      name="Tunevia"
       type="win32"
   />
-  <description>Tunevia Accessible YouTube and Local Audio Player</description>
+  <description>Tunevia Accessible YouTube Player</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity

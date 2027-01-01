@@ -2,12 +2,12 @@ T U N E V I A
 =============
 
 Versi: 1.7.5
-Penulis: Muhammad Alfian (Technokers Lab)
+Penulis: Muhamad Alfian
 
 
 HALO DAN SELAMAT DATANG
 -----------------------
-Hai semuanya. Aku Muhammad Alfian, orang yang ngabisin terlalu banyak waktu luang buat ngoding proyek ini. Makasih banget udah download Tunevia. Aku pengen luangin waktu buat bener-bener ngejelasin program ini tuh apa, kenapa aku repot-repot bikin, dan gimana cara kerja semua hal di dalemnya.
+Hai semuanya. Aku Muhamad Alfian, orang yang ngabisin terlalu banyak waktu luang buat ngoding proyek ini. Makasih banget udah download Tunevia. Aku pengen luangin waktu buat bener-bener ngejelasin program ini tuh apa, kenapa aku repot-repot bikin, dan gimana cara kerja semua hal di dalemnya.
 
 Aku ini tunanetra, dan aku bergantung banget sama pembaca layar (screen reader) yang namanya NVDA buat pake komputer tiap hari. Awalnya aku bikin Tunevia karena aku mulai ngerasa sebel banget pake web browser biasa cuma buat dengerin YouTube. Browser tuh makan RAM gede banget, tab-nya suka ilang kalau kita buka banyak halaman sekaligus, dan jujur aja, tampilan web itu ibarat mimpi buruk buat pengguna pembaca layar kalau kita cuma pengen dengerin musik di latar belakang sambil kerja.
 
@@ -194,4 +194,4 @@ Atau kalian bisa nemuin aku di GitHub di: muhamadalfian20892
 
 Makasih banyak udah mau nyobain Tunevia. Aku harap kalian bisa nikmatin dengerin musik pake aplikasi ini sama kayak aku nikmatin proses bikinnya.
 
-- Muhammad Alfian (Technokers Lab)
+- Muhamad Alfian

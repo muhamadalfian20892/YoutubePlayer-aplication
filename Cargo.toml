@@ -2,9 +2,8 @@
 name = "tunevia"
 version = "2.1.0"
 edition = "2021"
-authors = ["Technokers Lab"]
-description = "Accessible YouTube and local audio player for keyboard-first navigation and NVDA users on Windows."
-license = "MIT"
+description = "Accessible YouTube player for keyboard-first navigation and NVDA users on Windows."
+license = "GPL-3.0-or-later"
 build = "build.rs"
 
 [[bin]]

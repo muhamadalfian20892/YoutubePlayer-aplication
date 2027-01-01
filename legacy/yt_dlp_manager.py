@@ -122,7 +122,7 @@ def _perform_download_and_install(progress_callback=None):
 
     app_data_path = get_app_data_path()
     api_url = 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'
-    headers = {'User-Agent': 'Tunevia/1.0 (https://github.com/Technokers/Tunevia)'}
+    headers = {'User-Agent': 'Tunevia/1.0 (https://github.com/muhamadalfian20892/YoutubePlayer-aplication)'}
     zip_path = os.path.join(app_data_path, 'yt-dlp-latest.zip')
     temp_extract_path = os.path.join(app_data_path, 'yt-dlp-temp')
     progress_dialog = None

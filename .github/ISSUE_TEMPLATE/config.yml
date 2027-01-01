@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: User guide
+    url: https://github.com/muhamadalfian20892/YoutubePlayer-aplication/blob/main/docs/readme_en.txt
+    about: Explains every part of Tunevia.
+  - name: Panduan Bahasa Indonesia
+    url: https://github.com/muhamadalfian20892/YoutubePlayer-aplication/blob/main/docs/readme_id.txt
+    about: Menjelaskan semua bagian Tunevia.

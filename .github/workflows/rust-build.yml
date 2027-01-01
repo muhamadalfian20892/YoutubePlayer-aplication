@@ -52,6 +52,10 @@ jobs:
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "artifact/Tunevia.exe.sha256"), "$hash  Tunevia.exe`n", $utf8NoBom)
 
+      - name: Collect component licenses
+        shell: pwsh
+        run: ./licenses/collect.ps1 -Output artifact/components.txt
+
       - name: Upload Tunevia.exe artifact
         uses: actions/upload-artifact@v4
         with:
@@ -59,4 +63,5 @@ jobs:
           path: |
             artifact/Tunevia.exe
             artifact/Tunevia.exe.sha256
+            artifact/components.txt
           retention-days: 30

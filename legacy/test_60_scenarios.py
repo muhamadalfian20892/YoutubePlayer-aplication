@@ -99,7 +99,7 @@ class Tunevia60ScenariosTest(unittest.TestCase):
         """Scenario 9: Application metadata (name, version, author) are defined correctly."""
         self.assertEqual(constants.APP_NAME, "Tunevia")
         self.assertEqual(constants.APP_VERSION, "1.7.5")
-        self.assertEqual(constants.APP_AUTHOR, "Technokers Lab")
+        self.assertEqual(constants.APP_AUTHOR, "Muhamad Alfian")
 
     def test_10_sound_events_mapping(self):
         """Scenario 10: Every registered sound event has a description and non-empty file name."""

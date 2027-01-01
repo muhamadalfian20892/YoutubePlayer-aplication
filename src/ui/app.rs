@@ -549,7 +549,7 @@ pub fn run_app() -> Result<(), String> {
     ensure_tab_panel_class();
     ensure_video_window_class();
 
-    let title = format!("{} v{} - {}", APP_NAME, APP_VERSION, APP_AUTHOR);
+    let title = format!("{} v{}", APP_NAME, APP_VERSION);
     let title_w = wide(&title);
     let (w, h) = (settings.window_size[0].max(780), settings.window_size[1].max(560));
     let (x, y) = clamp_window_position(settings.window_position);
@@ -1761,7 +1761,7 @@ fn build_ui(
                 set_page_first_ctrl.push(set_dl_dir);
             }
             "help" => {
-                create_control("STATIC", &format!("{} v{} ({})", APP_NAME, APP_VERSION, APP_AUTHOR), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 520, 22, p, 0, font);
+                create_control("STATIC", &format!("{} v{}", APP_NAME, APP_VERSION), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 8, 520, 22, p, 0, font);
                 create_control("BUTTON", &t("User Guide (Readme)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 36, 155, 30, p, IDC_HELP_README, font);
                 create_control("BUTTON", &t("Changelog"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 171, 36, 105, 30, p, IDC_HELP_CHANGELOG, font);
                 create_control("BUTTON", &t("Keyboard Shortcuts"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 284, 36, 150, 30, p, IDC_HELP_SHORTCUTS, font);
@@ -2261,10 +2261,10 @@ impl MainUi {
                     PlayerState::Paused => {
                         format!("{} - [Paused] {}", APP_NAME, track.title)
                     }
-                    _ => format!("{} v{} - {}", APP_NAME, APP_VERSION, APP_AUTHOR),
+                    _ => format!("{} v{}", APP_NAME, APP_VERSION),
                 }
             } else {
-                format!("{} v{} - {}", APP_NAME, APP_VERSION, APP_AUTHOR)
+                format!("{} v{}", APP_NAME, APP_VERSION)
             }
         };
         let changed = {
@@ -5143,12 +5143,12 @@ impl MainUi {
                     self.hwnd,
                     &t("About Tunevia"),
                     &format!(
-                        "{} v{}\n{} {}\n\n{}",
+                        "{} v{}\n\n{}\n\n{}\n\n{}",
                         APP_NAME,
                         APP_VERSION,
-                        t("By"),
-                        APP_AUTHOR,
-                        t("Accessible YouTube audio player built for keyboard-first navigation and NVDA screen reader users.")
+                        t("Accessible YouTube audio player built for keyboard-first navigation and NVDA screen reader users."),
+                        t("Tunevia is free and open source under the GNU General Public License, version 3 or later. It comes without any warranty. The license and credits are in the folder where Tunevia is installed."),
+                        t("Tunevia is an independent project. It isn't made, sponsored, or endorsed by YouTube or Google.")
                     ),
                 );
             }

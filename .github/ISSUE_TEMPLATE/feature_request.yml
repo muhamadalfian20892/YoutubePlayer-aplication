@@ -1,0 +1,11 @@
+name: Idea
+description: Suggest something new (Usulkan sesuatu yang baru)
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to do? (Apa yang mau kalian lakukan?)
+      description: You can write in English or Indonesian. Tell me why it would help you, too.
+    validations:
+      required: true

@@ -2,12 +2,12 @@ T U N E V I A
 =============
 
 Versi: 2.1.0
-Penulis: Muhammad Alfian (Technokers Lab)
+Penulis: Muhamad Alfian
 
 
 HALO DAN SELAMAT DATANG
 -----------------------
-Hai semuanya. Aku Muhammad Alfian, orang yang ngabisin terlalu banyak waktu luang buat ngoding proyek ini. Makasih banget udah download Tunevia. Aku pengen luangin waktu buat bener-bener ngejelasin program ini tuh apa, kenapa aku bikin, dan gimana cara kerja semua fitur di dalemnya.
+Hai semuanya. Aku Muhamad Alfian, orang yang ngabisin terlalu banyak waktu luang buat ngoding proyek ini. Makasih banget udah download Tunevia. Aku pengen luangin waktu buat bener-bener ngejelasin program ini tuh apa, kenapa aku bikin, dan gimana cara kerja semua fitur di dalemnya.
 
 Aku ini tunanetra, dan tiap hari aku bergantung banget sama pembaca layar (screen reader) NVDA buat pake komputer. Awalnya aku bikin Tunevia karena sebel banget pake web browser biasa cuma buat dengerin YouTube. Browser makan RAM gede banget, tab-nya gampang ilang kalau buka banyak halaman sekaligus, dan tampilan web itu bikin pusing pengguna pembaca layar kalau kita cuma pengen dengerin musik di latar belakang sambil kerja.
 
@@ -207,6 +207,22 @@ CATATAN SOAL BUG DAN VIDEO BATASAN USIA
 Aku bikin Tunevia di waktu luang, jadi kalau ada video YouTube yang gagal diputar atau ke-skip, sebagian besar penyebabnya karena video itu dibatasi usia (Age-Restricted) atau butuh login. Masuk lewat tab YouTube Saya, lalu Tunevia membuka video itu dengan akun kalian. Ini sedikit lebih lama dari biasanya, terutama yang pertama kali. Tidak ada yang perlu dipasang, karena Tunevia memakai Edge, Chrome, atau Brave yang sudah ada di komputer kalian di latar belakang. Akun kalian juga harus diizinkan menonton videonya, jadi YouTube mungkin meminta kalian mengonfirmasi usia di situsnya dulu. Kalian juga bisa mengekspor file `cookies.txt` dari browser lalu memilihnya di tab Pengaturan.
 
 
+LISENSI, PRIVASI, DAN DISCLAIMER
+--------------------------------
+Tunevia gratis dan open source dengan lisensi GNU General Public License versi 3 atau yang lebih baru. Kalian boleh memakai, membagikan, dan mengubahnya. Kalau kalian membagikan versi yang sudah diubah, kode sumbernya juga harus tetap terbuka. Isi lengkap lisensinya ada di LICENSE.txt di sebelah Tunevia.exe, dan folder 'licenses' berisi daftar proyek lain yang ikut dibagikan bersama Tunevia.
+
+Tunevia adalah proyek independen. Aplikasi ini tidak dibuat, disponsori, atau didukung oleh YouTube maupun Google. YouTube dan YouTube Music adalah merek dagang Google LLC.
+
+Video dan musiknya milik orang yang membuatnya. Tunevia tidak menyimpan satu pun di server sendiri. Tolong hanya unduh yang memang boleh kalian simpan, misalnya video kalian sendiri atau yang pemiliknya memberi izin, dan ikuti Persyaratan Layanan YouTube serta hukum di tempat kalian. Tunevia diberikan tanpa jaminan apa pun, jadi risiko pemakaiannya kalian tanggung sendiri.
+
+Tunevia tidak punya server sendiri, tidak ada iklan, dan tidak melacak kalian. Pengaturan, riwayat, dan login kalian tetap di komputer kalian. Tunevia terhubung ke YouTube dan Google untuk memutar video, ke GitHub untuk pembaruan dan alat unduhan, ke SponsorBlock untuk mencari bagian sponsor, dan ke LRCLIB saat kalian mencari lirik. SponsorBlock dan pengecekan pembaruan otomatis bisa dimatikan di Pengaturan.
+
+
+TERIMA KASIH
+------------
+Tunevia tidak akan ada tanpa VLC dari VideoLAN, FFmpeg, yt-dlp, NVDA dari NV Access, SponsorBlock dan semua orang yang menandai bagian videonya, serta LRCLIB. Makasih banyak buat mereka semua, dan buat semua yang sudah mencoba Tunevia dan mengirim laporan bug.
+
+
 KONTAK DAN OPEN SOURCE
 ----------------------
 Tunevia sepenuhnya open source. Aku bikin aplikasi ini supaya dengerin YouTube jadi cepat, ringan, dan benar-benar nyaman buat semua orang, terutama temen-temen tunanetra dan low-vision yang mengandalkan NVDA serta keyboard. Kalau kalian bisa ngoding dan pengen ngulik cara kerja mesin audio, streaming YouTube, atau integrasi NVDA-nya, semua kodenya terbuka buat dilihat, diubah, dan dikembangkan bareng.
@@ -218,4 +234,4 @@ GitHub: muhamadalfian20892
 
 Makasih banyak udah nyobain Tunevia. Semoga kalian betah dengerin musik pakai aplikasi ini sama kayak aku menikmati proses bikinnya.
 
-- Muhammad Alfian (Technokers Lab)
+- Muhamad Alfian

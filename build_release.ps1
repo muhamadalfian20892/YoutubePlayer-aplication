@@ -166,6 +166,8 @@ $idMoPath = Join-Path $localesDir "id\LC_MESSAGES\messages.mo"
 $soundDir = Join-Path $RustRoot "sound"
 $docsDir = Join-Path $RustRoot "docs"
 $changelogDir = Join-Path $RustRoot "changelog"
+$licensesDir = Join-Path $RustRoot "licenses"
+$licensePath = Join-Path $RustRoot "LICENSE"
 
 $missing = New-Object System.Collections.Generic.List[string]
 if ($null -eq $resolvedExe) {
@@ -213,6 +215,10 @@ foreach ($dirCheck in @(
     }
 }
 
+foreach ($required in @($licensePath, (Join-Path $licensesDir "components.txt"))) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { $missing.Add($required) }
+}
+
 if (-not $SkipInstaller -and -not (Test-Path -LiteralPath $IssPath -PathType Leaf)) {
     $missing.Add("installer\Tunevia.iss")
 }
@@ -250,6 +256,12 @@ Copy-Item -LiteralPath $resolvedExe -Destination (Join-Path $StageAppDir "Tunevi
 foreach ($libFile in $requiredLibFiles) {
     Copy-Item -LiteralPath (Join-Path $libsDir $libFile) -Destination (Join-Path $stageLibsDir $libFile) -Force
 }
+
+# The licenses have to come with every copy
+Copy-Item -LiteralPath $licensePath -Destination (Join-Path $StageAppDir "LICENSE.txt") -Force
+$stageLicensesDir = Join-Path $StageAppDir "licenses"
+New-Item -ItemType Directory -Path $stageLicensesDir -Force | Out-Null
+Copy-Item -Path (Join-Path $licensesDir "*.txt") -Destination $stageLicensesDir -Force
 
 # Copy VLC plugins recursively (excluding any stray .log files)
 $pluginsBaseLen = (Resolve-Path -LiteralPath $pluginsDir).Path.TrimEnd('\', '/').Length + 1

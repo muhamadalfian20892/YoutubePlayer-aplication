@@ -2,12 +2,12 @@ T U N E V I A
 =============
 
 Version: 2.1.0
-Author: Muhammad Alfian (Technokers Lab)
+Author: Muhamad Alfian
 
 
 HELLO AND WELCOME
 -----------------
-Hey there. I'm Muhammad Alfian, the guy who spends way too much time coding this project. Thank you for downloading Tunevia. I want to take some time to properly explain what this program is, why I built it, and how everything inside it actually works.
+Hey there. I'm Muhamad Alfian, the guy who spends way too much time coding this project. Thank you for downloading Tunevia. I want to take some time to properly explain what this program is, why I built it, and how everything inside it actually works.
 
 I am totally blind, and I rely on a screen reader called NVDA to use my computer every single day. I started making Tunevia because I was getting really annoyed with using regular web browsers to listen to YouTube. Browsers eat up so much RAM, the tabs get lost when you have fifty things open, and the web interfaces are a nightmare for screen reader users when you just want to listen to music in the background while you work.
 
@@ -207,6 +207,22 @@ A NOTE ON BUGS AND AGE-RESTRICTED VIDEOS
 I build Tunevia in my spare time, so if a YouTube video fails to play or skips, most of the time it is because the video is Age-Restricted or requires signing in. Sign in on the My YouTube tab and Tunevia will open those videos with your account. This takes a little longer than usual, especially the first time. There's nothing extra to install, because Tunevia uses the Edge, Chrome, or Brave that's already on your computer in the background. Your account also has to be allowed to watch the video, so YouTube may ask you to confirm your age on its website first. You can also export a `cookies.txt` file from your browser and select it in Settings.
 
 
+LICENSE, PRIVACY, AND DISCLAIMER
+--------------------------------
+Tunevia is free, and it's open source under the GNU General Public License, version 3 or later. You can use it, share it, and change it. If you share a changed version, its source code has to stay open too. The full license is in LICENSE.txt next to Tunevia.exe, and the 'licenses' folder lists the other projects that come with Tunevia.
+
+Tunevia is an independent project. It isn't made, sponsored, or endorsed by YouTube or Google. YouTube and YouTube Music are trademarks of Google LLC.
+
+The videos and music belong to the people who made them. Tunevia doesn't host any of it. Please only download what you're allowed to keep, such as your own videos or ones whose owner gives permission, and follow YouTube's Terms of Service and the laws where you live. Tunevia comes without any warranty, so you use it at your own risk.
+
+Tunevia has no server of its own, no ads, and no tracking. Your settings, history, and sign-in stay on your computer. It connects to YouTube and Google to play videos, to GitHub for updates and the download tool, to SponsorBlock to find sponsor segments, and to LRCLIB when you look up lyrics. You can turn SponsorBlock and the automatic update check off in Settings.
+
+
+THANK YOU
+---------
+Tunevia wouldn't exist without VLC from VideoLAN, FFmpeg, yt-dlp, NVDA from NV Access, SponsorBlock and everyone who marks segments there, and LRCLIB. Huge thanks to all of them, and to everyone who tests Tunevia and sends bug reports.
+
+
 CONTACT AND OPEN SOURCE
 -----------------------
 Tunevia is completely open source. I built it to make listening to YouTube fast, light, and genuinely usable for everyone, especially blind and low-vision users who rely on NVDA and the keyboard. If you know how to code and want to look at how the audio engine, YouTube streaming, or NVDA integration works, the source code is all yours to read, modify, and improve.
@@ -218,4 +234,4 @@ GitHub: muhamadalfian20892
 
 Thank you for giving Tunevia a try. I hope you enjoy listening with it as much as I enjoyed building it.
 
-- Muhammad Alfian (Technokers Lab)
+- Muhamad Alfian

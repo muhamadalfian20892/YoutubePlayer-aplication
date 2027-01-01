@@ -25,7 +25,6 @@ AppId={{8E9A3F42-5C1D-4B7A-9F2E-6A1B4C8D0E2F}
 AppName=Tunevia
 AppVersion={#AppVersion}
 AppVerName=Tunevia {#AppVersion}
-AppPublisher=Technokers Lab
 AppPublisherURL=https://github.com/muhamadalfian20892/YoutubePlayer-aplication
 AppSupportURL=https://github.com/muhamadalfian20892/YoutubePlayer-aplication/issues
 AppUpdatesURL=https://github.com/muhamadalfian20892/YoutubePlayer-aplication/releases

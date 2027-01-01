@@ -4,7 +4,7 @@ import wx
 
 # --- Application Details ---
 APP_NAME = "Tunevia"
-APP_AUTHOR = "Technokers Lab"
+APP_AUTHOR = "Muhamad Alfian"
 APP_VERSION = "1.7.5"
 
 # --- App Update Endpoints (internal only; never expose to user UI) ---

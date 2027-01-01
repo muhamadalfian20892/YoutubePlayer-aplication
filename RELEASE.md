@@ -43,8 +43,9 @@ Make sure the following items are present on the Windows build machine before pa
 2. Runtime libraries in `libs\`: `libvlc.dll`, `libvlccore.dll`, `nvdaControllerClient64.dll`, `ffmpeg.exe`, and `libs\plugins\`.
 3. Compiled translation catalog at `locales\id\LC_MESSAGES\messages.mo`.
 4. Application assets in `sound\`, `docs\`, and `changelog\`.
-5. Inno Setup 6 installed at `C:\Program Files (x86)\Inno Setup 6\ISCC.exe` (or `iscc` available on `PATH`).
-6. GitHub CLI (`gh`) authenticated with release permissions for publishing.
+5. `LICENSE` and `licenses\`. Copy `components.txt` from the same CI artifact as `Tunevia.exe` into `licenses\`, so that it matches the build. If you update VLC or FFmpeg, change the versions and source links in `licenses\README.txt`.
+6. Inno Setup 6 installed at `C:\Program Files (x86)\Inno Setup 6\ISCC.exe` (or `iscc` available on `PATH`).
+7. GitHub CLI (`gh`) authenticated with release permissions for publishing.
 
 ## Building release artifacts
 

@@ -41,6 +41,8 @@ This guide explains how the Tunevia native Windows codebase in the repository ro
 ### Packaging, Assets, Localization, and Archive
 - `installer/Tunevia.iss`: Inno Setup 6.2.2+ installer script (`#if VER >= 0x06030000` switches `x64compatible` vs `x64`, `PrivilegesRequired=lowest` + `dialog`, `lzma2/ultra64`, `[InstallDelete]` removes legacy `{app}\_internal`).
 - `build_release.ps1`: Windows PowerShell 5.1 release packager generating `dist/Tunevia-v<ver>-Windows.zip`, `dist/Tunevia-v<ver>-Setup.exe`, and BOM-free `.sha256` files.
+- `LICENSE`, `licenses/`: The license of Tunevia, credits, and the licenses of everything that ships with it. `build_release.ps1` packs them as `LICENSE.txt` and `licenses/`.
+- `README.md`, `README.id.md`, `CONTRIBUTING.md`, `CONTRIBUTING.id.md`, `SECURITY.md`: Pages for people on GitHub. Keep the English and Indonesian versions the same.
 - `RELEASE.md`: Full release packaging, 1.7.5 upgrade path, and `gh release create` guide.
 - `.github/workflows/rust-build.yml`: GitHub Actions CI (`windows-latest`) running `cargo test --verbose`, `cargo build --release --target x86_64-pc-windows-msvc`, and uploading `Tunevia-Rust-Windows-x64`.
 - `locales/id/LC_MESSAGES/messages.po` & `messages.mo`: Bahasa Indonesia gettext catalog (100% UI string coverage).
@@ -62,7 +64,8 @@ This guide explains how the Tunevia native Windows codebase in the repository ro
 5. **Settings compatibility & responsiveness**: Always use `#[serde(default)]` on new fields in `AppSettings`, keep `#[serde(flatten)] pub extra: HashMap<String, Value>`, and use `save_settings_debounced` for frequent slider/toggle changes so rapid input never stalls the UI thread.
 6. **Non-blocking startup & graceful degradation**: Never block startup on VLC, network requests, sound preloading, or `_internal/` cleanup. Run those on background threads after `ShowWindow`. If `libvlc.dll` is absent, enter degraded mode and display a clear status message instead of panicking.
 7. **Security**: Never write account cookies or tokens to disk unencrypted, never log them, and send them only to `youtube.com` hosts. Validate untrusted archive paths against Zip-Slip before extraction, never delete symlinks during `_internal/` cleanup, and never shell-inject user-supplied URLs or filenames (pass arguments to `yt-dlp.exe` via `Command::arg`).
-8. **Branding**: Keep user-facing UI strings, `README.md`, and `docs/readme_*.txt` free of "Rust Edition" / "Rust Native" branding; present the application simply as "Tunevia".
+8. **Branding**: Keep user-facing UI strings, `README.md`, and `docs/readme_*.txt` free of "Rust Edition" / "Rust Native" branding; present the application simply as "Tunevia". Window titles and the About window show only the name and version, and the author is named only in the README files.
+9. **License**: Tunevia is `GPL-3.0-or-later`, because it ships GPL parts of VLC and FFmpeg. Do not add code, libraries, or sounds without a compatible license and a known origin. `licenses/README.txt` lists everything that ships with the app, and CI regenerates `licenses/components.txt` from the crates with `licenses/collect.ps1`.
 
 ## Critical Platform & Engine Gotchas
 
@@ -118,7 +121,7 @@ Unit tests and CI compilation alone are not enough. After any meaningful change 
 2. **Drive and inspect live Win32 controls programmatically**:
    - Control and inspect the running `Tunevia.exe` using Windows UI Automation (`System.Windows.Automation` in PowerShell) and/or Win32 P/Invoke (`FindWindowW`, `EnumChildWindows`, `GetWindowTextW`, `SendMessageW`/`PostMessageW`, `WM_COMMAND`, `LB_GETCOUNT`/`LB_GETTEXT`, `TCM_GETCURSEL`, `IsWindowVisible`), or desktop/NVDA MCP tools when available.
    - Verify the scenarios touched by your change on the live app:
-     - **Startup & clean exit**: Main window (`Tunevia v... - Technokers Lab`) appears, audio engine reports ready, stays responsive with 0 crashes, and exits cleanly via `CloseMainWindow()` (exit code `0`).
+     - **Startup & clean exit**: Main window (`Tunevia v...`) appears, audio engine reports ready, stays responsive with 0 crashes, and exits cleanly via `CloseMainWindow()` (exit code `0`).
      - **Navigation & accessibility**: `Ctrl+1`..`Ctrl+9` and `Ctrl+0` tab switching updates the visible `"TuneviaTabPanel"` (hidden panels have `WS_EX_CONTROLPARENT` cleared), Tab cycles cleanly and escapes read-only multiline `EDIT` boxes, and dialogs close cleanly with `Escape`.
      - **YouTube search, playback & resource usage**: Entering a search query populates results, starting a normal YouTube VOD advances playback position smoothly with `0` spawned `yt-dlp.exe` or `node.exe` child processes, and RAM/CPU stay low (~20-50 MB Working Set).
      - **Audio/DSP & hotkeys**: Toggling EQ, Spatial Audio (`Ctrl+Shift+S`), Lossless (`Ctrl+Shift+L`), volume, seeking, and play/pause (`Alt+Shift+P`) responds immediately without UI freezes or playback timestamp jumps.
