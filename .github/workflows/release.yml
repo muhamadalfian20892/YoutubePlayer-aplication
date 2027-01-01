@@ -82,7 +82,8 @@ jobs:
               Get-ChildItem $root -Recurse -File | ForEach-Object { "$($_.FullName.Substring($root.Length)) $((Get-FileHash $_.FullName).Hash)" } | Sort-Object
           }
           $wanted = Get-Tree $full
-          $private = Get-ChildItem $full -Recurse -File | Where-Object { $_.Name -match 'cookies|settings\.json|playlists\.json|portable|\.bak$|\.log$|\.dat$' }
+          # plugins.dat is VLC's own list of its plugins.
+          $private = Get-ChildItem $full -Recurse -File | Where-Object { $_.Name -match 'cookies|settings\.json|playlists\.json|portable|\.bak$|\.log$|\.dat$' -and $_.Name -ne 'plugins.dat' }
           if ($private) { throw "Private files in the package: $($private.FullName -join ', ')" }
           foreach ($needed in 'LICENSE.txt', 'licenses/README.txt', 'licenses/components.txt') {
               if (!(Test-Path "$full/$needed")) { throw "$needed is missing" }
