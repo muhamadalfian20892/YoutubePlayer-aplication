@@ -118,6 +118,37 @@ pub struct Hidden {
     stream: TcpStream,
     reader: BufReader<TcpStream>,
     last_id: u64,
+    #[cfg(windows)]
+    _closes_with_tunevia: Option<std::os::windows::io::OwnedHandle>,
+}
+
+/// Makes Windows end the browser when Tunevia ends, however that happens. Nobody could see or close a
+/// hidden browser that stays behind.
+#[cfg(windows)]
+fn close_with_tunevia(browser: &Browser) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    unsafe {
+        let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+        let owned = OwnedHandle::from_raw_handle(job.0);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .ok()?;
+        AssignProcessToJobObject(job, HANDLE(browser.0.as_raw_handle())).ok()?;
+        Some(owned)
+    }
 }
 
 impl Hidden {
@@ -128,6 +159,8 @@ impl Hidden {
         let mut all_args = vec!["--headless=new", "--remote-debugging-port=0"];
         all_args.extend(args);
         let mut browser = Browser::start(exe, profile, &all_args)?;
+        #[cfg(windows)]
+        let job = close_with_tunevia(&browser);
         let deadline = Instant::now() + Duration::from_secs(25);
         let (port, path) = loop {
             if let Some(found) = std::fs::read_to_string(&port_file).ok().as_deref().and_then(parse_port_file) {
@@ -139,7 +172,14 @@ impl Hidden {
             std::thread::sleep(Duration::from_millis(100));
         };
         let (stream, reader) = connect(port, &path).ok()?;
-        Some(Self { browser, stream, reader, last_id: 0 })
+        Some(Self {
+            browser,
+            stream,
+            reader,
+            last_id: 0,
+            #[cfg(windows)]
+            _closes_with_tunevia: job,
+        })
     }
 
     /// Runs one DevTools command, in the page that `session` belongs to if there is one.

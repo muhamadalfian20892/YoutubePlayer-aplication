@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -243,8 +244,12 @@ impl Solved {
 /// Requests a video with `request`, which gets the player version to name, and makes its streams usable.
 pub fn unlocked(request: impl FnOnce(u64) -> Result<Value, String>) -> Result<Value, String> {
     // One hidden browser at a time is enough, and the second video then finds the analysed player.
-    static RUNNING: Mutex<()> = Mutex::new(());
-    let _guard = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    // Closing the browser takes about a second, which only matters to the next one.
+    static CLOSING: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+    let mut closing = CLOSING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(previous) = closing.take() {
+        let _ = previous.join();
+    }
 
     // Starting the browser takes as long as asking YouTube, so both happen at the same time. The scope
     // waits for it even after an error, because the next video uses the same browser profile.
@@ -257,6 +262,7 @@ pub fn unlocked(request: impl FnOnce(u64) -> Result<Value, String>) -> Result<Va
             let mut calculator = calculator.join().map_err(|_| ERR_BROWSER)??;
             let solved = solve(&mut calculator, &mut player, &locked)?;
             unlock_formats(&mut val, &solved);
+            *closing = Some(std::thread::spawn(move || drop(calculator)));
         }
         Ok(val)
     })
