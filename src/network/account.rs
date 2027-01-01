@@ -533,7 +533,8 @@ fn with_cookies(request: impl Fn(&Session) -> Result<Value, String>) -> Result<V
     match request(&session) {
         Err(e) if e == ERR_SIGNED_OUT => {
             renew_session(&session)?;
-            request(&current_session().ok_or(ERR_SIGNED_OUT)?)
+            let session = current_session().ok_or(ERR_SIGNED_OUT)?;
+            request(&session)
         }
         result => result,
     }
