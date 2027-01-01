@@ -246,18 +246,32 @@ pub fn unlocked(request: impl FnOnce(u64) -> Result<Value, String>) -> Result<Va
     static RUNNING: Mutex<()> = Mutex::new(());
     let _guard = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
 
-    let mut player = Player::current()?;
-    let mut val = request(player.timestamp)?;
-    let locked: Vec<Locked> = FORMAT_LISTS
+    // Starting the browser takes as long as asking YouTube, so both happen at the same time. The scope
+    // waits for it even after an error, because the next video uses the same browser profile.
+    std::thread::scope(|scope| {
+        let calculator = scope.spawn(Calculator::start);
+        let mut player = Player::current()?;
+        let mut val = request(player.timestamp)?;
+        let locked = find_locked(&val);
+        if locked.iter().any(|l| l.speed.is_some() || l.signature.is_some()) {
+            let mut calculator = calculator.join().map_err(|_| ERR_BROWSER)??;
+            let solved = solve(&mut calculator, &mut player, &locked)?;
+            unlock_formats(&mut val, &solved);
+        }
+        Ok(val)
+    })
+}
+
+fn find_locked(val: &Value) -> Vec<Locked> {
+    FORMAT_LISTS
         .iter()
         .filter_map(|list| val.pointer(list).and_then(Value::as_array))
         .flatten()
         .filter_map(parse_locked)
-        .collect();
-    if locked.iter().all(|l| l.speed.is_none() && l.signature.is_none()) {
-        return Ok(val);
-    }
-    let solved = solve(&mut player, &locked)?;
+        .collect()
+}
+
+fn unlock_formats(val: &mut Value, solved: &Solved) {
     for list in FORMAT_LISTS {
         for format in val.pointer_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
             let url = parse_locked(format).and_then(|l| solved.unlock(&l));
@@ -268,12 +282,11 @@ pub fn unlocked(request: impl FnOnce(u64) -> Result<Value, String>) -> Result<Va
             }
         }
     }
-    Ok(val)
 }
 
-fn solve(player: &mut Player, locked: &[Locked]) -> Result<Solved, String> {
+fn solve(calculator: &mut Calculator, player: &mut Player, locked: &[Locked]) -> Result<Solved, String> {
     let scripts = solver();
-    match run_solver(&scripts, player, locked) {
+    match run_solver(calculator, &scripts, player, locked) {
         Err(e) if e == ERR_SOLVE => {}
         result => return result,
     }
@@ -283,11 +296,15 @@ fn solve(player: &mut Player, locked: &[Locked]) -> Result<Solved, String> {
     } else if newer.is_none() {
         return Err(ERR_SOLVE.to_string());
     }
-    run_solver(newer.as_deref().unwrap_or(&scripts), player, locked)
+    run_solver(calculator, newer.as_deref().unwrap_or(&scripts), player, locked)
 }
 
-fn run_solver(scripts: &str, player: &Player, locked: &[Locked]) -> Result<Solved, String> {
-    let exe = find_browser().ok_or(ERR_NO_BROWSER)?;
+fn run_solver(
+    calculator: &mut Calculator,
+    scripts: &str,
+    player: &Player,
+    locked: &[Locked],
+) -> Result<Solved, String> {
     let speeds: BTreeSet<&str> = locked.iter().filter_map(|l| l.speed.as_deref()).collect();
     let signatures: BTreeSet<&str> =
         locked.iter().filter_map(|l| l.signature.as_ref()).map(|(value, _)| value.as_str()).collect();
@@ -303,7 +320,7 @@ fn run_solver(scripts: &str, player: &Player, locked: &[Locked]) -> Result<Solve
         input["player"] = json!(player.code);
         input["output_preprocessed"] = json!(true);
     }
-    let result = run_in_browser(&exe, &[scripts, WORKER_MAIN].concat(), &input).ok_or(ERR_BROWSER)?;
+    let result = calculator.run(&[scripts, WORKER_MAIN].concat(), &input).ok_or(ERR_BROWSER)?;
     let solved = parse_solved(&result).ok_or(ERR_SOLVE)?;
     if let Some(analysed) = result.get("preprocessed_player").and_then(Value::as_str) {
         player.save_analysed(analysed);
@@ -311,42 +328,71 @@ fn run_solver(scripts: &str, player: &Player, locked: &[Locked]) -> Result<Solve
     Ok(solved)
 }
 
-/// Runs the script in a worker of an empty page and returns what it posts back.
-fn run_in_browser(exe: &Path, script: &str, input: &Value) -> Option<Value> {
-    let profile = script_dir().join("browser");
-    fs::create_dir_all(&profile).ok()?;
-    let mut browser = Hidden::start(
-        exe,
-        &profile,
-        &[
-            "--disable-gpu",
-            "--disable-extensions",
-            "--disable-sync",
-            "--disable-background-networking",
-            "--disable-component-update",
-            // The page only calculates, so it gets no network at all.
-            "--host-resolver-rules=MAP * ~NOTFOUND",
-            "about:blank",
-        ],
-    )?;
-    let page = browser.call("Target.createTarget", json!({ "url": "about:blank" }), None).ok()?;
-    let attach = json!({ "targetId": page.get("targetId")?, "flatten": true });
-    let attached = browser.call("Target.attachToTarget", attach, None).ok()?;
-    let session = attached.get("sessionId")?.as_str()?.to_string();
-    let expression = format!(
-        r#"new Promise((done) => {{
-            const worker = new Worker(URL.createObjectURL(new Blob([{}])));
-            worker.onerror = (e) => done({{ type: "error", error: e.message }});
-            worker.onmessage = (e) => done(e.data);
-            worker.postMessage({});
-        }})"#,
-        json!(script),
-        input
-    );
-    let options = json!({ "expression": expression, "awaitPromise": true, "returnByValue": true });
-    let mut answer = browser.call("Runtime.evaluate", options, Some(&session)).ok()?;
-    // Dropping the browser ends it at once. There is nothing in its profile worth saving.
-    answer.pointer_mut("/result/value").map(Value::take)
+/// A hidden browser with one empty page that can calculate, but cannot reach the network.
+struct Calculator {
+    browser: Hidden,
+    page: String,
+}
+
+impl Calculator {
+    fn start() -> Result<Self, String> {
+        let exe = find_browser().ok_or(ERR_NO_BROWSER)?;
+        Self::open(&exe).ok_or_else(|| ERR_BROWSER.to_string())
+    }
+
+    fn open(exe: &Path) -> Option<Self> {
+        let profile = script_dir().join("browser");
+        fs::create_dir_all(&profile).ok()?;
+        let mut browser = Hidden::start(
+            exe,
+            &profile,
+            &[
+                "--disable-gpu",
+                "--disable-extensions",
+                "--disable-sync",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--host-resolver-rules=MAP * ~NOTFOUND",
+                "about:blank",
+            ],
+        )?;
+        let id = Self::first_page(&mut browser)?;
+        let attached = browser.call("Target.attachToTarget", json!({ "targetId": id, "flatten": true }), None).ok()?;
+        let page = attached.get("sessionId")?.as_str()?.to_string();
+        Some(Self { browser, page })
+    }
+
+    /// Uses the page the browser starts with, because opening another one takes a second or two.
+    fn first_page(browser: &mut Hidden) -> Option<Value> {
+        for _ in 0..20 {
+            let targets = browser.call("Target.getTargets", json!({}), None).ok()?;
+            let page = targets.get("targetInfos")?.as_array()?.iter().find(|t| t["type"] == "page");
+            if let Some(page) = page {
+                return page.get("targetId").cloned();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let created = browser.call("Target.createTarget", json!({ "url": "about:blank" }), None).ok()?;
+        created.get("targetId").cloned()
+    }
+
+    /// Runs the script in a worker and returns what it posts back.
+    fn run(&mut self, script: &str, input: &Value) -> Option<Value> {
+        let expression = format!(
+            r#"new Promise((done) => {{
+                const worker = new Worker(URL.createObjectURL(new Blob([{}])));
+                const finish = (result) => {{ worker.terminate(); done(result); }};
+                worker.onerror = (e) => finish({{ type: "error", error: e.message }});
+                worker.onmessage = (e) => finish(e.data);
+                worker.postMessage({});
+            }})"#,
+            json!(script),
+            input
+        );
+        let options = json!({ "expression": expression, "awaitPromise": true, "returnByValue": true });
+        let mut answer = self.browser.call("Runtime.evaluate", options, Some(&self.page)).ok()?;
+        answer.pointer_mut("/result/value").map(Value::take)
+    }
 }
 
 fn parse_solved(result: &Value) -> Option<Solved> {

@@ -551,6 +551,17 @@ fn call_tv_app(version: &str, endpoint: &str, payload: Value) -> Result<Value, S
 /// Asks for a video with the account. Its streams still have to be unlocked by `player_script`, whose
 /// player has the version number `timestamp`.
 pub(super) fn request_video(video_id: &str, timestamp: u64) -> Result<Value, String> {
+    let val = ask_for_video(video_id, timestamp)?;
+    let asks_to_sign_in = val.pointer("/playabilityStatus/status").and_then(Value::as_str) == Some("LOGIN_REQUIRED");
+    if !asks_to_sign_in || tv_account::is_signed_in() {
+        return Ok(val);
+    }
+    // With cookies, the TV app does not say that they have expired. This request does, and renews them.
+    call_with_cookies("account/account_menu", json!({}))?;
+    ask_for_video(video_id, timestamp)
+}
+
+fn ask_for_video(video_id: &str, timestamp: u64) -> Result<Value, String> {
     call_tv_app(
         TV_PLAYER_VERSION,
         "player",
