@@ -16,13 +16,15 @@ I added YouTube and YouTube Music search, Discovery charts you can filter by cou
 
 You can also sign in with your Google account in the My YouTube tab. It shows your recommendations, subscriptions, playlists, Watch Later, and watch history, and you can like videos or subscribe without leaving Tunevia. Sign-in uses the browser you already have, so Tunevia stays small.
 
+The Shorts tab plays an endless feed of Shorts. Scroll with Up and Down, or turn on continuous scrolling and just listen.
+
 Favorites and local playlists are there for things you want to come back to. The Up-Next Queue is handy when you already know what you want to hear next. History is searchable and can be exported as M3U or PLS. There are also lyrics, comments, chapters, bookmarks, a sleep timer, and a separate Video Player window.
 
 ## Listening and getting around
 
 I built in a 10-band Equalizer with custom presets, Spatial Audio, and controls for bass, vocal clarity, and loudness. You can change playback speed, pick an output device or a language track when YouTube offers one, or turn on Lossless mode. Normal playback streams directly. Tunevia downloads `yt-dlp` when the Downloader or a playback fallback needs it.
 
-- **Ctrl+1** through **Ctrl+9** and **Ctrl+0** switch tabs.
+- **Ctrl+1** through **Ctrl+9** and **Ctrl+0** switch tabs. **Ctrl+J** opens Shorts.
 - **Enter** plays the selected item. **Shift+F10** or the **Applications** key opens its context menu.
 - **Ctrl+K** opens the Command Palette. In Audio Player, **Space** plays or pauses and **T** reads the playback time.
 - **Ctrl+E** opens the Equalizer, **Ctrl+Shift+Q** opens the queue, and **Ctrl+D** opens the Downloader.

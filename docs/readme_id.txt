@@ -31,7 +31,7 @@ Terakhir, kalau kalian pengen Tunevia jadi sepenuhnya portabel (misalnya disimpa
 
 TAMPILAN UTAMA
 --------------
-Waktu buka Tunevia, kalian bakal ketemu tampilan Windows klasik yang rapi dengan 10 tab di bagian atas. Kalian bisa klik tab pakai mouse, atau tahan Control lalu tekan angka 1 sampai 9 (`Ctrl + 1` sampai `Ctrl + 9`) buat lompat langsung antar tab. Control dan 0 (`Ctrl + 0`) membuka tab kesepuluh.
+Waktu buka Tunevia, kalian bakal ketemu tampilan Windows klasik yang rapi dengan 11 tab di bagian atas. Kalian bisa klik tab pakai mouse, atau tahan Control lalu tekan angka 1 sampai 9 (`Ctrl + 1` sampai `Ctrl + 9`) buat lompat langsung antar tab. Control dan 0 (`Ctrl + 0`) membuka tab kesepuluh, dan `Ctrl + J` membuka Shorts.
 
 Pas pertama kali jalanin Tunevia, ada dialog Onboarding supaya kalian bisa milih preset awal (seperti Recommended Settings, Music Player, Music + Discovery, atau Power User) sekaligus milih apakah efek suara UI mau dinyalain atau dimatiin. Semua pilihan ini tetap bisa diubah kapan aja di tab Pengaturan.
 
@@ -143,13 +143,27 @@ Masuk pakai akun Google supaya kalian bisa pakai YouTube seperti biasanya. Tekan
 
 - Tampilkan: Pilih Beranda, Subscription, Tonton Nanti, Video yang Disukai, Histori Tontonan, Playlist Kamu, atau Channel yang Di-subscribe.
 - Enter memutar video, atau membuka playlist dan channel. Backspace atau tombol Kembali membawa kalian ke daftar sebelumnya.
-- Putar Semua memutar video pertama dan memasukkan sisanya ke antrean. Muat Lebih Banyak menambahkan halaman berikutnya.
+- Putar Semua memutar video pertama dan memasukkan sisanya ke antrean. Muat Lebih Banyak menambahkan halaman berikutnya, tapi halaman itu juga dimuat sendiri sebelum kalian sampai di ujung daftar.
+- Menu konteks playlist dan channel berisi Buka, Putar Semua, Salin Tautan, dan Buka di Browser.
 - Delete menghapus video yang dipilih dari Tonton Nanti, Video yang Disukai, atau playlist yang sedang dibuka.
 - Menu konteks di semua daftar lagu punya submenu YouTube Saya buat suka, Tonton Nanti, playlist YouTube, dan subscribe.
 - Ctrl + L menyukai video yang sedang diputar, dan Ctrl + Shift + W menyimpannya ke Tonton Nanti.
 - Yang kalian putar masuk ke histori tontonan YouTube. Hapus centang di bagian bawah tab kalau kalian tidak mau.
 
 Google bisa mengakhiri sesi login kapan saja. Kalau itu terjadi, Tunevia akan meminta kalian masuk lagi.
+
+
+TAB 11: SHORTS (Ctrl + J)
+-------------------------
+Shorts YouTube yang tidak ada habisnya. Kalau kalian sudah masuk, Tunevia meminta Shorts untuk akun kalian ke YouTube. Fokus langsung ada di panel gulir, dan Short pertama mulai sendiri kecuali ada yang lain sedang diputar.
+
+- Bawah pindah ke Short berikutnya, dan Atas kembali ke yang sebelumnya.
+- Spasi atau Enter buat jeda dan lanjut. Kalau ada yang lain sedang diputar, tombol ini memulai Short yang dipilih.
+- Kiri dan Kanan buat mundur dan maju. T membacakan waktu, dan 0 sampai 9 lompat ke posisi tertentu.
+- Tab buat keluar dari panel. Short-nya tetap diputar.
+- Gulir otomatis: Biasanya satu Short diulang terus sampai kalian menggulir. Centang kotak ini, dan Tunevia pindah sendiri ke yang berikutnya setiap kali satu Short selesai. Pilihan kalian tetap tersimpan.
+- Alt + Shift + N dan Alt + Shift + B juga pindah ke Short berikutnya dan sebelumnya, bahkan saat kalian di program lain.
+- Menu konteksnya sama seperti di daftar lagu lain. Shorts tidak masuk ke Riwayat.
 
 
 JENDELA DOWNLOADER (Ctrl + D)

@@ -3554,3 +3554,72 @@ msgstr "YouTube mengubah pemutarnya, jadi Tunevia belum bisa membuka video ini. 
 
 msgid "YouTube did not send a playable stream for this video."
 msgstr "YouTube tidak mengirim aliran yang bisa diputar untuk video ini."
+
+msgid "Shorts"
+msgstr "Shorts"
+
+msgid "Scroll through an endless feed of YouTube Shorts."
+msgstr "Gulir Shorts YouTube tanpa habis."
+
+msgid "Continuous scrolling"
+msgstr "Gulir otomatis"
+
+msgid "Ctrl+J: Shorts"
+msgstr "Ctrl+J: Shorts"
+
+msgid "Left / Right: Rewind / Fast Forward"
+msgstr "Kiri / Kanan: Mundur / Maju"
+
+msgid "Loading Shorts..."
+msgstr "Memuat Shorts..."
+
+msgid "Loading the next Short..."
+msgstr "Memuat Short berikutnya..."
+
+msgid "Open Shorts\tCtrl+J"
+msgstr "Buka Shorts\tCtrl+J"
+
+msgid "YouTube: Open Shorts (Ctrl+J)"
+msgstr "YouTube: Buka Shorts (Ctrl+J)"
+
+msgid "Scrolling Panel in the Shorts Tab:"
+msgstr "Panel Gulir di Tab Shorts:"
+
+msgid "Scrolling panel:"
+msgstr "Panel gulir:"
+
+msgid "Shorts are ready."
+msgstr "Shorts siap."
+
+msgid "Space: Play / Pause"
+msgstr "Spasi: Putar / Jeda"
+
+msgid "T / I / 0 to 9: Time, Track Information, Jump to a Position"
+msgstr "T / I / 0 sampai 9: Waktu, Informasi Lagu, Lompat ke Posisi"
+
+msgid "This is the first Short."
+msgstr "Ini Short yang pertama."
+
+msgid "Up / Down: Previous / Next Short"
+msgstr "Atas / Bawah: Short Sebelumnya / Berikutnya"
+
+msgid "Up and Down scroll, Space pauses, Left and Right rewind and fast forward."
+msgstr "Atas dan Bawah untuk menggulir, Spasi untuk jeda, Kiri dan Kanan untuk mundur dan maju."
+
+msgid "The Shorts tab is hidden. You can show it with Manage Tabs in Settings."
+msgstr "Tab Shorts sedang disembunyikan. Kamu bisa menampilkannya lewat Kelola Tab di Pengaturan."
+
+msgid "YouTube did not send any Shorts. Try again in a moment."
+msgstr "YouTube tidak mengirim Shorts. Coba lagi sebentar lagi."
+
+msgid "Like (Ctrl+L)"
+msgstr "Suka (Ctrl+L)"
+
+msgid "New Shorts"
+msgstr "Shorts Baru"
+
+msgid "Open"
+msgstr "Buka"
+
+msgid "Open in Browser"
+msgstr "Buka di Browser"
