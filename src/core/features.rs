@@ -3,6 +3,7 @@ use super::settings::AppSettings;
 
 pub const FEATURE_YOUTUBE_SEARCH: &str = "youtube_search";
 pub const FEATURE_AUDIO_PLAYER: &str = "audio_player";
+pub const FEATURE_ACCOUNT: &str = "youtube_account";
 pub const FEATURE_HISTORY: &str = "history";
 pub const FEATURE_FAVORITES: &str = "favorites";
 pub const FEATURE_PLAYLISTS: &str = "playlists";
@@ -44,6 +45,7 @@ pub struct FeatureDef {
 pub const FEATURE_REGISTRY: &[FeatureDef] = &[
     FeatureDef { id: FEATURE_YOUTUBE_SEARCH, name: "YouTube Search", category: "core", description: "Search YouTube for tracks and videos.", default_enabled: true, dependencies: &[], tab_key: Some("youtube"), is_core: true },
     FeatureDef { id: FEATURE_AUDIO_PLAYER, name: "Audio Player", category: "core", description: "Main playback engine and controls.", default_enabled: true, dependencies: &[], tab_key: Some("audio_player"), is_core: true },
+    FeatureDef { id: FEATURE_ACCOUNT, name: "YouTube Account", category: "core", description: "Sign in to see your recommendations, subscriptions, playlists, and history.", default_enabled: true, dependencies: &[], tab_key: Some("account"), is_core: false },
     FeatureDef { id: FEATURE_HISTORY, name: "History", category: "core", description: "Track playback history and replay past songs.", default_enabled: true, dependencies: &[], tab_key: Some("history"), is_core: false },
     FeatureDef { id: FEATURE_FAVORITES, name: "Favorites", category: "core", description: "Save favorite tracks for quick access.", default_enabled: true, dependencies: &[], tab_key: Some("favorites"), is_core: false },
     FeatureDef { id: FEATURE_PLAYLISTS, name: "Playlists", category: "core", description: "Create and manage playlists, with M3U and PLS import/export.", default_enabled: true, dependencies: &[], tab_key: None, is_core: false },
@@ -171,6 +173,7 @@ pub fn apply_preset(settings: &mut AppSettings, preset_id: &str) {
                 def.id,
                 FEATURE_YOUTUBE_SEARCH
                     | FEATURE_AUDIO_PLAYER
+                    | FEATURE_ACCOUNT
                     | FEATURE_HISTORY
                     | FEATURE_FAVORITES
                     | FEATURE_PLAYLISTS
@@ -188,6 +191,7 @@ pub fn apply_preset(settings: &mut AppSettings, preset_id: &str) {
                 def.id,
                 FEATURE_YOUTUBE_SEARCH
                     | FEATURE_AUDIO_PLAYER
+                    | FEATURE_ACCOUNT
                     | FEATURE_HISTORY
                     | FEATURE_FAVORITES
                     | FEATURE_PLAYLISTS
@@ -209,6 +213,7 @@ pub fn apply_preset(settings: &mut AppSettings, preset_id: &str) {
                 def.id,
                 FEATURE_YOUTUBE_SEARCH
                     | FEATURE_AUDIO_PLAYER
+                    | FEATURE_ACCOUNT
                     | FEATURE_HISTORY
                     | FEATURE_FAVORITES
                     | FEATURE_PLAYLISTS

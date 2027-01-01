@@ -9,9 +9,19 @@ use crate::audio::vlc::{AudioDeviceInfo, VlcEngine};
 use crate::core::playlists::PlaylistManager;
 use crate::core::settings::{AppSettings, TrackItem};
 use crate::core::updater::UpdateCheckResult;
+use crate::network::account::{PageResult, Rating};
 use crate::network::lyrics::LyricsResult;
 use crate::network::sponsorblock::SponsorSegment;
 use crate::network::ytdlp::{AudioTrackOption, ChapterInfo, CommentItem};
+
+/// Something the user does to a video with the signed-in YouTube account.
+#[derive(Debug, Clone)]
+pub enum AccountAction {
+    Rate(Rating),
+    SaveTo { id: String, title: String },
+    RemoveFrom { id: String },
+    Subscribe(bool),
+}
 
 pub enum UiEvent {
     VlcReady(Result<VlcEngine, String>),
@@ -65,6 +75,22 @@ pub enum UiEvent {
     },
     UpdateDownloadProgress(u8),
     UpdateDownloadDone(Result<PathBuf, String>),
+    /// The name of the account that was signed in.
+    AccountSignIn(Result<String, String>),
+    AccountPage {
+        request_id: u64,
+        append: bool,
+        result: PageResult,
+    },
+    AccountActionDone {
+        track: TrackItem,
+        action: AccountAction,
+        result: Result<(), String>,
+    },
+    AccountSaveTargets {
+        track: TrackItem,
+        result: Result<Vec<(String, String)>, String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

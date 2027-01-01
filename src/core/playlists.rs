@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
+
 use super::constants::PLAYLISTS_FILE_NAME;
 use super::paths;
-use super::settings::TrackItem;
+use super::settings::{backup_damaged_file, strip_nulls, TrackItem};
 
 pub struct PlaylistManager {
     file_path: PathBuf,
@@ -21,11 +23,45 @@ impl PlaylistManager {
     }
 
     pub fn load_from(file_path: PathBuf) -> Self {
-        let playlists = fs::read_to_string(&file_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<BTreeMap<String, Vec<TrackItem>>>(&s).ok())
+        if !file_path.exists() {
+            return Self { file_path, playlists: BTreeMap::new() };
+        }
+        let text = fs::read(&file_path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default();
+        let text = text.trim_start_matches('\u{feff}');
+        let playlists = match serde_json::from_str(text) {
+            Ok(playlists) => playlists,
+            Err(_) => {
+                backup_damaged_file(&file_path);
+                Self::salvage(text)
+            }
+        };
         Self { file_path, playlists }
+    }
+
+    /// Keeps every track that can be read from a file that does not parse as a whole.
+    fn salvage(text: &str) -> BTreeMap<String, Vec<TrackItem>> {
+        let Ok(Value::Object(lists)) = serde_json::from_str::<Value>(text) else {
+            return BTreeMap::new();
+        };
+        lists
+            .into_iter()
+            .filter_map(|(name, list)| {
+                let Value::Array(items) = list else {
+                    return None;
+                };
+                let tracks = items
+                    .into_iter()
+                    .filter(Value::is_object)
+                    .filter_map(|mut item| {
+                        strip_nulls(&mut item);
+                        serde_json::from_value::<TrackItem>(item).ok()
+                    })
+                    .collect();
+                Some((name, tracks))
+            })
+            .collect()
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -148,5 +184,32 @@ mod tests {
         assert!(mgr.rename("Road Trip", "Favorites Mix"));
         assert!(mgr.delete("Favorites Mix"));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn keeps_readable_tracks_from_older_or_damaged_files() {
+        let path = std::env::temp_dir().join(format!("tunevia_playlists_damaged_{}.json", std::process::id()));
+        let backup = path.with_extension("json.corrupt.bak");
+        let _ = fs::remove_file(&backup);
+
+        fs::write(&path, r#"{ "Mix": [
+            { "title": "Live", "url": "https://youtu.be/1", "duration": null },
+            { "title": "Song", "url": "https://youtu.be/2", "duration": 180 }
+        ] }"#).unwrap();
+        let mgr = PlaylistManager::load_from(path.clone());
+        assert_eq!(mgr.tracks("Mix").len(), 2);
+        assert!(!backup.exists());
+
+        fs::write(&path, r#"{ "Mix": [
+            { "title": "Live", "uploader": null, "url": "https://youtu.be/1" },
+            { "title": ["bad"], "url": "https://youtu.be/2" }
+        ], "Empty": [] }"#).unwrap();
+        let mgr = PlaylistManager::load_from(path.clone());
+        assert_eq!(mgr.names(), ["Empty", "Mix"]);
+        assert_eq!(mgr.tracks("Mix").len(), 1);
+        assert!(backup.exists());
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&backup);
     }
 }

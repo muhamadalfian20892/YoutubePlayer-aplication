@@ -1,3 +1,5 @@
+pub mod account;
+pub mod browser_login;
 pub mod innertube;
 pub mod lyrics;
 pub mod sponsorblock;

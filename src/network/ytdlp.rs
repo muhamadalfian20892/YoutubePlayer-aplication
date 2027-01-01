@@ -1067,6 +1067,44 @@ fn build_download_format_args(video_mode: bool, audio_format: &str) -> Vec<Strin
     args
 }
 
+/// Forwards a child's output line by line. File names can arrive in the Windows code page, and
+/// stopping at the first line that is not UTF-8 would close the pipe and make yt-dlp fail.
+fn forward_output_lines(mut reader: impl BufRead, tx: &mpsc::Sender<String>) {
+    let mut raw = Vec::new();
+    while reader.read_until(b'\n', &mut raw).is_ok_and(|read| read > 0) {
+        let line = String::from_utf8_lossy(&raw).trim_end().to_string();
+        raw.clear();
+        if tx.send(line).is_err() {
+            break;
+        }
+    }
+}
+
+/// Stops a child and everything it started. yt-dlp.exe runs as two processes and starts FFmpeg, and
+/// killing only the first one leaves the rest working.
+fn kill_process_tree(child: &mut Child) {
+    // The process ID stays reserved for this child while its handle is open.
+    #[cfg(windows)]
+    if matches!(child.try_wait(), Ok(None)) {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let _ = Command::new(Path::new(&root).join("System32").join("taskkill.exe"))
+            .args(["/T", "/F", "/PID"])
+            .arg(child.id().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// A video opened from a playlist or mix carries the list in its URL, which yt-dlp would download whole.
+fn is_single_video_url(url: &str) -> bool {
+    get_youtube_video_id(url).is_some()
+}
+
 fn run_child_with_cancel(
     child: &mut Child,
     cancel: &AtomicBool,
@@ -1075,20 +1113,14 @@ fn run_child_with_cancel(
     let (tx, rx) = mpsc::channel::<String>();
     let reader_handle = child.stdout.take().map(|stdout| {
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
+            forward_output_lines(BufReader::new(stdout), &tx);
         })
     });
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             drop(rx);
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree(child);
             return Err("Download cancelled".to_string());
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
@@ -1100,8 +1132,7 @@ fn run_child_with_cancel(
 
     if cancel.load(Ordering::Relaxed) {
         drop(rx);
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_process_tree(child);
         return Err("Download cancelled".to_string());
     }
 
@@ -1136,6 +1167,10 @@ pub fn download_media_cancellable(
 
     let mut cmd = Command::new(&exe);
     cmd.args(build_download_format_args(video_mode, audio_format));
+    cmd.args(["--encoding", "utf-8"]);
+    if is_single_video_url(url) {
+        cmd.arg("--no-playlist");
+    }
     cmd.arg("-o").arg(template);
     append_js_runtime_args(&mut cmd, true);
 
@@ -1149,7 +1184,8 @@ pub fn download_media_cancellable(
     }
     cmd.arg(url)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        // Nothing reads errors here, and a full pipe would stop the download.
+        .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -1268,6 +1304,25 @@ pub fn fetch_comments(url: &str, limit: usize, cookies: Option<&Path>) -> Result
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn output_lines_after_a_non_utf8_file_name_still_arrive() {
+        let (tx, rx) = mpsc::channel();
+        let output: &[u8] = b"[download] Destination: Beyonc\xe9.webm\r\n[download]  42.5% of 3MiB\nlast";
+        forward_output_lines(output, &tx);
+        drop(tx);
+        let lines: Vec<String> = rx.iter().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].ends_with(".webm"));
+        assert_eq!(humanize_progress_line(&lines[1]), Some("Downloading, 42.5% complete".to_string()));
+        assert_eq!(lines[2], "last");
+    }
+
+    #[test]
+    fn only_links_to_one_video_skip_the_rest_of_the_list() {
+        assert!(is_single_video_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ"));
+        assert!(!is_single_video_url("https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"));
+    }
 
     #[test]
     fn parse_resolved_stream_prefers_audio_in_requested_formats() {

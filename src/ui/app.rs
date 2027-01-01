@@ -22,7 +22,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, VK_CONTROL, VK_DELETE, VK_DOWN,
+    HOT_KEY_MODIFIERS, IsWindowEnabled, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
     VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateAcceleratorTableW, CreateMenu, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyAcceleratorTable, DestroyMenu, DestroyWindow, DispatchMessageW,
     DrawMenuBar, GetClassNameW, GetClientRect, GetCursorPos, GetDlgCtrlID, GetMenu, GetMessageW,
-    GetParent, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsDialogMessageW, IsIconic,
+    GetParent, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsChild, IsDialogMessageW, IsIconic,
     IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW,
     PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetMenu, SetTimer,
     SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateAcceleratorW,
@@ -38,14 +38,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
     CB_GETDROPPEDSTATE, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW,
     DLGC_WANTMESSAGE, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, FCONTROL, FSHIFT, FVIRTKEY,
-    GWL_EXSTYLE, HACCEL, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
+    GWL_EXSTYLE, HACCEL, HMENU, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
     LBN_DBLCLK, LBN_SELCHANGE, LBS_NOTIFY, LB_GETITEMRECT, LB_ITEMFROMPOINT, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE,
     WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_HOTKEY, WM_HSCROLL,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_NOTIFY, WM_NULL, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_NOTIFY, WM_NULL, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND,
     WM_TIMER, WM_VSCROLL, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_DISABLED,
     WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -84,9 +84,13 @@ use crate::core::utils::{
 };
 use crate::network::{innertube, lyrics, sponsorblock, stream_proxy, ytdlp};
 
+mod account_tab;
+use account_tab::AccountTab;
+
 const TIMER_TICK_ID: usize = 1;
 const TIMER_CLIPBOARD_ID: usize = 2;
 const TIMER_SUGGESTIONS_ID: usize = 3;
+const TIMER_ACCOUNT_ID: usize = 4;
 const EN_CHANGE_CODE: u32 = 0x0300;
 const SC_MINIMIZE_CMD: usize = 0xF020;
 
@@ -130,7 +134,24 @@ const CMD_SHOW_README: usize = 1044;
 const CMD_SHOW_CHANGELOG: usize = 1045;
 const CMD_CHANGE_AUDIO_TRACK: usize = 1046;
 const CMD_SEARCH_HISTORY: usize = 1047;
-const CMD_TAB_BASE: usize = 1100; // 1100..1108 for Ctrl+1..Ctrl+9
+const CMD_YT_LIKE: usize = 1048;
+const CMD_YT_DISLIKE: usize = 1049;
+const CMD_YT_WATCH_LATER: usize = 1050;
+const CMD_YT_SAVE_TO: usize = 1051;
+const CMD_YT_SUBSCRIBE: usize = 1052;
+const CMD_YT_OPEN: usize = 1053;
+const CMD_TAB_BASE: usize = 1100; // 1100..1109 for Ctrl+1..Ctrl+9 and Ctrl+0
+const MAX_TAB_SHORTCUTS: usize = 10;
+
+// Context menu items for the signed-in account
+const MENU_YT_LIKE: usize = 20;
+const MENU_YT_DISLIKE: usize = 21;
+const MENU_YT_UNRATE: usize = 22;
+const MENU_YT_WATCH_LATER: usize = 23;
+const MENU_YT_SAVE_TO: usize = 24;
+const MENU_YT_SUBSCRIBE: usize = 25;
+const MENU_YT_UNSUBSCRIBE: usize = 26;
+const MENU_YT_REMOVE: usize = 27;
 
 const SEEK_INTERVAL_OPTIONS: &[(&str, i32)] = &[
     ("3 Seconds", 3),
@@ -298,6 +319,17 @@ const IDC_SET_PRESET_MUSIC: isize = 2165;
 const IDC_SET_PRESET_DISC: isize = 2166;
 const IDC_SET_PRESET_POWER: isize = 2167;
 const IDC_SET_MANAGE_TABS: isize = 2168;
+
+const IDC_ACC_SECTION: isize = 2170;
+const IDC_ACC_REFRESH: isize = 2171;
+const IDC_ACC_BACK: isize = 2172;
+const IDC_ACC_SIGN_IN: isize = 2173;
+const IDC_ACC_COOKIES: isize = 2174;
+const IDC_ACC_LIST: isize = 2175;
+const IDC_ACC_PLAY_ALL: isize = 2176;
+const IDC_ACC_MORE: isize = 2177;
+const IDC_ACC_SYNC: isize = 2178;
+
 const IDC_SET_FEAT_BASE: isize = 2200; // 2200..2239
 
 const IDC_HELP_SHORTCUTS: isize = 2130;
@@ -364,7 +396,12 @@ struct MainUi {
     fav_pl_combo: HWND,
     fav_list: HWND,
 
+    // My YouTube tab
+    acc: AccountTab,
+
     // Runtime guards & trackers (UI thread only)
+    /// The control that had the focus when the window became inactive.
+    last_focus: Cell<HWND>,
     clipboard_prompt_open: Cell<bool>,
     url_refresh_in_flight: Cell<bool>,
     stream_request_id: Cell<u64>,
@@ -701,6 +738,9 @@ fn create_accelerators() -> HACCEL {
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'7' as u16, cmd: (CMD_TAB_BASE + 6) as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'8' as u16, cmd: (CMD_TAB_BASE + 7) as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'9' as u16, cmd: (CMD_TAB_BASE + 8) as u16 },
+        ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'0' as u16, cmd: (CMD_TAB_BASE + 9) as u16 },
+        ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'L' as u16, cmd: CMD_YT_LIKE as u16 },
+        ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'W' as u16, cmd: CMD_YT_WATCH_LATER as u16 },
     ];
     unsafe { CreateAcceleratorTableW(&entries).unwrap_or_default() }
 }
@@ -772,6 +812,16 @@ fn build_menus(hwnd: HWND) {
         let _ = AppendMenuW(m_audio, MF_STRING, CMD_CYCLE_BASS, PCWSTR(wide(&t("Cycle Bass Boost\tCtrl+Shift+B")).as_ptr()));
         let _ = AppendMenuW(m_audio, MF_STRING, CMD_TOGGLE_VOCAL, PCWSTR(wide(&t("Toggle Vocal Clarity\tCtrl+Shift+V")).as_ptr()));
         let _ = AppendMenuW(bar, MF_POPUP, m_audio.0 as usize, PCWSTR(wide(&t("&Audio")).as_ptr()));
+
+        let m_youtube = CreatePopupMenu().unwrap();
+        let _ = AppendMenuW(m_youtube, MF_STRING, CMD_YT_OPEN, PCWSTR(wide(&t("Open My YouTube")).as_ptr()));
+        let _ = AppendMenuW(m_youtube, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(m_youtube, MF_STRING, CMD_YT_LIKE, PCWSTR(wide(&t("Like Current Video\tCtrl+L")).as_ptr()));
+        let _ = AppendMenuW(m_youtube, MF_STRING, CMD_YT_DISLIKE, PCWSTR(wide(&t("Dislike Current Video")).as_ptr()));
+        let _ = AppendMenuW(m_youtube, MF_STRING, CMD_YT_WATCH_LATER, PCWSTR(wide(&t("Save Current Video to Watch Later\tCtrl+Shift+W")).as_ptr()));
+        let _ = AppendMenuW(m_youtube, MF_STRING, CMD_YT_SAVE_TO, PCWSTR(wide(&t("Save Current Video to YouTube Playlist...")).as_ptr()));
+        let _ = AppendMenuW(m_youtube, MF_STRING, CMD_YT_SUBSCRIBE, PCWSTR(wide(&t("Subscribe to Current Channel")).as_ptr()));
+        let _ = AppendMenuW(bar, MF_POPUP, m_youtube.0 as usize, PCWSTR(wide(&t("&YouTube")).as_ptr()));
 
         let m_tools = CreatePopupMenu().unwrap();
         let _ = AppendMenuW(m_tools, MF_STRING, CMD_OPEN_DOWNLOADER, PCWSTR(wide(&t("YouTube Downloader...\tCtrl+D")).as_ptr()));
@@ -978,8 +1028,17 @@ unsafe extern "system" fn track_listbox_subclass_proc(
                 } else if id == IDC_HIST_LIST {
                     ui.handle_control_click(IDC_HIST_REMOVE, 0);
                     return LRESULT(0);
+                } else if id == IDC_ACC_LIST {
+                    ui.remove_selected_account_track();
+                    return LRESULT(0);
                 }
             }
+        }
+        WM_KEYDOWN if wparam.0 == VK_BACK.0 as usize && GetDlgCtrlID(hwnd) as isize == IDC_ACC_LIST => {
+            if let Some(ui) = current_ui() {
+                ui.account_go_back();
+            }
+            return LRESULT(0);
         }
         WM_KEYDOWN if wparam.0 == b'C' as usize => {
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
@@ -1132,8 +1191,8 @@ fn build_ui(
     );
 
     for (idx, key) in tab_keys.iter().enumerate() {
-        let hint = if idx < 9 {
-            format!(" (Ctrl+{})", idx + 1)
+        let hint = if idx < MAX_TAB_SHORTCUTS {
+            format!(" (Ctrl+{})", (idx + 1) % 10)
         } else {
             String::new()
         };
@@ -1195,6 +1254,7 @@ fn build_ui(
     let mut hist_list = HWND::default();
     let mut fav_pl_combo = HWND::default();
     let mut fav_list = HWND::default();
+    let mut acc = AccountTab::hidden();
     let mut lyr_title = HWND::default();
     let mut lyr_artist = HWND::default();
     let mut lyr_no_artist = HWND::default();
@@ -1365,6 +1425,7 @@ fn build_ui(
                 create_control("BUTTON", &t("Import M3U/PLS"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 489, 492, 125, 30, p, IDC_FAV_IMPORT_M3U, font);
                 create_control("BUTTON", &t("Export M3U/PLS"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 620, 492, 125, 30, p, IDC_FAV_EXPORT_M3U, font);
             }
+            "account" => acc = AccountTab::build(p, font, settings.sync_watch_history),
             "lyrics" => {
                 create_control("STATIC", &t("Song Title:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 12, 85, 22, p, 0, font);
                 lyr_title = create_control("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 96, 8, 290, 26, p, IDC_LYR_TITLE, font);
@@ -1731,6 +1792,8 @@ fn build_ui(
         hist_filtered_indices: RefCell::new(Vec::new()),
         fav_pl_combo,
         fav_list,
+        acc,
+        last_focus: Cell::new(HWND::default()),
         clipboard_prompt_open: Cell::new(false),
         url_refresh_in_flight: Cell::new(false),
         stream_request_id: Cell::new(0),
@@ -1792,6 +1855,7 @@ fn build_ui(
     ui.refresh_favorites_list();
     ui.refresh_player_flags();
     ui.refresh_favorite_button();
+    ui.refresh_account_controls();
     ui
 }
 
@@ -1906,6 +1970,22 @@ impl MainUi {
         false
     }
 
+    /// Puts the focus back where it was, or on the main control of the open tab.
+    fn restore_focus(&self) {
+        let usable = |hwnd: HWND| unsafe {
+            !hwnd.0.is_null() && IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() && IsWindowEnabled(hwnd).as_bool()
+        };
+        let mut target = self.last_focus.get();
+        if !usable(target) {
+            target = self.active_tab_key().map(|key| self.primary_control_for_tab(key)).unwrap_or_default();
+        }
+        if usable(target) {
+            unsafe {
+                let _ = SetFocus(target);
+            }
+        }
+    }
+
     fn primary_control_for_tab(&self, key: &str) -> HWND {
         match key {
             "youtube" => self.yt_query,
@@ -1914,6 +1994,7 @@ impl MainUi {
             "audio_player" => self.pl_play_pause,
             "history" => self.hist_list,
             "favorites" => self.fav_list,
+            "account" => self.acc.first_control(),
             "lyrics" => self.lyr_title,
             "settings" => self.set_sidebar,
             "help" => self.help_text,
@@ -1947,6 +2028,8 @@ impl MainUi {
                 self.refresh_favorites_list();
             } else if key == "settings" {
                 self.sync_settings_to_ui();
+            } else if key == "account" {
+                self.open_account_tab();
             } else if key == "discovery" && !self.discovery_loaded.get() {
                 self.discovery_loaded.set(true);
                 self.load_discovery_combined();
@@ -1957,8 +2040,17 @@ impl MainUi {
                     self.refresh_radar();
                 }
             }
-            if move_focus {
-                let target = self.primary_control_for_tab(key);
+            // Focus must not stay on a control of the tab that was just hidden.
+            let focus_hidden = unsafe {
+                let focused = GetFocus();
+                !focused.0.is_null() && IsChild(self.hwnd, focused).as_bool() && !IsWindowVisible(focused).as_bool()
+            };
+            if move_focus || focus_hidden {
+                let target = if !move_focus && key == "youtube" {
+                    self.yt_results
+                } else {
+                    self.primary_control_for_tab(key)
+                };
                 if !target.0.is_null() {
                     unsafe {
                         let _ = SetFocus(target);
@@ -2608,14 +2700,14 @@ impl MainUi {
         next
     }
 
+    /// Plays a track the user picked, which also ends Radio mode.
     fn play_track(&self, track: TrackItem, video_mode: bool) {
+        self.state.lock().unwrap().radio_mode = false;
         self.play_track_at(track, video_mode || self.video_hwnd.get().is_some(), None);
     }
 
     fn play_track_at(&self, mut track: TrackItem, video_mode: bool, resume_ms: Option<i64>) {
-        if track.timestamp.is_empty() {
-            track.timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        }
+        track.timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let video_id = get_youtube_video_id(&track.url);
         let request_id = self.next_stream_request();
         self.url_refresh_in_flight.set(false);
@@ -2739,7 +2831,8 @@ impl MainUi {
             }
         }
 
-        if auto_lyrics && !track.title.is_empty() {
+        // A pasted link has no title yet. Its lyrics are searched once the title is known.
+        if auto_lyrics && has_real_title(&track) {
             self.start_lyrics_search(track.title.clone(), track.uploader.clone());
         }
 
@@ -2915,7 +3008,7 @@ impl MainUi {
                 st.is_track_ended = true;
                 return;
             }
-            if !st.radio_mode && st.settings.repeat_mode == REPEAT_MODE_ONE {
+            if auto_ended && !st.radio_mode && st.settings.repeat_mode == REPEAT_MODE_ONE {
                 st.current_track.clone()
             } else if !st.queue.is_empty() {
                 let chosen = if st.settings.shuffle_mode {
@@ -2931,7 +3024,7 @@ impl MainUi {
                 }
                 chosen
             } else if st.radio_mode && !st.related_videos.is_empty() {
-                Some(st.related_videos.remove(0))
+                take_fresh_track(&mut st.related_videos, &self.previous_tracks.borrow())
             } else if st.settings.autoplay_enabled || st.settings.repeat_mode == REPEAT_MODE_ALL {
                 let cur_url = st.current_track.as_ref().map(|t| t.url.clone());
                 let from_results = if let Some(ref u) = cur_url {
@@ -2960,7 +3053,7 @@ impl MainUi {
                 if from_results.is_some() {
                     from_results
                 } else if st.settings.autoplay_enabled && !st.related_videos.is_empty() {
-                    Some(st.related_videos.remove(0))
+                    take_fresh_track(&mut st.related_videos, &self.previous_tracks.borrow())
                 } else if !st.radio_mode && st.settings.repeat_mode == REPEAT_MODE_ALL {
                     st.current_track.clone()
                 } else {
@@ -3001,6 +3094,7 @@ impl MainUi {
         } else {
             String::new()
         };
+        let selected = listbox_get_sel(self.hist_list);
         listbox_clear(self.hist_list);
         let mut indices = Vec::new();
         let rows: Vec<String> = {
@@ -3032,6 +3126,35 @@ impl MainUi {
         }
         for row in &rows {
             listbox_add(self.hist_list, row);
+        }
+        if let Some(idx) = selected {
+            listbox_set_sel(self.hist_list, idx.min(rows.len() - 1));
+        }
+    }
+
+    /// Fills in what YouTube told about a track that was played from a pasted link.
+    fn update_history_entry(&self, track: &TrackItem) {
+        let (changed, search_lyrics) = {
+            let mut st = self.state.lock().unwrap();
+            let auto_lyrics = st.settings.auto_fetch_lyrics;
+            let Some(entry) = st.settings.play_history.iter_mut().rev().find(|entry| entry.url == track.url) else {
+                return;
+            };
+            let had_title = has_real_title(entry);
+            let changed = entry.title != track.title || entry.uploader != track.uploader || entry.duration != track.duration;
+            if changed {
+                entry.title = track.title.clone();
+                entry.uploader = track.uploader.clone();
+                entry.duration = track.duration;
+                save_settings_debounced(&st.settings);
+            }
+            (changed, auto_lyrics && !had_title && has_real_title(track))
+        };
+        if changed {
+            self.refresh_history_list();
+        }
+        if search_lyrics {
+            self.start_lyrics_search(track.title.clone(), track.uploader.clone());
         }
     }
 
@@ -3065,6 +3188,7 @@ impl MainUi {
         if self.fav_list.0.is_null() {
             return;
         }
+        let selected = listbox_get_sel(self.fav_list);
         listbox_clear(self.fav_list);
         let (items, is_playlist) = {
             let st = self.state.lock().unwrap();
@@ -3087,6 +3211,9 @@ impl MainUi {
         }
         for item in &items {
             listbox_add(self.fav_list, &format!("{} - {}", item.title, item.uploader));
+        }
+        if let Some(idx) = selected {
+            listbox_set_sel(self.fav_list, idx.min(items.len() - 1));
         }
     }
 
@@ -3113,7 +3240,7 @@ impl MainUi {
         } else {
             off_txt.clone()
         };
-        let line = format!(
+        let line = tf(
             "Spatial: {} | EQ: {} | Bass: {}% | Vocal: {} | Mono: {} | Lossless: {} | Repeat: {} | Shuffle: {} | {}",
             spatial_label,
             if s.equalizer_enabled { &on_txt } else { &off_txt },
@@ -3182,6 +3309,14 @@ impl MainUi {
                         let _ = self.tx.send(waiting);
                     }
                 }
+                UiEvent::AccountSignIn(result) => self.on_account_sign_in(result),
+                UiEvent::AccountPage { request_id, append, result } => {
+                    self.on_account_page(request_id, append, result);
+                }
+                UiEvent::AccountActionDone { track, action, result } => {
+                    self.on_account_action(track, action, result);
+                }
+                UiEvent::AccountSaveTargets { track, result } => self.on_account_save_targets(track, result),
                 UiEvent::SuggestionsDone(list) => {
                     let count = list.len();
                     self.state.lock().unwrap().search_suggestions = list;
@@ -3458,8 +3593,11 @@ impl MainUi {
                                 None
                             }
                         });
+                        // A live broadcast always continues from now, because older parts disappear.
+                        let is_live = track.duration == 0 && stream_url.contains("m3u8");
                         let start_ms = requested_resume
                             .or_else(|| saved_pos.filter(|&pos| pos > 3000 || is_silent_refresh))
+                            .filter(|_| !is_live)
                             .unwrap_or(0);
                         st.stream_progress_at = Some(Instant::now());
                         st.last_known_pos_ms = start_ms;
@@ -3497,6 +3635,8 @@ impl MainUi {
                             } else {
                                 self.set_status(&tf("Playing: {}", &[&track.title]));
                                 nvda::speak(&tf("Now playing {}", &[&track.title]));
+                                self.update_history_entry(&track);
+                                self.sync_watch_history(&track);
                                 if let Ok(st) = self.state.lock() {
                                     sound_fx::play(&st.settings, "load_complete");
                                     if st.tray_active {
@@ -4149,13 +4289,16 @@ impl MainUi {
     }
 
     fn handle_command(&self, cmd: usize) {
-        if cmd >= CMD_TAB_BASE && cmd < CMD_TAB_BASE + 9 {
+        if cmd >= CMD_TAB_BASE && cmd < CMD_TAB_BASE + MAX_TAB_SHORTCUTS {
             self.switch_tab(cmd - CMD_TAB_BASE, true);
             return;
         }
 
         match cmd {
             CMD_EXIT => unsafe { let _ = DestroyWindow(self.hwnd); },
+            CMD_YT_LIKE | CMD_YT_DISLIKE | CMD_YT_WATCH_LATER | CMD_YT_SAVE_TO | CMD_YT_SUBSCRIBE | CMD_YT_OPEN => {
+                self.run_account_command(cmd);
+            }
             CMD_COMMAND_PALETTE => {
                 let commands = vec![
                     (CMD_PLAY_PAUSE, t("Playback: Play / Pause (Ctrl+P)")),
@@ -4177,6 +4320,12 @@ impl MainUi {
                     (CMD_ADD_BOOKMARK, t("Playback: Add Bookmark (Ctrl+B)")),
                     (CMD_OPEN_BOOKMARKS, t("Playback: Open Bookmarks List")),
                     (CMD_VIDEO_WINDOW, t("Playback: Open Video Player Window")),
+                    (CMD_YT_OPEN, t("YouTube: Open My YouTube")),
+                    (CMD_YT_LIKE, t("YouTube: Like Current Video (Ctrl+L)")),
+                    (CMD_YT_DISLIKE, t("YouTube: Dislike Current Video")),
+                    (CMD_YT_WATCH_LATER, t("YouTube: Save Current Video to Watch Later (Ctrl+Shift+W)")),
+                    (CMD_YT_SAVE_TO, t("YouTube: Save Current Video to YouTube Playlist")),
+                    (CMD_YT_SUBSCRIBE, t("YouTube: Subscribe to Current Channel")),
                     (CMD_CHECK_UPDATES, t("Help: Check for Updates")),
                     (CMD_UPDATE_YTDLP, t("Tools: Update yt-dlp Component")),
                 ];
@@ -4311,7 +4460,9 @@ impl MainUi {
                     v
                 };
                 unsafe { SendMessageW(self.pl_vol, TBM_SETPOS, WPARAM(1), LPARAM(v as isize)); }
-                nvda::speak(&format!("Volume {}%", v));
+                trackbar_set_pos(self.set_volume, v);
+                set_text(self.set_volume_lbl, &format!("{} ({}%):", t("Volume"), v));
+                nvda::speak(&tf("Volume {}%", &[&v]));
             }
             CMD_VOL_DOWN => {
                 let v = {
@@ -4323,7 +4474,9 @@ impl MainUi {
                     v
                 };
                 unsafe { SendMessageW(self.pl_vol, TBM_SETPOS, WPARAM(1), LPARAM(v as isize)); }
-                nvda::speak(&format!("Volume {}%", v));
+                trackbar_set_pos(self.set_volume, v);
+                set_text(self.set_volume_lbl, &format!("{} ({}%):", t("Volume"), v));
+                nvda::speak(&tf("Volume {}%", &[&v]));
             }
             CMD_NEXT_TRACK => self.play_next_in_queue(false),
             CMD_PREV_TRACK => {
@@ -4334,7 +4487,7 @@ impl MainUi {
                 let prev = pop_previous_track(&mut self.previous_tracks.borrow_mut(), current_url.as_deref());
                 if let Some(track) = prev {
                     let remaining = self.previous_tracks.borrow().len();
-                    self.play_track(track, false);
+                    self.play_track_at(track, self.video_hwnd.get().is_some(), None);
                     // Going back must not make the track we just left the previous one.
                     self.previous_tracks.borrow_mut().truncate(remaining);
                 } else {
@@ -4373,6 +4526,7 @@ impl MainUi {
                     save_settings_debounced(&st.settings);
                     st.settings.mono_audio
                 };
+                checkbox_set(self.set_mono, on);
                 self.refresh_player_flags();
                 nvda::speak(&t(if on { "Mono Audio On" } else { "Mono Audio Off" }));
             }
@@ -4394,10 +4548,10 @@ impl MainUi {
                     if lossless {
                         tf("Spatial: {} (disable Lossless mode to hear DSP)", &[&preset])
                     } else {
-                        format!("Spatial: {}", preset)
+                        tf("Spatial: {}", &[&preset])
                     }
                 } else {
-                    "Spatial: Off".to_string()
+                    t("Spatial: Off")
                 };
                 self.set_status(&status);
                 nvda::speak(&status);
@@ -4409,9 +4563,9 @@ impl MainUi {
                 let status = {
                     let st = self.state.lock().unwrap();
                     if st.settings.spatial_audio_enabled {
-                        format!("Spatial: {}", st.settings.spatial_audio_preset)
+                        tf("Spatial: {}", &[&st.settings.spatial_audio_preset])
                     } else {
-                        "Spatial: Off".to_string()
+                        t("Spatial: Off")
                     }
                 };
                 self.set_status(&status);
@@ -4419,6 +4573,7 @@ impl MainUi {
             CMD_OPEN_EQ => {
                 show_equalizer_dialog(self.hwnd, self.font, self.state.clone());
                 self.refresh_player_flags();
+                self.sync_settings_to_ui();
             }
             CMD_TOGGLE_LOSSLESS => {
                 let target = !self.state.lock().unwrap().settings.lossless_mode;
@@ -4438,7 +4593,9 @@ impl MainUi {
                     st.settings.bass_boost
                 };
                 self.refresh_player_flags();
-                nvda::speak(&format!("Bass Boost {}%", val));
+                trackbar_set_pos(self.set_bass, val);
+                set_text(self.set_bass_lbl, &format!("{} ({}%):", t("Bass Boost"), val));
+                nvda::speak(&tf("Bass Boost {}%", &[&val]));
             }
             CMD_TOGGLE_VOCAL => {
                 let on = {
@@ -4448,6 +4605,7 @@ impl MainUi {
                     save_settings_debounced(&st.settings);
                     st.settings.vocal_clarity_enabled
                 };
+                checkbox_set(self.set_vocal, on);
                 self.refresh_player_flags();
                 nvda::speak(&t(if on { "Vocal Clarity On" } else { "Vocal Clarity Off" }));
             }
@@ -4509,7 +4667,7 @@ impl MainUi {
             }
             CMD_OPEN_QUEUE => {
                 if let Some(track) = show_queue_manager_dialog(self.hwnd, self.font, self.state.clone()) {
-                    self.play_track(track, false);
+                    self.play_track_at(track, self.video_hwnd.get().is_some(), None);
                 }
             }
             CMD_ADD_BOOKMARK => {
@@ -4847,7 +5005,9 @@ impl MainUi {
                     t("Ctrl+Shift+Q: Up-Next Queue"),
                     t("Ctrl+B: Add Bookmark"),
                     t("Ctrl+H / Ctrl+[ / Ctrl+]: Chapters"),
-                    t("Ctrl+1 .. Ctrl+9: Switch Tabs"),
+                    t("Ctrl+L: Like Current Video on YouTube"),
+                    t("Ctrl+Shift+W: Save Current Video to Watch Later"),
+                    t("Ctrl+1 .. Ctrl+9, Ctrl+0: Switch Tabs"),
                 ]
                 .join("\n");
                 show_text_viewer(self.hwnd, self.font, &t("Keyboard Shortcuts"), &shortcuts);
@@ -4872,6 +5032,7 @@ impl MainUi {
 
     fn handle_control_click(&self, id: isize, code: u32) {
         match id {
+            IDC_ACC_SECTION..=IDC_ACC_SYNC => self.handle_account_control(id, code),
             IDC_YT_QUERY if code == EN_CHANGE_CODE => self.trigger_suggestions_debounce(),
             IDC_YT_SEARCH_BTN => self.start_search(false),
             IDC_YT_MORE_BTN => self.start_search(true),
@@ -5689,6 +5850,8 @@ impl MainUi {
             st.radar_items.get(idx).cloned()
         } else if src == self.hist_list {
             hist_orig.and_then(|orig| st.settings.play_history.get(orig).cloned())
+        } else if src == self.acc.list {
+            self.account_track(idx)
         } else if src == self.fav_list {
             if let Some(ref pl_name) = st.active_playlist_name {
                 st.playlists.tracks(pl_name).into_iter().nth(idx)
@@ -5707,7 +5870,8 @@ impl MainUi {
                 || hwnd == self.disc_list
                 || hwnd == self.radar_list
                 || hwnd == self.hist_list
-                || hwnd == self.fav_list)
+                || hwnd == self.fav_list
+                || hwnd == self.acc.list)
     }
 
     fn handle_context_menu(&self, src: HWND, x: i32, y: i32) -> bool {
@@ -5782,7 +5946,9 @@ impl MainUi {
             let _ = AppendMenuW(menu, MF_STRING, 5, PCWSTR(wide(&t("Add to Playlist...")).as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, 6, PCWSTR(wide(&t("Download")).as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, 7, PCWSTR(wide(&t("View Channel Videos")).as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 8, PCWSTR(wide(&t("Start Radio")).as_ptr()));
+            let radio_on = self.state.lock().unwrap().radio_mode;
+            let radio_label = t(if radio_on { "Stop Radio" } else { "Start Radio" });
+            let _ = AppendMenuW(menu, MF_STRING, 8, PCWSTR(wide(&radio_label).as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, 9, PCWSTR(wide(&t("Video Comments")).as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, 10, PCWSTR(wide(&t("Open Video in Browser")).as_ptr()));
@@ -5794,6 +5960,8 @@ impl MainUi {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, 15, PCWSTR(wide(&t("Remove from History")).as_ptr()));
             }
+
+            self.append_account_menu(menu, src);
 
             let chosen = TrackPopupMenu(
                 menu,
@@ -5951,6 +6119,11 @@ impl MainUi {
                     } else {
                         nvda::speak(&t("No channel ID available for this item"));
                     }
+                }
+                MENU_YT_LIKE..=MENU_YT_REMOVE => self.run_account_menu_item(chosen, track),
+                8 if radio_on => {
+                    self.state.lock().unwrap().radio_mode = false;
+                    nvda::speak(&t("Radio mode stopped"));
                 }
                 8 => {
                     let (same_track, ended) = {
@@ -6284,9 +6457,28 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     ui.on_clipboard_tick();
                 } else if wparam.0 == TIMER_SUGGESTIONS_ID {
                     ui.fetch_suggestions_now();
+                } else if wparam.0 == TIMER_ACCOUNT_ID {
+                    ui.apply_account_section();
                 }
             }
             return LRESULT(0);
+        }
+        // Windows gives the focus to the main window itself after Alt+Tab, where the keyboard does nothing.
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                let focused = GetFocus();
+                if let Some(ui) = current_ui() {
+                    if IsChild(hwnd, focused).as_bool() {
+                        ui.last_focus.set(focused);
+                    }
+                }
+            }
+        }
+        WM_SETFOCUS => {
+            if let Some(ui) = current_ui() {
+                ui.restore_focus();
+                return LRESULT(0);
+            }
         }
         WM_SYSCOMMAND => {
             if (wparam.0 & 0xFFF0) == SC_MINIMIZE_CMD {
@@ -6507,6 +6699,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let _ = KillTimer(hwnd, TIMER_TICK_ID);
             let _ = KillTimer(hwnd, TIMER_CLIPBOARD_ID);
             let _ = KillTimer(hwnd, TIMER_SUGGESTIONS_ID);
+            let _ = KillTimer(hwnd, TIMER_ACCOUNT_ID);
             unregister_global_hotkeys(hwnd);
             remove_tray(hwnd);
             let taken = APP.with(|c| c.borrow_mut().take());
@@ -6552,6 +6745,21 @@ fn has_stream_stalled(state: PlayerState, last_progress: Option<Instant>) -> boo
 /// A track that was played to its last seconds starts over instead of ending right away.
 fn is_finished_position(position_ms: i64, duration_secs: u64) -> bool {
     duration_secs > 0 && position_ms >= (duration_secs as i64).saturating_mul(1000) - 5_000
+}
+
+/// A track from a pasted link only has its address as title until YouTube answers.
+fn has_real_title(track: &TrackItem) -> bool {
+    !track.title.is_empty() && !track.title.starts_with("http")
+}
+
+/// Takes the first related video that was not played recently. YouTube often suggests the previous
+/// video first, so taking just any would switch between the same two forever.
+fn take_fresh_track(related: &mut Vec<TrackItem>, played: &[TrackItem]) -> Option<TrackItem> {
+    let played_ids: HashSet<String> = played.iter().filter_map(|track| get_youtube_video_id(&track.url)).collect();
+    let fresh = related
+        .iter()
+        .position(|track| get_youtube_video_id(&track.url).is_none_or(|id| !played_ids.contains(&id)));
+    (!related.is_empty()).then(|| related.remove(fresh.unwrap_or(0)))
 }
 
 fn remember_previous_track(previous: &mut Vec<TrackItem>, track: &TrackItem) {

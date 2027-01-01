@@ -8,7 +8,7 @@ use reqwest::blocking::Client;
 use serde_json::{json, Value};
 
 use crate::core::settings::TrackItem;
-use crate::core::utils::parse_duration_str;
+use crate::core::utils::{get_youtube_video_id, parse_duration_str};
 use crate::network::stream_proxy;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -20,6 +20,8 @@ const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
 const VERIFIED_VISITOR_DATA_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 /// YouTube only serves the first minute or so to some sessions, so try a few before giving up.
 const MAX_VISITOR_ROTATIONS: u8 = 5;
+/// YouTube sends playlists in pages of 100 and allows at most 5,000 videos in one.
+const MAX_PLAYLIST_PAGES: usize = 50;
 
 static SHARED_CLIENT: OnceLock<Client> = OnceLock::new();
 static FAST_PLAYER_CLIENT: OnceLock<Client> = OnceLock::new();
@@ -529,6 +531,63 @@ pub fn parse_player_audio_stream_with_lang(
         active_audio_track_id: chosen.id,
         audio_tracks,
     })
+}
+
+/// Live broadcasts are cut into short segments. Their direct URLs only return the newest few seconds.
+fn is_segmented_stream(val: &Value) -> bool {
+    val.pointer("/videoDetails/isLive").and_then(Value::as_bool) == Some(true)
+        || val
+            .pointer("/streamingData/adaptiveFormats")
+            .and_then(Value::as_array)
+            .is_some_and(|formats| formats.iter().any(|f| f.get("targetDurationSec").is_some()))
+}
+
+/// Reads the HLS manifest that keeps a live broadcast playing. It has no content length, so it is
+/// never sent through the local Range proxy.
+fn parse_live_stream(val: &Value) -> Option<FastAudioStream> {
+    if val.pointer("/playabilityStatus/status").and_then(Value::as_str) != Some("OK") {
+        return None;
+    }
+    let manifest = val
+        .pointer("/streamingData/hlsManifestUrl")
+        .and_then(Value::as_str)
+        .filter(|url| url.starts_with("http"))?;
+    let detail = |key: &str| {
+        val.get("videoDetails")
+            .and_then(|d| d.get(key))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let is_live = val.pointer("/videoDetails/isLive").and_then(Value::as_bool) == Some(true);
+    Some(FastAudioStream {
+        stream_url: manifest.to_string(),
+        title: detail("title").unwrap_or("Unknown Title").to_string(),
+        uploader: detail("author").unwrap_or("Unknown Artist").to_string(),
+        // A running broadcast has no end that playback could stop short of.
+        duration_secs: if is_live {
+            0
+        } else {
+            detail("lengthSeconds").and_then(|s| s.parse().ok()).unwrap_or(0)
+        },
+        content_length: None,
+        mime_type: "application/vnd.apple.mpegurl".to_string(),
+        user_agent: String::new(),
+        audio_tracks: Vec::new(),
+        active_audio_track_id: String::new(),
+    })
+}
+
+/// Plays only the audio of a live broadcast when its manifest lists that separately.
+fn apply_live_audio_tracks(
+    stream: &mut FastAudioStream,
+    tracks: Vec<AudioTrackOption>,
+    preferred_lang: &str,
+) {
+    if let Some(chosen) = select_audio_track(&tracks, preferred_lang).cloned() {
+        stream.stream_url = chosen.url;
+        stream.active_audio_track_id = chosen.id;
+        stream.audio_tracks = tracks;
+    }
 }
 
 /// Parses an InnerTube `/youtubei/v1/player` JSON payload using the default audio track.
@@ -1140,6 +1199,21 @@ pub fn resolve_audio_stream_fast_with_lang(
                     break;
                 }
             };
+            if is_segmented_stream(&val) {
+                let Some(mut live) = parse_live_stream(&val) else {
+                    last_err = "No playable live stream available".to_string();
+                    break;
+                };
+                live.user_agent = kind.user_agent().to_string();
+                let tracks = fetch_hls_audio_tracks(
+                    client,
+                    &live.stream_url,
+                    &live.user_agent,
+                    prefer_high_bitrate,
+                );
+                apply_live_audio_tracks(&mut live, tracks, preferred_lang);
+                return Ok(live);
+            }
             let Some(mut stream) =
                 parse_player_audio_stream_with_lang(&val, prefer_high_bitrate, preferred_lang)
             else {
@@ -1320,6 +1394,9 @@ pub struct FastVideoStream {
 /// Extracts the best H.264 video up to 360p, or the smallest one above it, plus the default audio.
 pub fn parse_player_split_video_stream(val: &Value) -> Option<FastVideoStream> {
     const MAX_HEIGHT: u64 = 360;
+    if is_segmented_stream(val) {
+        return None;
+    }
     let audio = parse_player_audio_stream(val, true)?;
     let (_, url, content_length) = val
         .pointer("/streamingData/adaptiveFormats")?
@@ -1614,33 +1691,76 @@ fn resolve_channel_browse_id(client: &Client, channel_identifier: &str) -> Resul
         .ok_or_else(|| "Could not find channel ID from handle page".to_string())
 }
 
-fn find_continuation_token_recursive(val: &Value) -> Option<String> {
-    match val {
-        Value::Object(map) => {
-            if let Some(tok) = map
-                .get("continuationItemRenderer")
-                .and_then(|c| c.pointer("/continuationEndpoint/continuationCommand/token"))
+/// Reads the token out of a "load the next page" item, in the old and the new layout.
+fn continuation_item_token(item: &Value) -> Option<String> {
+    fn token(val: &Value) -> Option<&str> {
+        match val {
+            Value::Object(map) => map
+                .get("continuationCommand")
+                .and_then(|c| c.get("token"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
-            {
-                return Some(tok.to_string());
-            }
-            for v in map.values() {
-                if let Some(tok) = find_continuation_token_recursive(v) {
-                    return Some(tok);
-                }
-            }
-            None
+                .or_else(|| map.values().find_map(token)),
+            Value::Array(items) => items.iter().find_map(token),
+            _ => None,
         }
-        Value::Array(arr) => {
-            for v in arr {
-                if let Some(tok) = find_continuation_token_recursive(v) {
-                    return Some(tok);
-                }
-            }
-            None
-        }
+    }
+    item.get("continuationItemRenderer")
+        .or_else(|| item.get("continuationItemViewModel"))
+        .and_then(token)
+        .map(str::to_string)
+}
+
+fn find_continuation_token_recursive(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => continuation_item_token(val)
+            .or_else(|| map.values().find_map(find_continuation_token_recursive)),
+        Value::Array(arr) => arr.iter().find_map(find_continuation_token_recursive),
         _ => None,
+    }
+}
+
+/// Finds the token for the next page of the list itself. A playlist page can carry a second token for
+/// suggestions below it, so for playlists only a token that directly follows videos counts.
+pub(super) fn page_continuation_token(val: &Value, is_playlist: bool) -> Option<String> {
+    fn is_video(item: &Value) -> bool {
+        ["lockupViewModel", "playlistVideoRenderer", "videoRenderer"].iter().any(|key| item.get(*key).is_some())
+    }
+    fn walk(val: &Value, is_playlist: bool) -> Option<String> {
+        match val {
+            Value::Object(map) => map.values().find_map(|v| walk(v, is_playlist)),
+            Value::Array(items) => items.iter().find_map(|v| walk(v, is_playlist)).or_else(|| {
+                let token = items.iter().rev().find_map(continuation_item_token)?;
+                let follows_items = if is_playlist { items.iter().any(is_video) } else { items.len() > 1 };
+                follows_items.then_some(token)
+            }),
+            _ => None,
+        }
+    }
+    ["contents", "onResponseReceivedActions", "onResponseReceivedCommands", "onResponseReceivedEndpoints"]
+        .iter()
+        .find_map(|key| val.get(*key).and_then(|v| walk(v, is_playlist)))
+}
+
+/// Finds the channel a video card links to.
+fn linked_channel_id(val: &Value) -> Option<&str> {
+    match val {
+        Value::Object(map) => map
+            .get("browseEndpoint")
+            .and_then(|b| b.get("browseId"))
+            .and_then(|v| v.as_str())
+            .filter(|id| id.starts_with("UC"))
+            .or_else(|| map.values().find_map(linked_channel_id)),
+        Value::Array(items) => items.iter().find_map(linked_channel_id),
+        _ => None,
+    }
+}
+
+fn channel_page_url(channel_id: &str) -> String {
+    if channel_id.is_empty() {
+        String::new()
+    } else {
+        format!("https://www.youtube.com/channel/{}", channel_id)
     }
 }
 
@@ -1674,10 +1794,11 @@ fn parse_channel_lockup(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let uploader = if let Some(u) = meta_uploader {
-        u.to_string()
-    } else if !channel_title.is_empty() {
+    // On a channel's own page the first detail is the view count, because the channel is already known.
+    let uploader = if !channel_title.is_empty() {
         channel_title.to_string()
+    } else if let Some(u) = meta_uploader {
+        u.to_string()
     } else {
         "Unknown Artist".to_string()
     };
@@ -1704,6 +1825,16 @@ fn parse_channel_lockup(
             }
         }
     }
+    let (channel_id, channel_url) = if browse_id.is_empty() {
+        let linked = ["image", "metadata"]
+            .iter()
+            .filter_map(|key| lvm.get("metadata")?.get("lockupMetadataViewModel")?.get(*key))
+            .find_map(linked_channel_id)
+            .unwrap_or("");
+        (linked.to_string(), channel_page_url(linked))
+    } else {
+        (browse_id.to_string(), ch_url.to_string())
+    };
     Some(TrackItem {
         id: vid.to_string(),
         title,
@@ -1711,8 +1842,8 @@ fn parse_channel_lockup(
         url: format!("https://www.youtube.com/watch?v={}", vid),
         duration: parse_duration_str(&dur_str),
         duration_string: dur_str,
-        channel_id: browse_id.to_string(),
-        channel_url: ch_url.to_string(),
+        channel_id,
+        channel_url,
         timestamp: String::new(),
         source: "youtube".to_string(),
     })
@@ -2090,13 +2221,101 @@ pub fn fetch_playlist_items(playlist_url_or_id: &str) -> Result<Vec<TrackItem>, 
         return Err("Invalid playlist ID".to_string());
     }
 
+    let items = browse_playlist_items(&list_id);
+    // YouTube generates mixes while they play, so most of them have no playlist page.
+    if list_id.starts_with("RD") && !items.as_ref().is_ok_and(|items| !items.is_empty()) {
+        return fetch_mix_items(&list_id, get_youtube_video_id(playlist_url_or_id).as_deref());
+    }
+    items
+}
+
+fn fetch_mix_items(list_id: &str, video_id: Option<&str>) -> Result<Vec<TrackItem>, String> {
+    let mut payload = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20240101.00.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "playlistId": list_id
+    });
+    if let Some(id) = video_id {
+        payload["videoId"] = json!(id);
+    }
+    let val = post_json_with_retry(
+        http_client()?,
+        "https://www.youtube.com/youtubei/v1/next",
+        &[],
+        &payload,
+        "mix",
+    )?;
+    let items = parse_mix_response(&val);
+    if items.is_empty() {
+        return Err("YouTube returned no videos for this mix.".to_string());
+    }
+    Ok(items)
+}
+
+/// Reads the mix panel only, because the rest of the page lists unrelated suggestions.
+fn parse_mix_response(val: &Value) -> Vec<TrackItem> {
+    let mut items = Vec::new();
+    if let Some(panel) = val.pointer("/contents/twoColumnWatchNextResults/playlist") {
+        collect_video_renderers(panel, &mut items);
+    }
+    items
+}
+
+fn browse_playlist_items(list_id: &str) -> Result<Vec<TrackItem>, String> {
     let browse_id = if list_id.starts_with("VL") {
-        list_id
+        list_id.to_string()
     } else {
         format!("VL{}", list_id)
     };
 
     let client = http_client()?;
+    let mut out = Vec::new();
+    let mut continuation: Option<String> = None;
+    for _ in 0..MAX_PLAYLIST_PAGES {
+        let mut payload = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20240101.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            }
+        });
+        match &continuation {
+            Some(token) => payload["continuation"] = json!(token),
+            None => payload["browseId"] = json!(browse_id),
+        }
+        let val = match post_json_with_retry(
+            client,
+            "https://www.youtube.com/youtubei/v1/browse",
+            &[],
+            &payload,
+            "playlist",
+        ) {
+            Ok(val) => val,
+            // Part of a long playlist is more useful than an error.
+            Err(_) if !out.is_empty() => break,
+            Err(e) => return Err(e),
+        };
+        let loaded = out.len();
+        collect_video_renderers(&val, &mut out);
+        continuation = page_continuation_token(&val, true);
+        if continuation.is_none() || out.len() == loaded {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Looks up which channel uploaded a video.
+pub(super) fn fetch_video_channel_id(video_id: &str) -> Result<String, String> {
     let payload = json!({
         "context": {
             "client": {
@@ -2106,22 +2325,22 @@ pub fn fetch_playlist_items(playlist_url_or_id: &str) -> Result<Vec<TrackItem>, 
                 "gl": "US"
             }
         },
-        "browseId": browse_id
+        "videoId": video_id
     });
     let val = post_json_with_retry(
-        client,
-        "https://www.youtube.com/youtubei/v1/browse",
+        http_client()?,
+        "https://www.youtube.com/youtubei/v1/player",
         &[],
         &payload,
-        "playlist",
+        "channel lookup",
     )?;
-
-    let mut out = Vec::new();
-    collect_video_renderers(&val, &mut out);
-    Ok(out)
+    val.pointer("/videoDetails/channelId")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "No channel was found for this video.".to_string())
 }
 
-fn runs_text(val: &Value) -> String {
+pub(super) fn runs_text(val: &Value) -> String {
     if let Some(simple) = val.get("simpleText").and_then(|v| v.as_str()) {
         return simple.to_string();
     }
@@ -2198,16 +2417,12 @@ fn parse_video_renderer(vr: &Value) -> Option<TrackItem> {
             .unwrap_or(&Value::Null),
     );
     let duration_str = runs_text(vr.get("lengthText").unwrap_or(&Value::Null));
-    let channel_id = vr
-        .pointer("/ownerText/runs/0/navigationEndpoint/browseEndpoint/browseId")
-        .and_then(|v| v.as_str())
+    let channel_id = ["ownerText", "shortBylineText", "longBylineText"]
+        .iter()
+        .find_map(|key| vr.get(*key).and_then(linked_channel_id))
         .unwrap_or("")
         .to_string();
-    let channel_url = if !channel_id.is_empty() {
-        format!("https://www.youtube.com/channel/{}", channel_id)
-    } else {
-        String::new()
-    };
+    let channel_url = channel_page_url(&channel_id);
 
     Some(TrackItem {
         id: vid.to_string(),
@@ -2303,7 +2518,7 @@ fn collect_ytmusic_items(val: &Value, out: &mut Vec<TrackItem>, seen: &mut std::
     }
 }
 
-fn collect_video_renderers(val: &Value, out: &mut Vec<TrackItem>) {
+pub(super) fn collect_video_renderers(val: &Value, out: &mut Vec<TrackItem>) {
     match val {
         Value::Object(map) => {
             for key in [
@@ -2343,6 +2558,115 @@ fn collect_video_renderers(val: &Value, out: &mut Vec<TrackItem>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_broadcasts_use_their_manifest_instead_of_a_few_seconds() {
+        let segment = |itag: u32, mime: &str| json!({
+            "itag": itag, "mimeType": mime, "height": 360, "averageBitrate": 128000, "targetDurationSec": 5,
+            "url": format!("https://r1.googlevideo.com/videoplayback?itag={itag}")
+        });
+        let live = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "title": "News", "author": "Channel", "isLive": true, "lengthSeconds": "0" },
+            "streamingData": {
+                "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/index.m3u8",
+                "adaptiveFormats": [
+                    segment(140, "audio/mp4; codecs=\"mp4a.40.2\""),
+                    segment(134, "video/mp4; codecs=\"avc1.4d401e\"")
+                ]
+            }
+        });
+        assert!(is_segmented_stream(&live));
+        assert!(parse_player_split_video_stream(&live).is_none());
+
+        let mut stream = parse_live_stream(&live).expect("live stream");
+        assert!(stream.stream_url.ends_with("/hls_variant/index.m3u8"));
+        assert_eq!(stream.content_length, None);
+        assert_eq!(stream.duration_secs, 0);
+        apply_live_audio_tracks(&mut stream, Vec::new(), "");
+        assert!(stream.stream_url.ends_with("/hls_variant/index.m3u8"));
+        let tracks = parse_hls_audio_tracks(
+            "#EXT-X-MEDIA:URI=\"https://manifest.googlevideo.com/audio.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Default\",DEFAULT=YES",
+            true,
+        );
+        apply_live_audio_tracks(&mut stream, tracks, "");
+        assert_eq!(stream.stream_url, "https://manifest.googlevideo.com/audio.m3u8");
+        assert_eq!(stream.audio_tracks.len(), 1);
+
+        let mut offline = live.clone();
+        offline["playabilityStatus"]["status"] = json!("LIVE_STREAM_OFFLINE");
+        assert!(parse_live_stream(&offline).is_none());
+        let video = json!({ "videoDetails": { "isLive": false },
+            "streamingData": { "adaptiveFormats": [{ "itag": 140, "contentLength": "1000" }] } });
+        assert!(!is_segmented_stream(&video));
+    }
+
+    #[test]
+    fn mix_tracks_come_from_the_panel_only() {
+        let page = json!({ "contents": { "twoColumnWatchNextResults": {
+            "playlist": { "playlist": { "contents": [
+                { "playlistPanelVideoRenderer": {
+                    "videoId": "aaaaaaaaaaa",
+                    "title": { "simpleText": "First" },
+                    "shortBylineText": { "runs": [{ "text": "Artist" }] },
+                    "lengthText": { "simpleText": "3:34" }
+                } },
+                { "playlistPanelVideoRenderer": { "videoId": "bbbbbbbbbbb", "title": { "simpleText": "Second" } } }
+            ] } },
+            "secondaryResults": { "results": [
+                { "videoRenderer": { "videoId": "ccccccccccc", "title": { "simpleText": "Suggestion" } } }
+            ] }
+        } } });
+        let items = parse_mix_response(&page);
+        assert_eq!(items.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["aaaaaaaaaaa", "bbbbbbbbbbb"]);
+        assert_eq!(items[0].uploader, "Artist");
+        assert_eq!(items[0].duration, 214);
+        assert!(parse_mix_response(&json!({ "contents": {} })).is_empty());
+    }
+
+    #[test]
+    fn next_page_token_comes_from_the_list_and_not_from_suggestions_below_it() {
+        let video = |id: &str| json!({ "lockupViewModel": {
+            "contentId": id, "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": { "lockupMetadataViewModel": {
+                "title": { "content": "Song" },
+                "metadata": { "contentMetadataViewModel": { "metadataRows": [{ "metadataParts": [{ "text": {
+                    "content": "Artist",
+                    "commandRuns": [{ "onTap": { "innertubeCommand": { "browseEndpoint": { "browseId": "UCartist" } } } }]
+                } }] }] } }
+            } }
+        } });
+        let new_style = |token: &str| json!({ "continuationItemViewModel": { "continuationCommand": {
+            "innertubeCommand": { "continuationCommand": { "token": token } } } } });
+        let page = json!({ "contents": { "sectionListRenderer": { "contents": [
+            { "itemSectionRenderer": { "contents": [video("aaaaaaaaaaa"), video("bbbbbbbbbbb"), new_style("next")] } },
+            new_style("suggestions")
+        ] } } });
+        assert_eq!(page_continuation_token(&page, true).as_deref(), Some("next"));
+
+        let last_page = json!({ "contents": [
+            { "itemSectionRenderer": { "contents": [video("aaaaaaaaaaa"), video("bbbbbbbbbbb")] } },
+            new_style("suggestions")
+        ] });
+        assert_eq!(page_continuation_token(&last_page, true), None);
+        // History and Subscriptions are lists of sections, so there the same shape is a real next page.
+        assert!(page_continuation_token(&last_page, false).is_some());
+
+        let old_style = json!({ "onResponseReceivedActions": [{ "appendContinuationItemsAction": { "continuationItems": [
+            video("ccccccccccc"),
+            { "continuationItemRenderer": { "continuationEndpoint": { "commandExecutorCommand": { "commands": [
+                { "playlistVotingRefreshPopupCommand": {} }, { "continuationCommand": { "token": "older" } }
+            ] } } } }
+        ] } }] });
+        assert_eq!(page_continuation_token(&old_style, true).as_deref(), Some("older"));
+        assert_eq!(page_continuation_token(&json!({ "contents": [video("ddddddddddd")] }), false), None);
+
+        let mut tracks = Vec::new();
+        collect_video_renderers(&page, &mut tracks);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].channel_id, "UCartist");
+        assert_eq!(tracks[0].channel_url, "https://www.youtube.com/channel/UCartist");
+    }
 
     #[test]
     fn stream_check_rejects_a_candidate_with_an_unavailable_end() {

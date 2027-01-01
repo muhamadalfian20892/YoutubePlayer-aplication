@@ -139,9 +139,28 @@ pub fn search_lyrics_candidates(title: &str) -> Result<Vec<LyricsResult>, String
     Ok(candidates)
 }
 
+/// Auto-generated YouTube channels are named after the artist, with " - Topic" at the end.
+fn clean_artist_name(artist: &str) -> &str {
+    let artist = artist.trim();
+    artist.strip_suffix(" - Topic").unwrap_or(artist).trim()
+}
+
+/// Searches to try in order. The artist is often just the channel, for example a record label, which
+/// would rule out every match. A title that already names the artist is enough on its own.
+fn lyrics_queries(clean_title: &str, clean_artist: &str) -> Vec<String> {
+    if clean_artist.is_empty() {
+        return vec![clean_title.to_string()];
+    }
+    let mut queries = vec![format!("{} {}", clean_artist, clean_title)];
+    if [" - ", " – ", " — ", " | "].iter().any(|separator| clean_title.contains(separator)) {
+        queries.push(clean_title.to_string());
+    }
+    queries
+}
+
 pub fn search_lyrics(title: &str, artist: &str) -> Result<LyricsResult, String> {
     let clean_title = clean_title_for_lyrics(title);
-    let clean_artist = artist.trim();
+    let clean_artist = clean_artist_name(artist);
     if clean_title.is_empty() {
         return Err("Please enter a song title.".to_string());
     }
@@ -168,25 +187,21 @@ pub fn search_lyrics(title: &str, artist: &str) -> Result<LyricsResult, String> 
     }
 
     // 2. Fuzzy search on LRCLIB.
-    let q = if clean_artist.is_empty() {
-        clean_title.clone()
-    } else {
-        format!("{} {}", clean_artist, clean_title)
-    };
-    let records: Vec<LrcLibRecord> = get_json_with_retry(
-        &client,
-        "https://lrclib.net/api/search",
-        &[("q", q.as_str())],
-    )?;
-
     let fallback_artist = if clean_artist.is_empty() {
         "Unknown Artist"
     } else {
         clean_artist
     };
-    let mut candidates = extract_lyrics_candidates(records, &clean_title, fallback_artist);
-    if !candidates.is_empty() {
-        return Ok(candidates.remove(0));
+    for query in lyrics_queries(&clean_title, clean_artist) {
+        let records: Vec<LrcLibRecord> = get_json_with_retry(
+            &client,
+            "https://lrclib.net/api/search",
+            &[("q", query.as_str())],
+        )?;
+        let mut candidates = extract_lyrics_candidates(records, &clean_title, fallback_artist);
+        if !candidates.is_empty() {
+            return Ok(candidates.remove(0));
+        }
     }
 
     Err("Song lyrics not found.".to_string())
@@ -195,6 +210,19 @@ pub fn search_lyrics(title: &str, artist: &str) -> Result<LyricsResult, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyrics_search_does_not_depend_on_the_channel_name() {
+        assert_eq!(clean_artist_name(" Dewa 19 - Topic "), "Dewa 19");
+        assert_eq!(clean_artist_name("Topic"), "Topic");
+        assert_eq!(
+            lyrics_queries("Mahalini - Sial", "HITS Records"),
+            ["HITS Records Mahalini - Sial", "Mahalini - Sial"]
+        );
+        // A bare title could match any song, so it is never searched without its artist.
+        assert_eq!(lyrics_queries("Kangen", "Dewa 19"), ["Dewa 19 Kangen"]);
+        assert_eq!(lyrics_queries("Kangen", ""), ["Kangen"]);
+    }
 
     #[test]
     fn extract_lyrics_candidates_deduplicates_skips_empty_and_caps_at_15() {

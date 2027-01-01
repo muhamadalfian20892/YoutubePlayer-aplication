@@ -109,7 +109,7 @@ mod inner {
     use std::collections::VecDeque;
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::JoinHandle;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Media::Audio::{
@@ -142,6 +142,10 @@ mod inner {
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
     const WHDR_DONE: u32 = 0x0000_0001;
     const WHDR_PREPARED: u32 = 0x0000_0002;
+    const WAVERR_STILLPLAYING: u32 = 33;
+    /// All slots together hold 80 ms, so a device that finishes none of them this long is gone.
+    const DEVICE_STALL: Duration = Duration::from_secs(2);
+    const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
 
     pub fn list_winmm_devices() -> Vec<WinMmDevice> {
         let count = unsafe { waveOutGetNumDevs() };
@@ -329,7 +333,10 @@ mod inner {
                     }
                     slot.in_use = false;
                 }
-                let _ = waveOutClose(self.handle);
+                if waveOutClose(self.handle) != 0 {
+                    // The driver may still use these buffers, so leak them instead of freeing them.
+                    std::mem::forget(std::mem::take(&mut self.slots));
+                }
             }
             self.slots.clear();
         }
@@ -353,6 +360,7 @@ mod inner {
     pub struct WinMmOutput {
         hw: Arc<Mutex<Option<HwOutput>>>,
         fifo: Arc<FifoState>,
+        device_hint: Arc<Mutex<Option<String>>>,
         event_raw: usize,
         feeder: Option<JoinHandle<()>>,
         sample_rate: u32,
@@ -406,14 +414,19 @@ mod inner {
 
             let hw_bg = Arc::clone(&hw);
             let fifo_bg = Arc::clone(&fifo);
+            let device_hint = Arc::new(Mutex::new(device_hint.map(str::to_owned)));
+            let hint_bg = Arc::clone(&device_hint);
             let feeder = std::thread::Builder::new()
                 .name("winmm-feeder".to_string())
-                .spawn(move || Self::feeder_loop(hw_bg, fifo_bg, dsp, event_raw))
+                .spawn(move || {
+                    Self::feeder_loop(hw_bg, fifo_bg, dsp, event_raw, hint_bg, sr, slot_frames)
+                })
                 .ok()?;
 
             Some(Self {
                 hw,
                 fifo,
+                device_hint,
                 event_raw,
                 feeder: Some(feeder),
                 sample_rate: sr,
@@ -426,6 +439,9 @@ mod inner {
             fifo: Arc<FifoState>,
             dsp: Arc<SpatialAudioProcessor>,
             event_raw: usize,
+            device_hint: Arc<Mutex<Option<String>>>,
+            sample_rate: u32,
+            slot_frames: usize,
         ) {
             unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -433,6 +449,8 @@ mod inner {
             let event = HANDLE(event_raw as *mut std::ffi::c_void);
             let sz = std::mem::size_of::<WAVEHDR>() as u32;
             let mut scratch = vec![0.0f32; fifo.slot_samples];
+            let mut last_reopen: Option<Instant> = None;
+            let mut full_since: Option<Instant> = None;
 
             loop {
                 // Step 1: Check running & find a free pre-prepared hardware slot.
@@ -460,11 +478,34 @@ mod inner {
                 };
 
                 if !has_hw {
-                    let guard = fifo.lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if !guard.running {
-                        break;
+                    {
+                        let mut guard = fifo.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !guard.running {
+                            break;
+                        }
+                        // Nothing can play this. Keeping it would block LibVLC in `write_f32`.
+                        guard.samples.clear();
+                        guard.priming = true;
+                        fifo.cond.notify_all();
+                        let _ = fifo.cond.wait_timeout(guard, Duration::from_millis(20));
                     }
-                    let _ = fifo.cond.wait_timeout(guard, Duration::from_millis(20));
+                    if last_reopen.is_none_or(|at| at.elapsed() >= REOPEN_INTERVAL) {
+                        last_reopen = Some(Instant::now());
+                        full_since = None;
+                        // No lock is held while opening, which can take a while.
+                        let hint = device_hint.lock().ok().and_then(|hint| hint.clone());
+                        let id = match_device_index(&list_winmm_devices(), hint.as_deref());
+                        let mut opened = HwOutput::open(id, sample_rate, slot_frames, event);
+                        if let Ok(mut guard) = hw.lock() {
+                            // `switch_device` may have opened a device in the meantime.
+                            if guard.is_none() {
+                                *guard = opened.take();
+                            }
+                        }
+                        if let Some(mut unused) = opened {
+                            unused.close_hw();
+                        }
+                    }
                     continue;
                 }
 
@@ -478,8 +519,16 @@ mod inner {
                     unsafe {
                         let _ = WaitForSingleObject(event, 30);
                     }
+                    if full_since.get_or_insert_with(Instant::now).elapsed() >= DEVICE_STALL {
+                        full_since = None;
+                        let dead = hw.lock().ok().and_then(|mut guard| guard.take());
+                        if let Some(mut dead) = dead {
+                            dead.close_hw();
+                        }
+                    }
                     continue;
                 };
+                full_since = None;
 
                 // Step 2: Pop one fixed-size block from the FIFO (with startup/post-seek priming).
                 let gen = {
@@ -543,6 +592,7 @@ mod inner {
                 if stale {
                     continue;
                 }
+                let mut device_lost = false;
                 if let Some(out) = guard.as_mut() {
                     if slot_idx < out.slots.len() && !out.slots[slot_idx].in_use {
                         let use_float = out.use_float;
@@ -554,8 +604,16 @@ mod inner {
                         let rc = unsafe { waveOutWrite(handle, slot.hdr.as_mut(), sz) };
                         if rc == 0 {
                             slot.in_use = true;
+                        } else {
+                            device_lost = rc != WAVERR_STILLPLAYING;
                         }
                     }
+                }
+                // An unplugged device never plays again through the same handle, even once it is back.
+                let dead = if device_lost { guard.take() } else { None };
+                drop(guard);
+                if let Some(mut dead) = dead {
+                    dead.close_hw();
                 }
             }
         }
@@ -605,6 +663,9 @@ mod inner {
 
         /// Switches output cleanly to the matched hardware device (or `WAVE_MAPPER` for `None`/`""`).
         pub fn switch_device(&self, device_hint: Option<&str>) -> bool {
+            if let Ok(mut hint) = self.device_hint.lock() {
+                *hint = device_hint.map(str::to_owned);
+            }
             let target_id = match_device_index(&list_winmm_devices(), device_hint);
             let event = HANDLE(self.event_raw as *mut std::ffi::c_void);
             let Ok(mut guard) = self.hw.lock() else {

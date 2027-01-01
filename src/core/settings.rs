@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::constants::*;
@@ -139,7 +139,7 @@ pub struct TrackItem {
     pub uploader: String,
     #[serde(default)]
     pub url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_duration")]
     pub duration: u64,
     #[serde(default)]
     pub duration_string: String,
@@ -255,7 +255,7 @@ pub struct AppSettings {
     pub last_run_version: String,
     #[serde(default)]
     pub monitor_clipboard_for_urls: bool,
-    #[serde(default = "default_comment_limit")]
+    #[serde(default = "default_comment_limit", deserialize_with = "lenient_comment_limit")]
     pub comment_fetch_limit: usize,
     #[serde(default)]
     pub first_launch_completed: bool,
@@ -275,6 +275,8 @@ pub struct AppSettings {
     pub cookies_disabled: bool,
     #[serde(default = "default_true")]
     pub enable_sponsorblock: bool,
+    #[serde(default = "default_true")]
+    pub sync_watch_history: bool,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
@@ -302,6 +304,37 @@ fn default_comment_limit() -> usize { DEFAULT_COMMENT_FETCH_LIMIT }
 fn default_tab_order() -> Vec<String> {
     DEFAULT_TAB_ORDER.iter().map(|s| s.to_string()).collect()
 }
+
+/// What v1.7.5 called "all" comments: the highest limit Settings offers now.
+const ALL_COMMENTS_LIMIT: usize = 200;
+
+fn whole_number(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f.round() as u64)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// v1.7.5 stored `null` when it did not know how long a track is.
+fn lenient_duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(whole_number(&value).unwrap_or(0))
+}
+
+/// v1.7.5 stored the comment limit as text, including the word "all".
+fn lenient_comment_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    if value.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("all")) {
+        return Ok(ALL_COMMENTS_LIMIT);
+    }
+    Ok(whole_number(&value)
+        .filter(|&n| n > 0)
+        .map_or(DEFAULT_COMMENT_FETCH_LIMIT, |n| n as usize))
+}
+
 fn default_download_dir() -> String {
     std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
@@ -383,6 +416,7 @@ impl Default for AppSettings {
             cookies_file_path: String::new(),
             cookies_disabled: false,
             enable_sponsorblock: true,
+            sync_watch_history: true,
             extra: HashMap::new(),
         };
         super::features::sync_all_features(&mut s);
@@ -448,6 +482,14 @@ impl AppSettings {
         self.tab_order.retain(|t| t != "stats");
         self.visible_tabs.retain(|t| t != "stats");
         self.enabled_features.remove("stats");
+        // Show the account tab once to people who saved their tabs before it existed. Hiding it
+        // keeps it in tab_order, so it does not come back.
+        if !self.tab_order.is_empty() && !self.tab_order.iter().any(|t| t == "account") {
+            self.tab_order.push("account".to_string());
+            if !self.visible_tabs.is_empty() && !self.visible_tabs.iter().any(|t| t == "account") {
+                self.visible_tabs.push("account".to_string());
+            }
+        }
         self.extra.remove("night_mode_enabled");
         self.extra.remove("nvda_ducking_enabled");
         super::features::sync_all_features(self);
@@ -489,20 +531,107 @@ pub fn load_settings_from(path: &std::path::Path) -> AppSettings {
     if !path.exists() {
         return AppSettings::default();
     }
-    match fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<AppSettings>(&text) {
-            Ok(mut settings) => {
-                settings.clamp_and_normalize();
-                settings
-            }
-            Err(_) => {
-                let backup = path.with_extension("json.corrupt.bak");
-                let _ = fs::copy(path, backup);
-                AppSettings::default()
-            }
-        },
-        Err(_) => AppSettings::default(),
+    let Ok(bytes) = fs::read(path) else {
+        backup_damaged_file(path);
+        return AppSettings::default();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim_start_matches('\u{feff}');
+    let mut settings = match serde_json::from_str::<AppSettings>(text) {
+        Ok(settings) => settings,
+        Err(_) => {
+            backup_damaged_file(path);
+            salvage_settings(text).unwrap_or_default()
+        }
+    };
+    settings.clamp_and_normalize();
+    settings
+}
+
+/// Copies a file that could not be read completely, before the next save replaces it.
+/// Earlier backups are kept, because they can hold data that is not in the file anymore.
+pub(crate) fn backup_damaged_file(path: &std::path::Path) {
+    let names = ["json.corrupt.bak", "json.corrupt.2.bak", "json.corrupt.3.bak"];
+    let free = names
+        .iter()
+        .map(|name| path.with_extension(name))
+        .find(|backup| !backup.exists())
+        .unwrap_or_else(|| path.with_extension(names[names.len() - 1]));
+    let _ = fs::copy(path, free);
+}
+
+/// Removes `null` object members, so the defaults of those fields apply.
+pub(crate) fn strip_nulls(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|_, member| !member.is_null());
+            map.values_mut().for_each(strip_nulls);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_nulls),
+        _ => {}
     }
+}
+
+/// Reads settings that do not parse as a whole, leaving out only the values that do not fit.
+fn salvage_settings(text: &str) -> Option<AppSettings> {
+    let Value::Object(map) = serde_json::from_str::<Value>(text).ok()? else {
+        return None;
+    };
+    let good: serde_json::Map<String, Value> = map
+        .into_iter()
+        .filter_map(|(key, value)| salvage_value(&key, value).map(|value| (key, value)))
+        .collect();
+    serde_json::from_value(Value::Object(good)).ok()
+}
+
+fn fits_setting(key: &str, value: &Value) -> bool {
+    let mut probe = serde_json::Map::new();
+    probe.insert(key.to_string(), value.clone());
+    serde_json::from_value::<AppSettings>(Value::Object(probe)).is_ok()
+}
+
+fn salvage_value(key: &str, mut value: Value) -> Option<Value> {
+    if fits_setting(key, &value) {
+        return Some(value);
+    }
+    strip_nulls(&mut value);
+    if fits_setting(key, &value) {
+        return Some(value);
+    }
+    let kept = match value {
+        // Number lists such as equalizer bands have a meaning per position, so they stay whole.
+        Value::Array(items) if items.iter().any(|i| i.is_object() || i.is_string()) => Value::Array(
+            items
+                .into_iter()
+                .filter(|item| fits_setting(key, &Value::Array(vec![item.clone()])))
+                .collect(),
+        ),
+        Value::Object(members) => {
+            let member_fits = |name: &str, member: &Value| {
+                let mut single = serde_json::Map::new();
+                single.insert(name.to_string(), member.clone());
+                fits_setting(key, &Value::Object(single))
+            };
+            let mut kept = serde_json::Map::new();
+            for (name, member) in members {
+                if member_fits(&name, &member) {
+                    kept.insert(name, member);
+                } else if let Value::Array(items) = member {
+                    // Bookmarks are a list per video.
+                    let items: Vec<Value> = items
+                        .into_iter()
+                        .filter(|i| i.is_object() && member_fits(&name, &Value::Array(vec![i.clone()])))
+                        .collect();
+                    if !items.is_empty() {
+                        kept.insert(name, Value::Array(items));
+                    }
+                }
+            }
+            Value::Object(kept)
+        }
+        _ => return None,
+    };
+    fits_setting(key, &kept).then_some(kept)
 }
 
 pub fn save_settings(settings: &AppSettings) {
@@ -611,6 +740,107 @@ mod tests {
         assert!(!loaded.enabled_features.contains_key("stats"));
         assert!(loaded.extra.contains_key("play_counts"));
         let _ = fs::remove_file(&path);
+    }
+
+    fn load_raw(name: &str, raw: &str) -> (AppSettings, bool) {
+        let path = std::env::temp_dir().join(format!("tunevia_{}_{}.json", name, std::process::id()));
+        let backup = path.with_extension("json.corrupt.bak");
+        let _ = fs::remove_file(&backup);
+        fs::write(&path, raw).unwrap();
+        let loaded = load_settings_from(&path);
+        let backed_up = backup.exists();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&backup);
+        (loaded, backed_up)
+    }
+
+    #[test]
+    fn keeps_history_with_unknown_durations_from_older_versions() {
+        let (loaded, backed_up) = load_raw(
+            "null_duration",
+            r#"{
+                "volume": 60,
+                "play_history": [
+                    { "title": "Live", "uploader": "A", "url": "https://youtu.be/1", "timestamp": "x", "upload_date": null, "duration": null },
+                    { "title": "Song", "uploader": "B", "url": "https://youtu.be/2", "timestamp": "y", "duration": 213.4 }
+                ]
+            }"#,
+        );
+        assert!(!backed_up);
+        assert_eq!(loaded.volume, 60);
+        assert_eq!(loaded.play_history.len(), 2);
+        assert_eq!(loaded.play_history[0].duration, 0);
+        assert_eq!(loaded.play_history[1].duration, 213);
+    }
+
+    #[test]
+    fn reads_comment_limits_saved_as_text() {
+        let limit = |name: &str, raw: &str| load_raw(name, raw).0.comment_fetch_limit;
+        assert_eq!(limit("limit_all", r#"{ "comment_fetch_limit": "all" }"#), ALL_COMMENTS_LIMIT);
+        assert_eq!(limit("limit_text", r#"{ "comment_fetch_limit": "50" }"#), 50);
+        assert_eq!(limit("limit_number", r#"{ "comment_fetch_limit": 100 }"#), 100);
+        assert_eq!(limit("limit_bad", r#"{ "comment_fetch_limit": [] }"#), DEFAULT_COMMENT_FETCH_LIMIT);
+    }
+
+    #[test]
+    fn a_wrong_value_costs_only_itself() {
+        let (loaded, backed_up) = load_raw(
+            "wrong_values",
+            r#"{
+                "volume": "loud",
+                "autoplay_enabled": true,
+                "theme": null,
+                "play_history": [
+                    { "title": "Good", "url": "https://youtu.be/1" },
+                    { "title": 5, "url": "https://youtu.be/2" },
+                    { "title": "Also good", "uploader": null, "url": "https://youtu.be/3" }
+                ],
+                "playback_bookmarks": {
+                    "https://youtu.be/1": [{ "time": 1000, "desc": "Intro" }, { "time": "late", "desc": "Bad" }]
+                },
+                "custom_legacy_key": "kept"
+            }"#,
+        );
+        assert!(backed_up);
+        assert_eq!(loaded.volume, DEFAULT_VOLUME_PERCENT);
+        assert!(loaded.autoplay_enabled);
+        assert_eq!(loaded.theme, DEFAULT_THEME);
+        let titles: Vec<&str> = loaded.play_history.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, ["Good", "Also good"]);
+        assert_eq!(loaded.playback_bookmarks["https://youtu.be/1"].len(), 1);
+        assert!(loaded.extra.contains_key("custom_legacy_key"));
+    }
+
+    #[test]
+    fn backing_up_a_damaged_file_keeps_earlier_backups() {
+        let path = std::env::temp_dir().join(format!("tunevia_backup_test_{}.json", std::process::id()));
+        let first = path.with_extension("json.corrupt.bak");
+        let second = path.with_extension("json.corrupt.2.bak");
+        let _ = fs::remove_file(&second);
+        fs::write(&first, "earlier").unwrap();
+        fs::write(&path, "not json").unwrap();
+        assert_eq!(load_settings_from(&path).volume, DEFAULT_VOLUME_PERCENT);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "earlier");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "not json");
+        for file in [&path, &first, &second] {
+            let _ = fs::remove_file(file);
+        }
+    }
+
+    #[test]
+    fn adds_the_account_tab_once_and_respects_hiding_it() {
+        let tabs = |list: &[&str]| list.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let mut settings = AppSettings::default();
+        settings.tab_order = tabs(&["youtube", "audio_player", "settings", "help"]);
+        settings.visible_tabs = tabs(&["youtube", "audio_player"]);
+        settings.clamp_and_normalize();
+        assert_eq!(settings.tab_order.last().map(String::as_str), Some("account"));
+        assert_eq!(settings.visible_tabs, tabs(&["youtube", "audio_player", "account"]));
+
+        settings.visible_tabs = tabs(&["youtube", "audio_player"]);
+        settings.clamp_and_normalize();
+        assert_eq!(settings.tab_order.iter().filter(|t| *t == "account").count(), 1);
+        assert!(!settings.visible_tabs.iter().any(|t| t == "account"));
     }
 
     #[test]

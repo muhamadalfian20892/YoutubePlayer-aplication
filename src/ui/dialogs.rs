@@ -10,16 +10,19 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HBRUSH, HFONT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_DELETE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus, VK_DELETE,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, GetMessageW,
-    GetWindowLongPtrW, IsDialogMessageW, IsWindowVisible, PostMessageW, RegisterClassW, SendMessageW,
+    GetWindowLongPtrW, IsChild, IsDialogMessageW, IsWindow, IsWindowVisible, PostMessageW, RegisterClassW, SendMessageW,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
     ES_MULTILINE, ES_READONLY, GWLP_USERDATA, LBS_NOTIFY, LBS_WANTKEYBOARDINPUT, MSG, SW_HIDE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HSCROLL, WM_VKEYTOITEM, WNDCLASSW,
+    WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HSCROLL, WM_SETFOCUS, WM_VKEYTOITEM, WNDCLASSW,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
     WS_VISIBLE, WS_VSCROLL,
 };
@@ -66,9 +69,98 @@ fn ensure_dialog_class(class_name: &str, wndproc: unsafe extern "system" fn(HWND
     }
 }
 
+/// An open dialog, and where the keyboard focus has to return to.
+#[derive(Clone, Copy)]
+struct ModalEntry {
+    dlg: HWND,
+    owner: HWND,
+    owner_was_disabled: bool,
+    /// Control that had the focus before the dialog opened.
+    opener_focus: HWND,
+    /// Control inside the dialog that had the focus when another window was activated.
+    last_focus: HWND,
+}
+
+thread_local! {
+    static MODALS: RefCell<Vec<ModalEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+// MODALS is never borrowed across a Win32 call: focus and activation changes re-enter window procedures.
+fn modal_entry(dlg: HWND) -> Option<ModalEntry> {
+    MODALS.with(|m| m.borrow().iter().rev().find(|e| e.dlg == dlg).copied())
+}
+
+fn update_modal_entry(dlg: HWND, change: impl FnOnce(&mut ModalEntry)) {
+    MODALS.with(|m| {
+        if let Some(entry) = m.borrow_mut().iter_mut().rev().find(|e| e.dlg == dlg) {
+            change(entry);
+        }
+    });
+}
+
+fn can_take_focus(ctrl: HWND) -> bool {
+    unsafe {
+        !ctrl.0.is_null()
+            && IsWindow(ctrl).as_bool()
+            && IsWindowVisible(ctrl).as_bool()
+            && IsWindowEnabled(ctrl).as_bool()
+    }
+}
+
+/// Brings the focus back to the same control when the user returns to a dialog with Alt+Tab.
+unsafe extern "system" fn modal_focus_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_ACTIVATE if (wparam.0 & 0xFFFF) == 0 => {
+            let focused = GetFocus();
+            if IsChild(hwnd, focused).as_bool() {
+                update_modal_entry(hwnd, |entry| entry.last_focus = focused);
+            }
+        }
+        WM_SETFOCUS => {
+            if let Some(entry) = modal_entry(hwnd) {
+                if can_take_focus(entry.last_focus) {
+                    let _ = SetFocus(entry.last_focus);
+                    return LRESULT(0);
+                }
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+/// Closes a dialog. The owner is enabled first, otherwise Windows activates another application.
+fn close_dialog(dlg: HWND) {
+    unsafe {
+        if let Some(entry) = modal_entry(dlg).filter(|e| !e.owner_was_disabled) {
+            let _ = EnableWindow(entry.owner, true);
+        }
+        let _ = DestroyWindow(dlg);
+    }
+}
+
+/// Enables or disables a control. A disabled control that keeps the focus makes the keyboard stop
+/// working, so the focus moves to `fallback` first.
+fn set_enabled(ctrl: HWND, enabled: bool, fallback: HWND) {
+    unsafe {
+        if !enabled && !ctrl.0.is_null() && GetFocus() == ctrl {
+            let _ = SetFocus(fallback);
+        }
+        let _ = EnableWindow(ctrl, enabled);
+    }
+}
+
 fn run_modal_loop(parent: HWND, dlg: HWND) {
     unsafe {
-        let _ = EnableWindow(parent, false);
+        let owner_was_disabled = EnableWindow(parent, false).as_bool();
+        update_modal_entry(dlg, |entry| entry.owner_was_disabled = owner_was_disabled);
         let _ = ShowWindow(dlg, SW_SHOW);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -76,12 +168,16 @@ fn run_modal_loop(parent: HWND, dlg: HWND) {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if !windows::Win32::UI::WindowsAndMessaging::IsWindow(dlg).as_bool() {
+            if !IsWindow(dlg).as_bool() {
                 break;
             }
         }
-        let _ = EnableWindow(parent, true);
-        let _ = SetFocus(parent);
+        if !owner_was_disabled {
+            let _ = EnableWindow(parent, true);
+        }
+        let opener_focus = modal_entry(dlg).map(|e| e.opener_focus).unwrap_or_default();
+        MODALS.with(|m| m.borrow_mut().retain(|e| e.dlg != dlg));
+        let _ = SetFocus(if can_take_focus(opener_focus) { opener_focus } else { parent });
     }
 }
 
@@ -90,7 +186,8 @@ fn create_modal_window(parent: HWND, class_name: &str, title: &str, w: i32, h: i
     let ttl = wide(title);
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
-        CreateWindowExW(
+        let opener_focus = GetFocus();
+        let dlg = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             PCWSTR(cls.as_ptr()),
             PCWSTR(ttl.as_ptr()),
@@ -104,7 +201,20 @@ fn create_modal_window(parent: HWND, class_name: &str, title: &str, w: i32, h: i
             hinst,
             None,
         )
-        .unwrap_or_default()
+        .unwrap_or_default();
+        if !dlg.0.is_null() {
+            MODALS.with(|m| {
+                m.borrow_mut().push(ModalEntry {
+                    dlg,
+                    owner: parent,
+                    owner_was_disabled: false,
+                    opener_focus,
+                    last_focus: HWND::default(),
+                })
+            });
+            let _ = SetWindowSubclass(dlg, Some(modal_focus_proc), 1, 0);
+        }
+        dlg
     }
 }
 
@@ -159,16 +269,16 @@ unsafe extern "system" fn palette_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         }
                     }
                 });
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
             if id == ID_CANCEL {
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
         }
         WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -289,9 +399,7 @@ fn rebuild_eq_presets(ctx: &mut EqCtx, active_name: &str) {
     ctx.preset_names = names;
 
     let can_delete = !is_builtin_eq_preset(active_name) && active_name != EQ_CUSTOM_LABEL;
-    unsafe {
-        let _ = EnableWindow(ctx.btn_delete, can_delete);
-    }
+    set_enabled(ctx.btn_delete, can_delete, ctx.cmb_preset);
 }
 
 fn update_eq_status_label(ctx: &EqCtx, enabled: bool, preset_name: &str, preamp: i32) {
@@ -508,7 +616,7 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         apply_eq_from_ui(ctx, true);
                     }
                 });
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
         }
@@ -518,7 +626,7 @@ unsafe extern "system" fn eq_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     apply_eq_from_ui(ctx, true);
                 }
             });
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -760,7 +868,7 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         apply_spatial_from_ui(ctx, true);
                     }
                 });
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
         }
@@ -770,7 +878,7 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     apply_spatial_from_ui(ctx, true);
                 }
             });
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -894,16 +1002,16 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         ctx.selected = listbox_get_sel(ctx.list);
                     }
                 });
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
             if id == ID_CANCEL {
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
         }
         WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -961,11 +1069,11 @@ unsafe extern "system" fn update_prompt_proc(hwnd: HWND, msg: u32, wparam: WPARA
                 if let Some(accepted) = accepted.as_ref() {
                     accepted.set(true);
                 }
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
             ID_CANCEL => {
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
             ID_UPDATE_NOTES_TOGGLE => {
@@ -992,6 +1100,10 @@ unsafe extern "system" fn update_prompt_proc(hwnd: HWND, msg: u32, wparam: WPARA
             }
             _ => {}
         },
+        WM_CLOSE => {
+            close_dialog(hwnd);
+            return LRESULT(0);
+        }
         WM_DESTROY => {
             let _ = PostMessageW(None, windows::Win32::UI::WindowsAndMessaging::WM_NULL, WPARAM(0), LPARAM(0));
         }
@@ -1040,12 +1152,12 @@ unsafe extern "system" fn viewer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as isize;
             if id == ID_OK || id == ID_CANCEL {
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
         }
         WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -1108,16 +1220,16 @@ unsafe extern "system" fn input_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                         }
                     }
                 });
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
             if id == ID_CANCEL {
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
         }
         WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -1196,7 +1308,7 @@ unsafe extern "system" fn search_history_proc(hwnd: HWND, msg: u32, wparam: WPAR
                     }
                 });
                 if should_close {
-                    let _ = DestroyWindow(hwnd);
+                    close_dialog(hwnd);
                 }
                 return LRESULT(0);
             }
@@ -1208,16 +1320,16 @@ unsafe extern "system" fn search_history_proc(hwnd: HWND, msg: u32, wparam: WPAR
                         }
                     }
                 });
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
             if id == ID_CANCEL {
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
         }
         WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -1497,14 +1609,21 @@ fn refresh_downloader_ui(ctx: &DownloaderCtx) {
     };
     set_text(ctx.lbl_status, &status_text);
 
-    unsafe {
-        let _ = EnableWindow(ctx.btn_start, !worker_busy && !updating);
-        let _ = EnableWindow(ctx.btn_cancel, worker_busy && !cancel_requested);
-        let _ = EnableWindow(ctx.btn_remove, !rows.is_empty());
-        let _ = EnableWindow(ctx.btn_clear_done, done_cnt > 0);
-        let _ = EnableWindow(ctx.btn_clear_all, !rows.is_empty());
-        let _ = EnableWindow(ctx.btn_update, !worker_busy && !updating);
+    let can_start = !worker_busy && !updating;
+    let can_cancel = worker_busy && !cancel_requested;
+    // Start and Cancel hand the focus to each other, so the one that gets enabled goes first. The
+    // queue list is only the second choice there, because it is rebuilt on every progress update.
+    if can_start {
+        set_enabled(ctx.btn_start, true, ctx.queue_list);
+        set_enabled(ctx.btn_cancel, can_cancel, ctx.btn_start);
+    } else {
+        set_enabled(ctx.btn_cancel, can_cancel, ctx.queue_list);
+        set_enabled(ctx.btn_start, false, if can_cancel { ctx.btn_cancel } else { ctx.queue_list });
     }
+    set_enabled(ctx.btn_remove, !rows.is_empty(), ctx.queue_list);
+    set_enabled(ctx.btn_clear_done, done_cnt > 0, ctx.queue_list);
+    set_enabled(ctx.btn_clear_all, !rows.is_empty(), ctx.queue_list);
+    set_enabled(ctx.btn_update, can_start, ctx.queue_list);
 }
 
 fn spawn_download_worker(parent_raw: isize, state: SharedState, tx: mpsc::Sender<UiEvent>) {
@@ -1945,7 +2064,7 @@ unsafe extern "system" fn downloader_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                             &t("A download is currently running. Close this window? Active downloads will continue in the background."),
                         )
                     {
-                        let _ = DestroyWindow(hwnd);
+                        close_dialog(hwnd);
                     }
                     return LRESULT(0);
                 }
@@ -1961,7 +2080,7 @@ unsafe extern "system" fn downloader_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                     &t("A download is currently running. Close this window? Active downloads will continue in the background."),
                 )
             {
-                let _ = DestroyWindow(hwnd);
+                close_dialog(hwnd);
             }
             return LRESULT(0);
         }
@@ -2162,13 +2281,11 @@ fn update_queue_manager_buttons(ctx: &QueueManagerCtx, len: usize) {
     let has_sel = len > 0 && sel.map(|i| i < len).unwrap_or(false);
     let can_up = has_sel && sel.unwrap_or(0) > 0;
     let can_down = has_sel && sel.map(|i| i + 1 < len).unwrap_or(false);
-    unsafe {
-        let _ = EnableWindow(ctx.btn_play, has_sel);
-        let _ = EnableWindow(ctx.btn_up, can_up);
-        let _ = EnableWindow(ctx.btn_down, can_down);
-        let _ = EnableWindow(ctx.btn_remove, has_sel);
-        let _ = EnableWindow(ctx.btn_clear, len > 0);
-    }
+    set_enabled(ctx.btn_play, has_sel, ctx.list);
+    set_enabled(ctx.btn_up, can_up, ctx.list);
+    set_enabled(ctx.btn_down, can_down, ctx.list);
+    set_enabled(ctx.btn_remove, has_sel, ctx.list);
+    set_enabled(ctx.btn_clear, len > 0, ctx.list);
 }
 
 fn refresh_queue_manager_ui(ctx: &QueueManagerCtx, target_sel: Option<usize>) {
@@ -2268,7 +2385,7 @@ unsafe extern "system" fn queue_manager_proc(
                         }
                     });
                     if should_close {
-                        let _ = DestroyWindow(hwnd);
+                        close_dialog(hwnd);
                     }
                     return LRESULT(0);
                 }
@@ -2337,14 +2454,14 @@ unsafe extern "system" fn queue_manager_proc(
                     return LRESULT(0);
                 }
                 ID_CANCEL => {
-                    let _ = DestroyWindow(hwnd);
+                    close_dialog(hwnd);
                     return LRESULT(0);
                 }
                 _ => {}
             }
         }
         WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -2564,12 +2681,10 @@ fn refresh_bookmarks_ui(ctx: &mut BookmarksCtx, target_sel: Option<usize>) {
 
     let has_items = !ctx.items.is_empty();
     let can_add = !ctx.url.trim().is_empty();
-    unsafe {
-        let _ = EnableWindow(ctx.btn_jump, has_items);
-        let _ = EnableWindow(ctx.btn_add, can_add);
-        let _ = EnableWindow(ctx.btn_rename, has_items);
-        let _ = EnableWindow(ctx.btn_delete, has_items);
-    }
+    set_enabled(ctx.btn_jump, has_items, ctx.list);
+    set_enabled(ctx.btn_add, can_add, ctx.list);
+    set_enabled(ctx.btn_rename, has_items, ctx.list);
+    set_enabled(ctx.btn_delete, has_items, ctx.list);
 }
 
 fn bookmarks_delete_selected(ctx: &mut BookmarksCtx) {
@@ -2632,7 +2747,7 @@ unsafe extern "system" fn bookmarks_proc(
                         }
                     });
                     if should_close {
-                        let _ = DestroyWindow(hwnd);
+                        close_dialog(hwnd);
                     }
                     return LRESULT(0);
                 }
@@ -2733,14 +2848,14 @@ unsafe extern "system" fn bookmarks_proc(
                     return LRESULT(0);
                 }
                 ID_CANCEL => {
-                    let _ = DestroyWindow(hwnd);
+                    close_dialog(hwnd);
                     return LRESULT(0);
                 }
                 _ => {}
             }
         }
         WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -3060,14 +3175,14 @@ unsafe extern "system" fn sound_settings_proc(
                             persist_selected_sound_event(ctx, false);
                         }
                     });
-                    let _ = DestroyWindow(hwnd);
+                    close_dialog(hwnd);
                     return LRESULT(0);
                 }
                 _ => {}
             }
         }
         WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -3326,14 +3441,14 @@ unsafe extern "system" fn comments_proc(
                     return LRESULT(0);
                 }
                 ID_CANCEL => {
-                    let _ = DestroyWindow(hwnd);
+                    close_dialog(hwnd);
                     return LRESULT(0);
                 }
                 _ => {}
             }
         }
         WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -3516,11 +3631,9 @@ fn update_tab_mgmt_buttons(ctx: &TabMgmtCtx) {
         .and_then(|i| ctx.entries.get(i))
         .map(|(k, _)| !is_required_tab(k))
         .unwrap_or(false);
-    unsafe {
-        let _ = EnableWindow(ctx.btn_up, can_up);
-        let _ = EnableWindow(ctx.btn_down, can_down);
-        let _ = EnableWindow(ctx.btn_toggle, can_toggle);
-    }
+    set_enabled(ctx.btn_up, can_up, ctx.list);
+    set_enabled(ctx.btn_down, can_down, ctx.list);
+    set_enabled(ctx.btn_toggle, can_toggle, ctx.list);
 }
 
 fn refresh_tab_mgmt_ui(ctx: &TabMgmtCtx, target_sel: usize) {
@@ -3641,18 +3754,18 @@ unsafe extern "system" fn tab_mgmt_proc(
                             ));
                         }
                     });
-                    let _ = DestroyWindow(hwnd);
+                    close_dialog(hwnd);
                     return LRESULT(0);
                 }
                 ID_CANCEL => {
-                    let _ = DestroyWindow(hwnd);
+                    close_dialog(hwnd);
                     return LRESULT(0);
                 }
                 _ => {}
             }
         }
         WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -3906,7 +4019,7 @@ unsafe extern "system" fn onboarding_proc(
                             finish_onboarding_with_preset(ctx, preset_id);
                         }
                     });
-                    let _ = DestroyWindow(hwnd);
+                    close_dialog(hwnd);
                     return LRESULT(0);
                 }
                 ID_OB_RECOMMENDED => {
@@ -3915,7 +4028,7 @@ unsafe extern "system" fn onboarding_proc(
                             finish_onboarding_with_preset(ctx, "recommended");
                         }
                     });
-                    let _ = DestroyWindow(hwnd);
+                    close_dialog(hwnd);
                     return LRESULT(0);
                 }
                 ID_OB_SFX => {
@@ -3939,7 +4052,7 @@ unsafe extern "system" fn onboarding_proc(
                             }
                         }
                     });
-                    let _ = DestroyWindow(hwnd);
+                    close_dialog(hwnd);
                     return LRESULT(0);
                 }
                 _ => {}
@@ -3953,7 +4066,7 @@ unsafe extern "system" fn onboarding_proc(
                     }
                 }
             });
-            let _ = DestroyWindow(hwnd);
+            close_dialog(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
