@@ -516,7 +516,7 @@ fn reports_signed_out(val: &Value) -> bool {
     val.pointer("/responseContext/mainAppWebResponseContext/loggedOut").and_then(Value::as_bool) == Some(true)
 }
 
-fn call(endpoint: &str, payload: Value) -> Result<Value, String> {
+pub(super) fn call(endpoint: &str, payload: Value) -> Result<Value, String> {
     if tv_account::is_signed_in() {
         return tv_account::call(endpoint, &payload);
     }

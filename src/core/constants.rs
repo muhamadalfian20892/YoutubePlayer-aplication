@@ -134,6 +134,7 @@ pub const DEFAULT_TAB_ORDER: &[&str] = &[
     "settings",
     "help",
     "account",
+    "shorts",
 ];
 
 pub fn tab_display_name(key: &str) -> &'static str {
@@ -148,6 +149,7 @@ pub fn tab_display_name(key: &str) -> &'static str {
         "settings" => "Settings",
         "help" => "Help",
         "account" => "My YouTube",
+        "shorts" => "Shorts",
         _ => "Unknown",
     }
 }

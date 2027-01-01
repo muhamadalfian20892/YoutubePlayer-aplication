@@ -129,7 +129,7 @@ pub struct SoundEventSetting {
     pub volume: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrackItem {
     #[serde(default)]
     pub id: String,
@@ -277,6 +277,9 @@ pub struct AppSettings {
     pub enable_sponsorblock: bool,
     #[serde(default = "default_true")]
     pub sync_watch_history: bool,
+    /// Go on to the next Short at the end of one instead of repeating it.
+    #[serde(default)]
+    pub shorts_auto_scroll: bool,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
@@ -417,6 +420,7 @@ impl Default for AppSettings {
             cookies_disabled: false,
             enable_sponsorblock: true,
             sync_watch_history: true,
+            shorts_auto_scroll: false,
             extra: HashMap::new(),
         };
         super::features::sync_all_features(&mut s);
@@ -482,12 +486,14 @@ impl AppSettings {
         self.tab_order.retain(|t| t != "stats");
         self.visible_tabs.retain(|t| t != "stats");
         self.enabled_features.remove("stats");
-        // Show the account tab once to people who saved their tabs before it existed. Hiding it
+        // Show newer tabs once to people who saved their tabs before they existed. Hiding one
         // keeps it in tab_order, so it does not come back.
-        if !self.tab_order.is_empty() && !self.tab_order.iter().any(|t| t == "account") {
-            self.tab_order.push("account".to_string());
-            if !self.visible_tabs.is_empty() && !self.visible_tabs.iter().any(|t| t == "account") {
-                self.visible_tabs.push("account".to_string());
+        for tab in ["account", "shorts"] {
+            if !self.tab_order.is_empty() && !self.tab_order.iter().any(|t| t == tab) {
+                self.tab_order.push(tab.to_string());
+                if !self.visible_tabs.is_empty() && !self.visible_tabs.iter().any(|t| t == tab) {
+                    self.visible_tabs.push(tab.to_string());
+                }
             }
         }
         self.extra.remove("night_mode_enabled");
@@ -828,19 +834,19 @@ mod tests {
     }
 
     #[test]
-    fn adds_the_account_tab_once_and_respects_hiding_it() {
+    fn adds_new_tabs_once_and_respects_hiding_them() {
         let tabs = |list: &[&str]| list.iter().map(|t| t.to_string()).collect::<Vec<_>>();
         let mut settings = AppSettings::default();
         settings.tab_order = tabs(&["youtube", "audio_player", "settings", "help"]);
         settings.visible_tabs = tabs(&["youtube", "audio_player"]);
         settings.clamp_and_normalize();
-        assert_eq!(settings.tab_order.last().map(String::as_str), Some("account"));
-        assert_eq!(settings.visible_tabs, tabs(&["youtube", "audio_player", "account"]));
+        assert_eq!(settings.tab_order, tabs(&["youtube", "audio_player", "settings", "help", "account", "shorts"]));
+        assert_eq!(settings.visible_tabs, tabs(&["youtube", "audio_player", "account", "shorts"]));
 
         settings.visible_tabs = tabs(&["youtube", "audio_player"]);
         settings.clamp_and_normalize();
         assert_eq!(settings.tab_order.iter().filter(|t| *t == "account").count(), 1);
-        assert!(!settings.visible_tabs.iter().any(|t| t == "account"));
+        assert_eq!(settings.visible_tabs, tabs(&["youtube", "audio_player"]));
     }
 
     #[test]

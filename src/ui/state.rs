@@ -11,6 +11,7 @@ use crate::core::settings::{AppSettings, TrackItem};
 use crate::core::updater::UpdateCheckResult;
 use crate::network::account::{PageResult, Rating};
 use crate::network::lyrics::LyricsResult;
+use crate::network::shorts::Short;
 use crate::network::sponsorblock::SponsorSegment;
 use crate::network::ytdlp::{AudioTrackOption, ChapterInfo, CommentItem};
 
@@ -92,6 +93,13 @@ pub enum UiEvent {
         action: AccountAction,
         result: Result<(), String>,
     },
+    /// The videos of a playlist or channel that the user wants to hear completely.
+    AccountPlayAll(Result<Vec<TrackItem>, String>),
+    /// A Short that can start right away, or why there is none.
+    ShortReady {
+        generation: u64,
+        result: Result<Short, String>,
+    },
     AccountSaveTargets {
         track: TrackItem,
         result: Result<Vec<(String, String)>, String>,
@@ -161,6 +169,8 @@ pub struct AppState {
     pub audio_devices: Vec<AudioDeviceInfo>,
 
     pub current_track: Option<TrackItem>,
+    /// The current track was started by the Shorts tab, which decides what happens at its end.
+    pub is_short: bool,
     pub current_stream_url: Option<String>,
     pub active_stream_raw_url: Option<String>,
     pub active_stream_source_label: String,
@@ -219,6 +229,7 @@ impl AppState {
             vlc_error: None,
             audio_devices: Vec::new(),
             current_track: None,
+            is_short: false,
             current_stream_url: None,
             active_stream_raw_url: None,
             active_stream_source_label: String::new(),
@@ -263,6 +274,33 @@ impl AppState {
         };
         st.sync_dsp_from_settings();
         st
+    }
+
+    /// Forgets everything about the previous track before a new one is opened.
+    pub fn begin_track(&mut self, track: &TrackItem, video_mode: bool, resume_ms: Option<i64>) {
+        self.current_track = Some(track.clone());
+        self.is_short = false;
+        self.is_track_ended = false;
+        self.active_stream_raw_url = None;
+        self.chapters.clear();
+        self.related_videos.clear();
+        self.related_loading = false;
+        self.radio_waiting_for_related = false;
+        self.sponsor_segments.clear();
+        self.audio_tracks.clear();
+        self.active_audio_track_id.clear();
+        self.current_stream_user_agent.clear();
+        self.loop_a_ms = None;
+        self.loop_b_ms = None;
+        self.streamguard_retries = 0;
+        self.streamguard_last_retry = None;
+        self.pending_stream_resume_ms = resume_ms;
+        self.stream_progress_at = video_mode.then(Instant::now);
+        self.video_resume_target = None;
+        self.current_video_audio_url = None;
+        self.current_stream_url = None;
+        self.last_known_pos_ms = resume_ms.unwrap_or(0);
+        self.last_known_len_ms = 0;
     }
 
     /// A live broadcast has no total length, and LibVLC only reports how much of it can be replayed.

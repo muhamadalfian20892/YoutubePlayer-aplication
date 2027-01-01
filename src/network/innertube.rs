@@ -1680,6 +1680,20 @@ pub fn resolve_video_stream_fast(video_id: &str) -> Result<FastVideoStream, Stri
     Err(last_err)
 }
 
+/// Asks YouTube's website for something without an account.
+pub(super) fn web_request(endpoint: &str, mut payload: Value) -> Result<Value, String> {
+    payload["context"] = json!({
+        "client": { "clientName": "WEB", "clientVersion": "2.20261220.01.00", "hl": "en" }
+    });
+    post_json_with_retry(
+        http_client()?,
+        &format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"),
+        &[("User-Agent", UA), ("Origin", "https://www.youtube.com")],
+        &payload,
+        endpoint,
+    )
+}
+
 pub fn search_suggestions(query: &str) -> Vec<String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {

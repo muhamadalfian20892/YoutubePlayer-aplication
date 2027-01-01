@@ -8,6 +8,11 @@ use crate::ui::state::AccountAction;
 const SIGN_IN_WINDOW: &str = "Your browser opens for sign-in. Sign in with Google there. The window closes by itself when you are done. If it stays open, close it.";
 const ERR_SIGN_IN_FIRST: &str = "Sign in to your YouTube account first. You can do that in the My YouTube tab.";
 
+/// How long a section opens again without asking YouTube.
+const KEEP_SECTION_FOR: Duration = Duration::from_secs(10 * 60);
+/// The next page starts loading this many rows before the end of the list.
+const LOAD_AHEAD_ROWS: usize = 8;
+
 struct BackPage {
     view: View,
     entries: Vec<Entry>,
@@ -31,9 +36,13 @@ pub(super) struct AccountTab {
     entries: RefCell<Vec<Entry>>,
     next_page: RefCell<Option<String>>,
     back: RefCell<Vec<BackPage>>,
+    /// Sections that were open before, and when they were left.
+    kept: RefCell<Vec<(Instant, BackPage)>>,
     /// Answers that carry an older number belong to a page the user already left.
     request_id: Cell<u64>,
     loading: Cell<bool>,
+    /// The next page is loading by itself, so nothing is announced.
+    quiet: Cell<bool>,
     loaded: Cell<bool>,
     signing_in: Cell<bool>,
     expired: Cell<bool>,
@@ -59,8 +68,10 @@ impl AccountTab {
             entries: RefCell::new(Vec::new()),
             next_page: RefCell::new(None),
             back: RefCell::new(Vec::new()),
+            kept: RefCell::new(Vec::new()),
             request_id: Cell::new(0),
             loading: Cell::new(false),
+            quiet: Cell::new(false),
             loaded: Cell::new(false),
             signing_in: Cell::new(false),
             expired: Cell::new(false),
@@ -78,16 +89,17 @@ impl AccountTab {
             combobox_add(section, &t(item.name()));
         }
         combobox_set_sel(section, 0);
-        let refresh_btn = button("Refresh", 290, 5, 90, 26, IDC_ACC_REFRESH);
-        let back_btn = button("Back", 386, 5, 80, 26, IDC_ACC_BACK);
-        let sign_in_btn = button("Sign in with Google", 472, 5, 180, 26, IDC_ACC_SIGN_IN);
-        let cookies_btn = button("Import cookies.txt...", 658, 5, 172, 26, IDC_ACC_COOKIES);
         let status = create_control("STATIC", "", WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 38, 822, 22, p, 0, font);
-        let list = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 62, 822, 420, p, IDC_ACC_LIST, font);
+        let list = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 62, 822, 386, p, IDC_ACC_LIST, font);
         subclass_track_listbox(list);
-        let play_all_btn = button("Play All", 8, 492, 100, 30, IDC_ACC_PLAY_ALL);
-        let more_btn = button("Load More", 114, 492, 120, 30, IDC_ACC_MORE);
-        let sync_check = create_control("BUTTON", &t("Add what I play to my YouTube watch history"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 246, 495, 560, 24, p, IDC_ACC_SYNC, font);
+        let play_all_btn = button("Play All", 8, 456, 100, 30, IDC_ACC_PLAY_ALL);
+        let back_btn = button("Back", 114, 456, 90, 30, IDC_ACC_BACK);
+        let more_btn = button("Load More", 210, 456, 120, 30, IDC_ACC_MORE);
+        let refresh_btn = button("Refresh", 336, 456, 100, 30, IDC_ACC_REFRESH);
+        // What is rarely needed comes last, so the list is one Tab away from the sections.
+        let sync_check = create_control("BUTTON", &t("Add what I play to my YouTube watch history"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 497, 400, 24, p, IDC_ACC_SYNC, font);
+        let sign_in_btn = button("Sign in with Google", 416, 494, 190, 30, IDC_ACC_SIGN_IN);
+        let cookies_btn = button("Import cookies.txt...", 612, 494, 180, 30, IDC_ACC_COOKIES);
         checkbox_set(sync_check, sync_watch_history);
         Self {
             section,
@@ -132,6 +144,34 @@ fn playlist_id(view: &View) -> Option<&str> {
         View::Section(Section::Liked) => Some("LL"),
         _ => None,
     }
+}
+
+/// The address of a playlist or channel on YouTube, when it has one.
+fn entry_link(entry: &Entry) -> Option<String> {
+    match entry {
+        Entry::Video(track) => Some(track.url.clone()),
+        Entry::Playlist { id, .. } => Some(format!("https://www.youtube.com/playlist?list={id}")),
+        Entry::Channel { id, .. } if id.starts_with("UC") => Some(format!("https://www.youtube.com/channel/{id}")),
+        Entry::Channel { .. } => None,
+    }
+}
+
+fn entry_view(entry: &Entry) -> Option<View> {
+    match entry {
+        Entry::Video(_) => None,
+        Entry::Playlist { id, title, .. } => Some(View::Playlist { id: id.clone(), title: title.clone() }),
+        Entry::Channel { id, title } => Some(View::Channel { id: id.clone(), title: title.clone() }),
+    }
+}
+
+fn videos(entries: &[Entry]) -> Vec<TrackItem> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Video(track) => Some(track.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn entry_row(entry: &Entry) -> String {
@@ -187,6 +227,9 @@ impl MainUi {
                 let _ = EnableWindow(ctrl, on);
             }
         }
+        unsafe {
+            let _ = ShowWindow(acc.cookies_btn, if signed_in { SW_HIDE } else { SW_SHOW });
+        }
         if !signed_in {
             let text = t(if acc.expired.get() {
                 account::ERR_SIGNED_OUT
@@ -203,7 +246,7 @@ impl MainUi {
     pub(super) fn open_account_tab(&self) {
         self.refresh_account_controls();
         if self.acc.signed_in() && !self.acc.loaded.get() && !self.acc.loading.get() {
-            self.load_account_page(false);
+            self.load_account_page(false, false);
         }
     }
 
@@ -227,7 +270,8 @@ impl MainUi {
         tf("{}: {} items", &[&view_name(&self.acc.view.borrow()), &count])
     }
 
-    fn load_account_page(&self, append: bool) {
+    /// Loads the first page, or with `append` the next one. `quiet` is for pages nobody asked for.
+    fn load_account_page(&self, append: bool, quiet: bool) {
         let acc = &self.acc;
         if !acc.signed_in() {
             nvda::speak(&t(ERR_SIGN_IN_FIRST));
@@ -240,10 +284,13 @@ impl MainUi {
         let request_id = acc.request_id.get().wrapping_add(1);
         acc.request_id.set(request_id);
         acc.loading.set(true);
+        acc.quiet.set(quiet);
         let view = acc.view.borrow().clone();
         let message = tf("Loading {}...", &[&view_name(&view)]);
-        set_text(acc.status, &message);
-        nvda::speak(&message);
+        if !quiet {
+            set_text(acc.status, &message);
+            nvda::speak(&message);
+        }
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
@@ -261,23 +308,36 @@ impl MainUi {
         match result {
             Ok((page, next)) => {
                 acc.loaded.set(true);
-                let selected = if append { listbox_get_sel(acc.list).unwrap_or(0) } else { 0 };
-                let added = {
+                let (shown, added) = {
                     let mut entries = acc.entries.borrow_mut();
                     if !append {
                         entries.clear();
                     }
-                    append_new_entries(&mut entries, page)
+                    (entries.len(), append_new_entries(&mut entries, page))
                 };
                 // A next page without anything new would only repeat itself.
                 acc.next_page.replace(next.filter(|_| !append || added > 0));
-                self.render_account_list(selected);
-                nvda::speak(&if append {
-                    tf("Loaded {} more", &[&added])
+                if append && shown > 0 {
+                    // Rows are only added, so the screen reader stays where it is.
+                    let rows: Vec<String> = acc.entries.borrow()[shown..].iter().map(entry_row).collect();
+                    for row in &rows {
+                        listbox_add(acc.list, row);
+                    }
+                    set_text(acc.status, &self.account_summary());
+                    self.refresh_account_controls();
                 } else {
-                    self.account_summary()
-                });
+                    self.render_account_list(0);
+                }
+                if !acc.quiet.get() {
+                    nvda::speak(&if append {
+                        tf("Loaded {} more", &[&added])
+                    } else {
+                        self.account_summary()
+                    });
+                }
             }
+            // The user can still load this page with the button.
+            Err(e) if acc.quiet.get() && e != account::ERR_SIGNED_OUT => {}
             Err(e) => self.on_account_error(&e),
         }
     }
@@ -286,6 +346,7 @@ impl MainUi {
         if error == account::ERR_SIGNED_OUT {
             self.acc.expired.set(true);
             self.acc.entries.borrow_mut().clear();
+            self.acc.kept.borrow_mut().clear();
             self.acc.back.borrow_mut().clear();
             self.refresh_account_controls();
         } else if !self.acc.status.0.is_null() {
@@ -317,8 +378,41 @@ impl MainUi {
         if *self.acc.view.borrow() == view && self.acc.loaded.get() {
             return;
         }
-        self.acc.view.replace(view);
-        self.start_new_account_view();
+        self.keep_account_section();
+        let kept = {
+            let mut kept = self.acc.kept.borrow_mut();
+            kept.retain(|(left, _)| left.elapsed() < KEEP_SECTION_FOR);
+            kept.iter().position(|(_, page)| page.view == view).map(|idx| kept.remove(idx).1)
+        };
+        match kept {
+            Some(page) => self.show_account_page(page),
+            None => {
+                self.acc.view.replace(view);
+                self.start_new_account_view();
+            }
+        }
+    }
+
+    /// Remembers the open section, so coming back to it is instant.
+    fn keep_account_section(&self) {
+        let acc = &self.acc;
+        let opened_from = {
+            let mut back = acc.back.borrow_mut();
+            let first = (!back.is_empty()).then(|| back.swap_remove(0));
+            back.clear();
+            first
+        };
+        let page = opened_from.unwrap_or_else(|| BackPage {
+            view: acc.view.borrow().clone(),
+            entries: acc.entries.take(),
+            next_page: acc.next_page.take(),
+            selected: listbox_get_sel(acc.list).unwrap_or(0),
+        });
+        // The watch history changes with every video.
+        let changes_often = page.view == View::Section(Section::History);
+        if !page.entries.is_empty() && !changes_often && matches!(page.view, View::Section(_)) {
+            acc.kept.borrow_mut().push((Instant::now(), page));
+        }
     }
 
     fn start_new_account_view(&self) {
@@ -329,7 +423,7 @@ impl MainUi {
             self.acc.back.borrow_mut().clear();
         }
         listbox_clear(self.acc.list);
-        self.load_account_page(false);
+        self.load_account_page(false, false);
         self.refresh_account_controls();
     }
 
@@ -337,13 +431,11 @@ impl MainUi {
         let Some(entry) = self.acc.entries.borrow().get(selected).cloned() else {
             return;
         };
-        let view = match entry {
-            Entry::Video(track) => {
+        let Some(view) = entry_view(&entry) else {
+            if let Entry::Video(track) = entry {
                 self.play_track(track, false);
-                return;
             }
-            Entry::Playlist { id, title, .. } => View::Playlist { id, title },
-            Entry::Channel { id, title } => View::Channel { id, title },
+            return;
         };
         let page = BackPage {
             view: self.acc.view.replace(view),
@@ -356,9 +448,13 @@ impl MainUi {
     }
 
     pub(super) fn account_go_back(&self) {
-        let Some(page) = self.acc.back.borrow_mut().pop() else {
-            return;
-        };
+        let page = self.acc.back.borrow_mut().pop();
+        if let Some(page) = page {
+            self.show_account_page(page);
+        }
+    }
+
+    fn show_account_page(&self, page: BackPage) {
         // An answer for the page that is being left must not replace this list.
         self.acc.request_id.set(self.acc.request_id.get().wrapping_add(1));
         self.acc.loading.set(false);
@@ -378,16 +474,11 @@ impl MainUi {
     }
 
     fn play_all_account_tracks(&self) {
-        let tracks: Vec<TrackItem> = self
-            .acc
-            .entries
-            .borrow()
-            .iter()
-            .filter_map(|entry| match entry {
-                Entry::Video(track) => Some(track.clone()),
-                _ => None,
-            })
-            .collect();
+        let tracks = videos(&self.acc.entries.borrow());
+        self.play_account_tracks(tracks);
+    }
+
+    fn play_account_tracks(&self, tracks: Vec<TrackItem>) {
         let mut tracks = tracks.into_iter();
         let Some(first) = tracks.next() else {
             nvda::speak(&t("No tracks to play"));
@@ -401,17 +492,104 @@ impl MainUi {
         }
     }
 
+    /// Gets the next page before the user reaches the end, and the selected video before it is played.
+    fn on_account_selection(&self) {
+        let acc = &self.acc;
+        let Some(selected) = listbox_get_sel(acc.list) else {
+            return;
+        };
+        let near_end = selected + LOAD_AHEAD_ROWS >= acc.entries.borrow().len();
+        if near_end && !acc.loading.get() && acc.next_page.borrow().is_some() {
+            self.load_account_page(true, true);
+        }
+        unsafe {
+            SetTimer(self.hwnd, TIMER_ACCOUNT_PRELOAD_ID, 600, None);
+        }
+    }
+
+    /// Runs when the selection stays on a video for a moment.
+    pub(super) fn preload_account_selection(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_ACCOUNT_PRELOAD_ID);
+        }
+        let Some(track) = listbox_get_sel(self.acc.list).and_then(|idx| self.account_track(idx)) else {
+            return;
+        };
+        let (prefer_hi, language) = {
+            let st = self.state.lock().unwrap();
+            (st.settings.prefer_high_bitrate_audio, st.settings.preferred_audio_language.clone())
+        };
+        ytdlp::prebuffer_async_with_lang(track.url, None, prefer_hi, language);
+    }
+
+    /// The context menu of a playlist or channel. Videos have the same menu as in every other list.
+    pub(super) fn show_account_entry_menu(&self, idx: usize, x: i32, y: i32) {
+        const OPEN: usize = 1;
+        const PLAY_ALL: usize = 2;
+        const COPY_LINK: usize = 3;
+        const IN_BROWSER: usize = 4;
+        let Some(entry) = self.acc.entries.borrow().get(idx).cloned() else {
+            return;
+        };
+        let Some(view) = entry_view(&entry) else {
+            return;
+        };
+        let link = entry_link(&entry);
+        let mut items = vec![(OPEN, "Open"), (PLAY_ALL, "Play All")];
+        if link.is_some() {
+            items.extend([(COPY_LINK, "Copy Link"), (IN_BROWSER, "Open in Browser")]);
+        }
+        let chosen = unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            for (id, label) in items {
+                let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(wide(&t(label)).as_ptr()));
+            }
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN, x, y, 0, self.hwnd, None);
+            let _ = DestroyMenu(menu);
+            chosen.0 as usize
+        };
+        match (chosen, link) {
+            (OPEN, _) => self.open_account_entry(idx),
+            (PLAY_ALL, _) => {
+                nvda::speak(&tf("Loading {}...", &[&view_name(&view)]));
+                let tx = self.tx.clone();
+                let hwnd_raw = self.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let result = account::load_view(&view, None).map(|(entries, _)| videos(&entries));
+                    Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::AccountPlayAll(result));
+                });
+            }
+            (COPY_LINK, Some(link)) => {
+                if copy_text_to_clipboard(&link) {
+                    nvda::speak(&t("Link copied to clipboard"));
+                }
+            }
+            (IN_BROWSER, Some(link)) => open_url_in_browser(&link),
+            _ => {}
+        }
+    }
+
+    pub(super) fn on_account_play_all(&self, result: Result<Vec<TrackItem>, String>) {
+        match result {
+            Ok(tracks) => self.play_account_tracks(tracks),
+            Err(e) => self.on_account_error(&e),
+        }
+    }
+
     pub(super) fn handle_account_control(&self, id: isize, code: u32) {
         match id {
             IDC_ACC_SECTION if code == 1 => self.debounce_account_section(),
-            IDC_ACC_LIST if code == 2 => {
+            IDC_ACC_LIST if code == LBN_DBLCLK => {
                 if let Some(idx) = listbox_get_sel(self.acc.list) {
                     self.open_account_entry(idx);
                 }
             }
-            IDC_ACC_REFRESH => self.load_account_page(false),
+            IDC_ACC_LIST if code == LBN_SELCHANGE => self.on_account_selection(),
+            IDC_ACC_REFRESH => self.load_account_page(false, false),
             IDC_ACC_BACK => self.account_go_back(),
-            IDC_ACC_MORE => self.load_account_page(true),
+            IDC_ACC_MORE => self.load_account_page(true, false),
             IDC_ACC_PLAY_ALL => self.play_all_account_tracks(),
             IDC_ACC_SYNC => {
                 let on = checkbox_get(self.acc.sync_check);
@@ -495,6 +673,7 @@ impl MainUi {
         match result {
             Ok(name) => {
                 self.acc.expired.set(false);
+                self.acc.kept.borrow_mut().clear();
                 let message = tf("Signed in as {}", &[&name]);
                 self.set_status(&message);
                 nvda::speak(&message);
@@ -523,6 +702,7 @@ impl MainUi {
         acc.loaded.set(false);
         acc.entries.borrow_mut().clear();
         acc.back.borrow_mut().clear();
+        acc.kept.borrow_mut().clear();
         acc.next_page.replace(None);
         acc.view.replace(View::Section(Section::Home));
         combobox_set_sel(acc.section, 0);
@@ -561,6 +741,8 @@ impl MainUi {
             self.on_account_error(&e);
             return;
         }
+        // The change can belong to any of the other sections.
+        self.acc.kept.borrow_mut().clear();
         let message = match &action {
             AccountAction::Rate(Rating::Like) => tf("Liked {}", &[&track.title]),
             AccountAction::Rate(Rating::Dislike) => tf("Disliked {}", &[&track.title]),
@@ -631,14 +813,6 @@ impl MainUi {
 
     /// Runs an account command from the menu bar, a shortcut, or the Command Palette.
     pub(super) fn run_account_command(&self, cmd: usize) {
-        if cmd == CMD_YT_OPEN {
-            if let Some(idx) = self.tab_keys.iter().position(|key| key == "account") {
-                self.switch_tab(idx, true);
-            } else {
-                nvda::speak(&t("The My YouTube tab is hidden. You can show it with Manage Tabs in Settings."));
-            }
-            return;
-        }
         let current = self.state.lock().unwrap().current_track.clone();
         let Some(track) = current else {
             nvda::speak(&t("No track currently playing"));
@@ -745,6 +919,18 @@ mod tests {
         let added = append_new_entries(&mut entries, vec![video("bbbbbbbbbbb"), video("ccccccccccc")]);
         assert_eq!(added, 1);
         assert_eq!(entries.len(), 3);
+    }
+
+    #[test]
+    fn playlists_and_channels_open_and_have_links() {
+        let playlist = Entry::Playlist { id: "PL1".into(), title: "Mix".into(), count: String::new() };
+        assert_eq!(entry_view(&playlist), Some(View::Playlist { id: "PL1".into(), title: "Mix".into() }));
+        assert_eq!(entry_link(&playlist).as_deref(), Some("https://www.youtube.com/playlist?list=PL1"));
+        let channel = |id: &str| Entry::Channel { id: id.into(), title: "Name".into() };
+        assert_eq!(entry_link(&channel("UC123")).as_deref(), Some("https://www.youtube.com/channel/UC123"));
+        assert_eq!(entry_link(&channel("page:abc")), None);
+        assert_eq!(entry_view(&video("aaaaaaaaaaa")), None);
+        assert_eq!(videos(&[playlist, video("aaaaaaaaaaa")]).len(), 1);
     }
 
     #[test]

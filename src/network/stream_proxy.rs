@@ -29,6 +29,10 @@ pub const MAX_REGISTRATIONS: usize = 32;
 pub const MAX_HEAD_CACHE_ENTRIES: usize = 4;
 /// Enough to open the stream and start playing without delaying playback on slow connections.
 pub const HEAD_PREFETCH_BYTES: u64 = 128 * 1024;
+/// How much of a Short is kept in memory. Most of them are smaller than this.
+const PRELOAD_BYTES: u64 = 1536 * 1024;
+/// The Shorts ahead of the current one, the current one, and a few before it.
+const MAX_PRELOADED_ENTRIES: usize = 8;
 /// About two minutes of 128 kbps audio.
 const READ_AHEAD_BYTES: usize = 2 * 1024 * 1024;
 const MIN_PARTIAL_CACHE_BYTES: usize = 16 * 1024;
@@ -142,13 +146,27 @@ impl HeadCache {
     }
 
     fn insert(&mut self, token: String, bytes: Arc<Vec<u8>>) {
+        self.insert_within(token, bytes, MAX_HEAD_CACHE_ENTRIES);
+    }
+
+    fn insert_within(&mut self, token: String, bytes: Arc<Vec<u8>>, max_entries: usize) {
         if let Some(pos) = self.entries.iter().position(|(k, _)| k == &token) {
             self.entries.remove(pos);
         }
-        while self.entries.len() >= MAX_HEAD_CACHE_ENTRIES {
+        while self.entries.len() >= max_entries {
             self.entries.pop_front();
         }
         self.entries.push_back((token, bytes));
+    }
+
+    /// Keeps an entry longer than the ones that were not used since.
+    fn touch(&mut self, token: &str) -> bool {
+        let Some(entry) = self.entries.iter().position(|(k, _)| k == token).and_then(|pos| self.entries.remove(pos))
+        else {
+            return false;
+        };
+        self.entries.push_back(entry);
+        true
     }
 
     fn remove(&mut self, token: &str) {
@@ -252,6 +270,7 @@ struct ProxyState {
     next_id: AtomicU64,
     registry: Mutex<StreamRegistry>,
     head_cache: Mutex<HeadCache>,
+    preloaded: Mutex<HeadCache>,
     recent_cache: Mutex<RecentChunkCache>,
     refresh_lock: Mutex<()>,
     client: Client,
@@ -430,15 +449,20 @@ impl ProxyState {
 
     /// Copies buffered bytes starting at `pos`, if any, without going past `end`.
     fn cached_bytes(&self, token: &str, pos: u64, end: u64) -> Option<Vec<u8>> {
-        if let Some(head) = self.head_cache_get(token) {
-            if pos < head.len() as u64 {
-                let slice_end = (end + 1).min(head.len() as u64) as usize;
-                return Some(head[pos as usize..slice_end].to_vec());
+        let preloaded = self.preloaded().get(token);
+        for start in preloaded.into_iter().chain(self.head_cache_get(token)) {
+            if pos < start.len() as u64 {
+                let slice_end = (end + 1).min(start.len() as u64) as usize;
+                return Some(start[pos as usize..slice_end].to_vec());
             }
         }
         let (chunk, offset) = self.recent_cache_get(token, pos)?;
         let take = ((chunk.len() - offset) as u64).min(end - pos + 1) as usize;
         Some(chunk[offset..offset + take].to_vec())
+    }
+
+    fn preloaded(&self) -> std::sync::MutexGuard<'_, HeadCache> {
+        self.preloaded.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn head_cache_get(&self, token: &str) -> Option<Arc<Vec<u8>>> {
@@ -500,6 +524,7 @@ fn ensure_proxy() -> Result<&'static Arc<ProxyState>, String> {
         next_id: AtomicU64::new(1),
         registry: Mutex::new(StreamRegistry::default()),
         head_cache: Mutex::new(HeadCache::default()),
+        preloaded: Mutex::new(HeadCache::default()),
         recent_cache: Mutex::new(RecentChunkCache::default()),
         refresh_lock: Mutex::new(()),
         client,
@@ -702,6 +727,7 @@ pub fn register_stream_with_refresh(
         if let Ok(mut cache) = state.head_cache.lock() {
             cache.remove(&old_tok);
         }
+        state.preloaded().remove(&old_tok);
         if let Ok(mut recent) = state.recent_cache.lock() {
             recent.remove(&old_tok);
         }
@@ -763,6 +789,50 @@ pub fn prewarm_head(token: &str) -> bool {
     }
     state.head_cache_insert(stream.token, Arc::new(bytes));
     true
+}
+
+/// Loads the start of a stream into memory, which for a Short is usually all of it. Returns whether
+/// it can start without waiting for YouTube.
+pub fn preload(url: &str) -> bool {
+    const ATTEMPTS: u8 = 4;
+    let (Some(state), Some(token)) = (PROXY_STATE.get(), extract_token_from_proxy_url(url)) else {
+        return false;
+    };
+    if state.preloaded().touch(&token) {
+        return true;
+    }
+    let Some(stream) = state.get_stream(&token).filter(|stream| stream.content_length > 0) else {
+        return false;
+    };
+    let wanted = stream.content_length.min(PRELOAD_BYTES);
+    let mut bytes = state.head_cache_get(&token).map(|head| head.to_vec()).unwrap_or_default();
+    let mut failures = 0;
+    while (bytes.len() as u64) < wanted && failures < ATTEMPTS {
+        let pos = bytes.len() as u64;
+        let end = wanted.min(pos + NEXT_CHUNK_BYTES) - 1;
+        let (url, user_agent) = state.active_source(&stream);
+        let resp = state.client.get(with_range_param(&url, pos, end)).header("User-Agent", user_agent).send();
+        if let Ok(resp) = resp.and_then(Response::error_for_status) {
+            state.remember_redirect(&token, &url, &resp);
+            // What arrived before an interruption is kept.
+            let _ = resp.take(end - pos + 1).read_to_end(&mut bytes);
+        }
+        if (bytes.len() as u64) <= end {
+            failures += 1;
+        }
+    }
+    if (bytes.len() as u64) < wanted.min(HEAD_PREFETCH_BYTES) {
+        return false;
+    }
+    state.preloaded().insert_within(token, Arc::new(bytes), MAX_PRELOADED_ENTRIES);
+    true
+}
+
+pub fn is_preloaded(url: &str) -> bool {
+    let (Some(state), Some(token)) = (PROXY_STATE.get(), extract_token_from_proxy_url(url)) else {
+        return false;
+    };
+    state.preloaded().get(&token).is_some()
 }
 
 fn write_simple_error(stream: &mut TcpStream, status: &str, extra_header: Option<&str>) {
@@ -1302,6 +1372,18 @@ mod tests {
             with_range_param("https://example.invalid/audio", 0, 16_383),
             "https://example.invalid/audio?range=0-16383"
         );
+    }
+
+    #[test]
+    fn a_used_entry_outlives_unused_ones() {
+        let mut cache = HeadCache::default();
+        for token in ["a", "b"] {
+            cache.insert_within(token.to_string(), Arc::new(vec![1]), 2);
+        }
+        assert!(cache.touch("a"));
+        cache.insert_within("c".to_string(), Arc::new(vec![1]), 2);
+        assert!(cache.get("a").is_some() && cache.get("b").is_none());
+        assert!(!cache.touch("b"));
     }
 
     #[test]

@@ -905,6 +905,11 @@ fn resolve_youtube_audio_fast_cached(
     })
 }
 
+/// Resolves only what YouTube serves directly. Anything slower counts as an error.
+pub fn resolve_directly(url: &str, prefer_high_bitrate: bool, preferred_lang: &str) -> Result<ResolvedStream, String> {
+    resolve_youtube_audio_fast_cached(url, prefer_high_bitrate, preferred_lang)
+}
+
 /// Opens a restricted video with the signed-in account.
 fn resolve_youtube_with_account(
     url: &str,

@@ -23,7 +23,7 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey,
     HOT_KEY_MODIFIERS, IsWindowEnabled, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -39,10 +39,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CB_GETDROPPEDSTATE, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW,
     DLGC_WANTMESSAGE, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, FCONTROL, FSHIFT, FVIRTKEY,
     GWL_EXSTYLE, HACCEL, HMENU, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
-    LBN_DBLCLK, LBN_SELCHANGE, LBS_NOTIFY, LB_GETITEMRECT, LB_ITEMFROMPOINT, MF_POPUP,
+    LBN_DBLCLK, LBN_SELCHANGE, LBN_SETFOCUS, LBS_NOTIFY, LB_GETITEMRECT, LB_ITEMFROMPOINT, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
     WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_HOTKEY, WM_HSCROLL,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_NOTIFY, WM_NULL, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND,
@@ -85,12 +85,17 @@ use crate::core::utils::{
 use crate::network::{innertube, lyrics, sponsorblock, stream_proxy, ytdlp};
 
 mod account_tab;
+mod shorts_tab;
 use account_tab::AccountTab;
+use shorts_tab::ShortsTab;
 
 const TIMER_TICK_ID: usize = 1;
 const TIMER_CLIPBOARD_ID: usize = 2;
 const TIMER_SUGGESTIONS_ID: usize = 3;
 const TIMER_ACCOUNT_ID: usize = 4;
+const TIMER_SHORTS_ID: usize = 5;
+const TIMER_SHORTS_START_ID: usize = 6;
+const TIMER_ACCOUNT_PRELOAD_ID: usize = 7;
 const EN_CHANGE_CODE: u32 = 0x0300;
 const SC_MINIMIZE_CMD: usize = 0xF020;
 
@@ -140,6 +145,7 @@ const CMD_YT_WATCH_LATER: usize = 1050;
 const CMD_YT_SAVE_TO: usize = 1051;
 const CMD_YT_SUBSCRIBE: usize = 1052;
 const CMD_YT_OPEN: usize = 1053;
+const CMD_SHORTS_OPEN: usize = 1054;
 const CMD_TAB_BASE: usize = 1100; // 1100..1109 for Ctrl+1..Ctrl+9 and Ctrl+0
 const MAX_TAB_SHORTCUTS: usize = 10;
 
@@ -330,6 +336,12 @@ const IDC_ACC_PLAY_ALL: isize = 2176;
 const IDC_ACC_MORE: isize = 2177;
 const IDC_ACC_SYNC: isize = 2178;
 
+const IDC_SH_LIST: isize = 2180;
+const IDC_SH_AUTO: isize = 2181;
+const IDC_SH_LIKE: isize = 2182;
+const IDC_SH_COMMENTS: isize = 2183;
+const IDC_SH_REFRESH: isize = 2184;
+
 const IDC_SET_FEAT_BASE: isize = 2200; // 2200..2239
 
 const IDC_HELP_SHORTCUTS: isize = 2130;
@@ -398,6 +410,9 @@ struct MainUi {
 
     // My YouTube tab
     acc: AccountTab,
+
+    // Shorts tab
+    shorts: ShortsTab,
 
     // Runtime guards & trackers (UI thread only)
     /// The control that had the focus when the window became inactive.
@@ -741,6 +756,7 @@ fn create_accelerators() -> HACCEL {
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'0' as u16, cmd: (CMD_TAB_BASE + 9) as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'L' as u16, cmd: CMD_YT_LIKE as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'W' as u16, cmd: CMD_YT_WATCH_LATER as u16 },
+        ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'J' as u16, cmd: CMD_SHORTS_OPEN as u16 },
     ];
     unsafe { CreateAcceleratorTableW(&entries).unwrap_or_default() }
 }
@@ -815,6 +831,7 @@ fn build_menus(hwnd: HWND) {
 
         let m_youtube = CreatePopupMenu().unwrap();
         let _ = AppendMenuW(m_youtube, MF_STRING, CMD_YT_OPEN, PCWSTR(wide(&t("Open My YouTube")).as_ptr()));
+        let _ = AppendMenuW(m_youtube, MF_STRING, CMD_SHORTS_OPEN, PCWSTR(wide(&t("Open Shorts\tCtrl+J")).as_ptr()));
         let _ = AppendMenuW(m_youtube, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(m_youtube, MF_STRING, CMD_YT_LIKE, PCWSTR(wide(&t("Like Current Video\tCtrl+L")).as_ptr()));
         let _ = AppendMenuW(m_youtube, MF_STRING, CMD_YT_DISLIKE, PCWSTR(wide(&t("Dislike Current Video")).as_ptr()));
@@ -1193,6 +1210,8 @@ fn build_ui(
     for (idx, key) in tab_keys.iter().enumerate() {
         let hint = if idx < MAX_TAB_SHORTCUTS {
             format!(" (Ctrl+{})", (idx + 1) % 10)
+        } else if key == "shorts" {
+            " (Ctrl+J)".to_string()
         } else {
             String::new()
         };
@@ -1255,6 +1274,7 @@ fn build_ui(
     let mut fav_pl_combo = HWND::default();
     let mut fav_list = HWND::default();
     let mut acc = AccountTab::hidden();
+    let mut shorts = ShortsTab::hidden();
     let mut lyr_title = HWND::default();
     let mut lyr_artist = HWND::default();
     let mut lyr_no_artist = HWND::default();
@@ -1426,6 +1446,7 @@ fn build_ui(
                 create_control("BUTTON", &t("Export M3U/PLS"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 620, 492, 125, 30, p, IDC_FAV_EXPORT_M3U, font);
             }
             "account" => acc = AccountTab::build(p, font, settings.sync_watch_history),
+            "shorts" => shorts = ShortsTab::build(p, font, settings.shorts_auto_scroll),
             "lyrics" => {
                 create_control("STATIC", &t("Song Title:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 12, 85, 22, p, 0, font);
                 lyr_title = create_control("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 96, 8, 290, 26, p, IDC_LYR_TITLE, font);
@@ -1793,6 +1814,7 @@ fn build_ui(
         fav_pl_combo,
         fav_list,
         acc,
+        shorts,
         last_focus: Cell::new(HWND::default()),
         clipboard_prompt_open: Cell::new(false),
         url_refresh_in_flight: Cell::new(false),
@@ -1887,8 +1909,12 @@ impl MainUi {
         if !self.player_shortcuts_enabled.get() {
             return false;
         }
-        if self.active_tab_key() != Some("audio_player") {
-            return false;
+        match self.active_tab_key() {
+            Some("audio_player") => {}
+            // The scrolling panel handles its other keys itself.
+            Some("shorts") if unsafe { GetFocus() } == self.shorts.list
+                && u8::try_from(vk).is_ok_and(|key| matches!(key, b'T' | b'I' | b'0'..=b'9')) => {}
+            _ => return false,
         }
         unsafe {
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
@@ -1995,6 +2021,7 @@ impl MainUi {
             "history" => self.hist_list,
             "favorites" => self.fav_list,
             "account" => self.acc.first_control(),
+            "shorts" => self.shorts.list,
             "lyrics" => self.lyr_title,
             "settings" => self.set_sidebar,
             "help" => self.help_text,
@@ -2030,6 +2057,8 @@ impl MainUi {
                 self.sync_settings_to_ui();
             } else if key == "account" {
                 self.open_account_tab();
+            } else if key == "shorts" {
+                self.open_shorts_tab();
             } else if key == "discovery" && !self.discovery_loaded.get() {
                 self.discovery_loaded.set(true);
                 self.load_discovery_combined();
@@ -2062,6 +2091,14 @@ impl MainUi {
             if let Ok(st) = self.state.lock() {
                 sound_fx::play(&st.settings, "tab_navigation");
             }
+        }
+    }
+
+    /// Opens a tab by name, or explains how to show it.
+    fn open_tab(&self, key: &str, hidden_message: &str) {
+        match self.tab_keys.iter().position(|k| k == key) {
+            Some(idx) => self.switch_tab(idx, true),
+            None => nvda::speak(&t(hidden_message)),
         }
     }
 
@@ -2711,40 +2748,20 @@ impl MainUi {
         let video_id = get_youtube_video_id(&track.url);
         let request_id = self.next_stream_request();
         self.url_refresh_in_flight.set(false);
-        let (cookies, prefer_hi, auto_lyrics, enable_sb, preferred_lang) = {
+        let (prefer_hi, auto_lyrics, enable_sb, preferred_lang) = {
             let mut st = self.state.lock().unwrap();
-            if let Some(last) = st.current_track.as_ref().filter(|last| last.url != track.url) {
+            let was_short = st.is_short;
+            if let Some(last) = st.current_track.as_ref().filter(|last| !was_short && last.url != track.url) {
                 remember_previous_track(&mut self.previous_tracks.borrow_mut(), last);
             }
-            st.current_track = Some(track.clone());
-            st.is_track_ended = false;
-            st.active_stream_raw_url = None;
-            st.chapters.clear();
-            st.related_videos.clear();
+            st.begin_track(&track, video_mode, resume_ms);
             st.related_loading = video_id.is_some();
-            st.radio_waiting_for_related = false;
-            st.sponsor_segments.clear();
-            st.audio_tracks.clear();
-            st.active_audio_track_id.clear();
-            st.current_stream_user_agent.clear();
-            st.loop_a_ms = None;
-            st.loop_b_ms = None;
-            st.streamguard_retries = 0;
-            st.streamguard_last_retry = None;
-            st.pending_stream_resume_ms = resume_ms;
-            st.stream_progress_at = video_mode.then(Instant::now);
-            st.video_resume_target = None;
-            st.current_video_audio_url = None;
-            st.current_stream_url = None;
-            st.last_known_pos_ms = resume_ms.unwrap_or(0);
-            st.last_known_len_ms = 0;
 
             st.settings.play_history.retain(|h| h.url != track.url);
             st.settings.play_history.push(track.clone());
             save_settings(&st.settings);
 
             (
-                st.settings.effective_cookies_path(),
                 st.settings.prefer_high_bitrate_audio,
                 st.settings.auto_fetch_lyrics,
                 st.settings.enable_sponsorblock,
@@ -2766,53 +2783,8 @@ impl MainUi {
         set_text(self.pl_title, &tf("Loading: {}", &[&track.title]));
         nvda::speak(&tf("Loading {}", &[&track.title]));
 
-        let tx = self.tx.clone();
+        self.resolve_track(request_id, track.clone(), video_mode);
         let hwnd_raw = self.hwnd.0 as isize;
-        let track_clone = track.clone();
-        let lang_for_resolve = preferred_lang.clone();
-        std::thread::spawn(move || {
-            let announce_account =
-                || Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamNeedsAccount { request_id });
-            match ytdlp::resolve_stream_notify(
-                &track_clone.url,
-                cookies.as_deref(),
-                prefer_hi || video_mode,
-                video_mode,
-                &lang_for_resolve,
-                announce_account,
-            ) {
-                Ok(resolved) => {
-                    let mut updated = track_clone;
-                    if updated.title.starts_with("http") || updated.title.is_empty() {
-                        updated.title = resolved.title;
-                    }
-                    if updated.uploader.is_empty() || updated.uploader == "YouTube" {
-                        updated.uploader = resolved.uploader;
-                    }
-                    if resolved.duration_secs > 0 {
-                        updated.duration = resolved.duration_secs;
-                    }
-                    Self::post_event_from_bg(
-                        hwnd_raw,
-                        &tx,
-                        UiEvent::StreamResolved {
-                            request_id,
-                            track: updated,
-                            stream_url: resolved.stream_url,
-                            video_audio_url: resolved.video_audio_url,
-                            chapters: resolved.chapters,
-                            audio_tracks: resolved.audio_tracks,
-                            active_audio_track_id: resolved.active_audio_track_id,
-                            user_agent: resolved.user_agent,
-                            video_mode,
-                        },
-                    );
-                }
-                Err(e) => {
-                    Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError { request_id, message: e });
-                }
-            }
-        });
 
         // Parallel fetch: Related videos, SponsorBlock segments, Auto-lyrics.
         if let Some(vid) = video_id {
@@ -2847,6 +2819,63 @@ impl MainUi {
         if let Some(u) = next_url {
             ytdlp::prebuffer_async_with_lang(u, None, prefer_hi, preferred_lang);
         }
+    }
+
+    /// Finds the stream of a track in the background and then starts it.
+    fn resolve_track(&self, request_id: u64, track: TrackItem, video_mode: bool) {
+        let (cookies, prefer_hi, preferred_lang) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.settings.effective_cookies_path(),
+                st.settings.prefer_high_bitrate_audio,
+                st.settings.preferred_audio_language.clone(),
+            )
+        };
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let announce_account =
+                || Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamNeedsAccount { request_id });
+            match ytdlp::resolve_stream_notify(
+                &track.url,
+                cookies.as_deref(),
+                prefer_hi || video_mode,
+                video_mode,
+                &preferred_lang,
+                announce_account,
+            ) {
+                Ok(resolved) => {
+                    let mut updated = track;
+                    if updated.title.starts_with("http") || updated.title.is_empty() {
+                        updated.title = resolved.title;
+                    }
+                    if updated.uploader.is_empty() || updated.uploader == "YouTube" {
+                        updated.uploader = resolved.uploader;
+                    }
+                    if resolved.duration_secs > 0 {
+                        updated.duration = resolved.duration_secs;
+                    }
+                    Self::post_event_from_bg(
+                        hwnd_raw,
+                        &tx,
+                        UiEvent::StreamResolved {
+                            request_id,
+                            track: updated,
+                            stream_url: resolved.stream_url,
+                            video_audio_url: resolved.video_audio_url,
+                            chapters: resolved.chapters,
+                            audio_tracks: resolved.audio_tracks,
+                            active_audio_track_id: resolved.active_audio_track_id,
+                            user_agent: resolved.user_agent,
+                            video_mode,
+                        },
+                    );
+                }
+                Err(e) => {
+                    Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::StreamError { request_id, message: e });
+                }
+            }
+        });
     }
 
     fn search_lyrics_from_ui(&self) {
@@ -3004,6 +3033,14 @@ impl MainUi {
     }
 
     fn play_next_in_queue(&self, auto_ended: bool) {
+        if self.state.lock().unwrap().is_short {
+            if auto_ended {
+                self.on_short_ended();
+            } else {
+                self.scroll_shorts(true);
+            }
+            return;
+        }
         let next = {
             let mut st = self.state.lock().unwrap();
             if st.radio_mode && st.queue.is_empty() && st.related_loading && auto_ended {
@@ -3323,6 +3360,8 @@ impl MainUi {
                 UiEvent::AccountActionDone { track, action, result } => {
                     self.on_account_action(track, action, result);
                 }
+                UiEvent::AccountPlayAll(result) => self.on_account_play_all(result),
+                UiEvent::ShortReady { generation, result } => self.on_short_ready(generation, result),
                 UiEvent::AccountSaveTargets { track, result } => self.on_account_save_targets(track, result),
                 UiEvent::SuggestionsDone(list) => {
                     let count = list.len();
@@ -3641,6 +3680,10 @@ impl MainUi {
                                 self.set_status(&t("Stream refreshed seamlessly."));
                             } else {
                                 self.set_status(&tf("Playing: {}", &[&track.title]));
+                                // NVDA already reads a Short when the panel scrolls to it.
+                                if self.state.lock().unwrap().is_short {
+                                    continue;
+                                }
                                 nvda::speak(&tf("Now playing {}", &[&track.title]));
                                 self.update_history_entry(&track);
                                 self.sync_watch_history(&track);
@@ -3985,7 +4028,7 @@ impl MainUi {
                 let total = if is_live { t("Live") } else { format_time_ms(len) };
                 set_text(self.pl_time, &format!("{} / {}", format_time_ms(display_pos), total));
 
-                if st.settings.remember_playback_position && pos > 5000 && !is_live {
+                if st.settings.remember_playback_position && pos > 5000 && !is_live && !st.is_short {
                     if let Some(url) = st.current_track.as_ref().map(|t| t.url.clone()) {
                         st.settings.playback_positions.insert(url, pos);
                     }
@@ -4081,7 +4124,11 @@ impl MainUi {
                     .map_or(0, |track| track.duration.saturating_mul(1000) as i64);
                 let duration = st.last_known_len_ms.max(track_duration);
                 let interrupted = pstate != PlayerState::Ended
-                    || ended_before_track_finished(st.last_known_pos_ms, duration);
+                    || if st.is_short {
+                        shorts_tab::was_cut_off(st.last_known_pos_ms, st.current_track.as_ref())
+                    } else {
+                        ended_before_track_finished(st.last_known_pos_ms, duration)
+                    };
                 if interrupted {
                     if st.streamguard_last_retry.is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(3))
                         && !self.url_refresh_in_flight.get()
@@ -4313,9 +4360,11 @@ impl MainUi {
 
         match cmd {
             CMD_EXIT => unsafe { let _ = DestroyWindow(self.hwnd); },
-            CMD_YT_LIKE | CMD_YT_DISLIKE | CMD_YT_WATCH_LATER | CMD_YT_SAVE_TO | CMD_YT_SUBSCRIBE | CMD_YT_OPEN => {
+            CMD_YT_LIKE | CMD_YT_DISLIKE | CMD_YT_WATCH_LATER | CMD_YT_SAVE_TO | CMD_YT_SUBSCRIBE => {
                 self.run_account_command(cmd);
             }
+            CMD_YT_OPEN => self.open_tab("account", "The My YouTube tab is hidden. You can show it with Manage Tabs in Settings."),
+            CMD_SHORTS_OPEN => self.open_tab("shorts", "The Shorts tab is hidden. You can show it with Manage Tabs in Settings."),
             CMD_COMMAND_PALETTE => {
                 let commands = vec![
                     (CMD_PLAY_PAUSE, t("Playback: Play / Pause (Ctrl+P)")),
@@ -4338,6 +4387,7 @@ impl MainUi {
                     (CMD_OPEN_BOOKMARKS, t("Playback: Open Bookmarks List")),
                     (CMD_VIDEO_WINDOW, t("Playback: Open Video Player Window")),
                     (CMD_YT_OPEN, t("YouTube: Open My YouTube")),
+                    (CMD_SHORTS_OPEN, t("YouTube: Open Shorts (Ctrl+J)")),
                     (CMD_YT_LIKE, t("YouTube: Like Current Video (Ctrl+L)")),
                     (CMD_YT_DISLIKE, t("YouTube: Dislike Current Video")),
                     (CMD_YT_WATCH_LATER, t("YouTube: Save Current Video to Watch Later (Ctrl+Shift+W)")),
@@ -4496,6 +4546,7 @@ impl MainUi {
                 nvda::speak(&tf("Volume {}%", &[&v]));
             }
             CMD_NEXT_TRACK => self.play_next_in_queue(false),
+            CMD_PREV_TRACK if self.state.lock().unwrap().is_short => self.scroll_shorts(false),
             CMD_PREV_TRACK => {
                 let current_url = {
                     let st = self.state.lock().unwrap();
@@ -5030,6 +5081,13 @@ impl MainUi {
                     t("Ctrl+L: Like Current Video on YouTube"),
                     t("Ctrl+Shift+W: Save Current Video to Watch Later"),
                     t("Ctrl+1 .. Ctrl+9, Ctrl+0: Switch Tabs"),
+                    t("Ctrl+J: Shorts"),
+                    String::new(),
+                    t("Scrolling Panel in the Shorts Tab:"),
+                    t("Up / Down: Previous / Next Short"),
+                    t("Space: Play / Pause"),
+                    t("Left / Right: Rewind / Fast Forward"),
+                    t("T / I / 0 to 9: Time, Track Information, Jump to a Position"),
                 ]
                 .join("\n");
                 show_text_viewer(self.hwnd, self.font, &t("Keyboard Shortcuts"), &shortcuts);
@@ -5055,6 +5113,7 @@ impl MainUi {
     fn handle_control_click(&self, id: isize, code: u32) {
         match id {
             IDC_ACC_SECTION..=IDC_ACC_SYNC => self.handle_account_control(id, code),
+            IDC_SH_LIST..=IDC_SH_REFRESH => self.handle_shorts_control(id, code),
             IDC_YT_QUERY if code == EN_CHANGE_CODE => self.trigger_suggestions_debounce(),
             IDC_YT_SEARCH_BTN => self.start_search(false),
             IDC_YT_MORE_BTN => self.start_search(true),
@@ -5874,6 +5933,8 @@ impl MainUi {
             hist_orig.and_then(|orig| st.settings.play_history.get(orig).cloned())
         } else if src == self.acc.list {
             self.account_track(idx)
+        } else if src == self.shorts.list {
+            self.short_track(idx)
         } else if src == self.fav_list {
             if let Some(ref pl_name) = st.active_playlist_name {
                 st.playlists.tracks(pl_name).into_iter().nth(idx)
@@ -5893,7 +5954,8 @@ impl MainUi {
                 || hwnd == self.radar_list
                 || hwnd == self.hist_list
                 || hwnd == self.fav_list
-                || hwnd == self.acc.list)
+                || hwnd == self.acc.list
+                || hwnd == self.shorts.list)
     }
 
     fn handle_context_menu(&self, src: HWND, x: i32, y: i32) -> bool {
@@ -5920,10 +5982,6 @@ impl MainUi {
             let Some(idx) = listbox_get_sel(src) else {
                 return true;
             };
-            let Some(track) = self.resolve_track_for_listbox(src, idx) else {
-                return true;
-            };
-
             let (mx, my) = if is_keyboard {
                 let mut item_rc = RECT::default();
                 let res = SendMessageW(
@@ -5944,9 +6002,17 @@ impl MainUi {
                 (x, y)
             };
 
+            let track = self.resolve_track_for_listbox(src, idx);
+            if track.is_none() && src != self.acc.list {
+                return true;
+            }
             if let Ok(st) = self.state.lock() {
                 sound_fx::play(&st.settings, "popup_open");
             }
+            let Some(track) = track else {
+                self.show_account_entry_menu(idx, mx, my);
+                return true;
+            };
 
             let Ok(menu) = CreatePopupMenu() else {
                 return true;
@@ -6152,7 +6218,8 @@ impl MainUi {
                         let mut st = self.state.lock().unwrap();
                         st.radio_mode = true;
                         sound_fx::play(&st.settings, "radio_start");
-                        let same_track = st.current_track.as_ref().is_some_and(|current| {
+                        // A Short repeats itself, so radio mode has to open it like any other video.
+                        let same_track = !st.is_short && st.current_track.as_ref().is_some_and(|current| {
                             current.url == track.url || get_youtube_video_id(&track.url)
                                 .is_some_and(|id| get_youtube_video_id(&current.url).as_ref() == Some(&id))
                         });
@@ -6176,20 +6243,7 @@ impl MainUi {
                         self.play_next_in_queue(true);
                     }
                 }
-                9 => {
-                    let (limit, cookies) = {
-                        let st = self.state.lock().unwrap();
-                        (st.settings.comment_fetch_limit, st.settings.effective_cookies_path())
-                    };
-                    self.set_status(&t("Loading video comments..."));
-                    let url = track.url;
-                    let tx = self.tx.clone();
-                    let hwnd_raw = self.hwnd.0 as isize;
-                    std::thread::spawn(move || {
-                        let res = ytdlp::fetch_comments(&url, limit, cookies.as_deref());
-                        Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::CommentsDone(res));
-                    });
-                }
+                9 => self.load_comments(track.url),
                 10 => {
                     if !track.url.is_empty() {
                         open_url_in_browser(&track.url);
@@ -6237,6 +6291,20 @@ impl MainUi {
             }
             true
         }
+    }
+
+    fn load_comments(&self, url: String) {
+        let (limit, cookies) = {
+            let st = self.state.lock().unwrap();
+            (st.settings.comment_fetch_limit, st.settings.effective_cookies_path())
+        };
+        self.set_status(&t("Loading video comments..."));
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let res = ytdlp::fetch_comments(&url, limit, cookies.as_deref());
+            Self::post_event_from_bg(hwnd_raw, &tx, UiEvent::CommentsDone(res));
+        });
     }
 
     fn play_selected_yt(&self) {
@@ -6481,6 +6549,12 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     ui.fetch_suggestions_now();
                 } else if wparam.0 == TIMER_ACCOUNT_ID {
                     ui.apply_account_section();
+                } else if wparam.0 == TIMER_ACCOUNT_PRELOAD_ID {
+                    ui.preload_account_selection();
+                } else if wparam.0 == TIMER_SHORTS_ID {
+                    ui.on_shorts_tick();
+                } else if wparam.0 == TIMER_SHORTS_START_ID {
+                    ui.start_selected_short();
                 }
             }
             return LRESULT(0);
@@ -6722,6 +6796,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let _ = KillTimer(hwnd, TIMER_CLIPBOARD_ID);
             let _ = KillTimer(hwnd, TIMER_SUGGESTIONS_ID);
             let _ = KillTimer(hwnd, TIMER_ACCOUNT_ID);
+            let _ = KillTimer(hwnd, TIMER_ACCOUNT_PRELOAD_ID);
+            let _ = KillTimer(hwnd, TIMER_SHORTS_ID);
+            let _ = KillTimer(hwnd, TIMER_SHORTS_START_ID);
             unregister_global_hotkeys(hwnd);
             remove_tray(hwnd);
             let taken = APP.with(|c| c.borrow_mut().take());

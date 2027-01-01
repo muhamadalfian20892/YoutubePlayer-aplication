@@ -428,6 +428,8 @@ fn build_media_options(source: &str, is_video_mode: bool) -> Vec<CString> {
     let caching = match (is_video_mode, proxied) {
         (true, true) => ":network-caching=1000",
         (true, false) => ":network-caching=2000",
+        // Nothing has to arrive from the network anymore, and every wait is heard between Shorts.
+        (false, true) if stream_proxy::is_preloaded(source) => ":network-caching=200",
         (false, true) => ":network-caching=400",
         (false, false) => ":network-caching=800",
     };
