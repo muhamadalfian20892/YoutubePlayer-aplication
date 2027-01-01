@@ -2,6 +2,10 @@
 
 This guide covers how Tunevia 2.0.0 release packages are built, how upgrades from Tunevia 1.7.5 work, and how to publish the release artifacts to GitHub Releases.
 
+## The easy way
+
+Update the version in `Cargo.toml`, the changelogs, and the user guides, and merge everything into `main`. Then open **Actions → Prepare a release** on GitHub and choose **Run workflow**. It builds the packages, tests installing and upgrading, and leaves a draft release. Read the draft, then publish it. The rest of this guide explains what happens in there and how to do it by hand.
+
 ## Release artifacts
 
 For updates from Tunevia 2.0.1 or later, pass the verified ZIP of a previous

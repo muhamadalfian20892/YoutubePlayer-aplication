@@ -1,0 +1,126 @@
+# Builds, packages, and checks the version in Cargo.toml, then leaves it as a draft release.
+# Start it by hand on main. Nobody sees the draft until you publish it.
+name: Prepare a release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test and build
+        run: |
+          cargo test --release
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+          cargo build --release
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          ./licenses/collect.ps1
+
+      - name: Get the runtime files and earlier versions from the published releases
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+          $tags = @(gh release list --repo $env:GITHUB_REPOSITORY --exclude-drafts --exclude-pre-releases --limit 30 --json tagName --jq '.[].tagName')
+          if ($tags -contains "v$version") { throw "v$version is already published" }
+          # 2.0.1 was the first version that can use partial updates.
+          $bases = @($tags | ForEach-Object { $_.TrimStart('v') } | Where-Object { [version]$_ -ge [version]'2.0.1' -and [version]$_ -lt [version]$version } | Sort-Object { [version]$_ } | Select-Object -Last 4)
+          $folder = Join-Path $env:RUNNER_TEMP 'base'
+          foreach ($base in $bases) {
+              $zip = "Tunevia-v$base-Windows.zip"
+              gh release download "v$base" --repo $env:GITHUB_REPOSITORY --dir $folder --pattern "$zip*"
+              if ($LASTEXITCODE) { throw "Could not download $zip" }
+              $expected = ((Get-Content "$folder/$zip.sha256" -Raw) -split '\s+')[0]
+              if ((Get-FileHash "$folder/$zip").Hash -ne $expected) { throw "$zip does not match its checksum" }
+          }
+          Expand-Archive -LiteralPath "$folder/Tunevia-v$($bases[-1])-Windows.zip" -DestinationPath $folder
+          Copy-Item "$folder/Tunevia/libs/*" -Destination libs -Recurse -Force
+          "VERSION=$version", "BASES=$($bases -join ',')" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path 'C:/Program Files (x86)/Inno Setup 6/ISCC.exe') -and !(Get-Command iscc -ErrorAction SilentlyContinue)) {
+              choco install innosetup --no-progress -y
+              if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
+          }
+          $zips = $env:BASES -split ',' | ForEach-Object { Join-Path $env:RUNNER_TEMP "base/Tunevia-v$_-Windows.zip" }
+          & ./build_release.ps1 -ExePath ./target/release/Tunevia.exe -BaseZip $zips
+
+      - name: Check the packages, installation, and upgrades
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:VERSION
+          $bases = $env:BASES -split ','
+          $files = @(Get-ChildItem dist -File | Where-Object { $_.Name -match "^(Tunevia|Update)-v$([regex]::Escape($version))-" -and $_.Extension -ne '.sha256' })
+          if ($files.Count -ne 2 + $bases.Count) { throw "Unexpected number of packages: $($files.Name -join ', ')" }
+          foreach ($file in $files) {
+              $expected = "{0}  {1}" -f (Get-FileHash $file.FullName).Hash.ToLowerInvariant(), $file.Name
+              if ([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes("$($file.FullName).sha256")).TrimEnd() -cne $expected) { throw "Checksum mismatch for $file" }
+          }
+
+          $sandbox = Join-Path $env:RUNNER_TEMP 'release-check'
+          $full = Join-Path $sandbox 'full'
+          Expand-Archive "dist/Tunevia-v$version-Windows.zip" $full
+          $full = (Resolve-Path "$full/Tunevia").Path
+          function Get-Tree($root) {
+              Get-ChildItem $root -Recurse -File | ForEach-Object { "$($_.FullName.Substring($root.Length)) $((Get-FileHash $_.FullName).Hash)" } | Sort-Object
+          }
+          $wanted = Get-Tree $full
+          $private = Get-ChildItem $full -Recurse -File | Where-Object { $_.Name -match 'cookies|settings\.json|playlists\.json|portable|\.bak$|\.log$|\.dat$' }
+          if ($private) { throw "Private files in the package: $($private.FullName -join ', ')" }
+          foreach ($needed in 'LICENSE.txt', 'licenses/README.txt', 'licenses/components.txt') {
+              if (!(Test-Path "$full/$needed")) { throw "$needed is missing" }
+          }
+
+          $installed = Join-Path $sandbox 'install'
+          $setup = Start-Process (Resolve-Path "dist/Tunevia-v$version-Setup.exe") -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$installed`"" -PassThru -Wait -WindowStyle Hidden
+          if ($setup.ExitCode) { throw "Setup failed with code $($setup.ExitCode)" }
+          if (Compare-Object $wanted @(Get-Tree $installed | Where-Object { $_ -notmatch '^\\unins' })) { throw 'The installed files differ from the ZIP' }
+          $uninstall = Start-Process (Join-Path $installed unins000.exe) -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait -WindowStyle Hidden
+          if ($uninstall.ExitCode -or (Test-Path "$installed/Tunevia.exe")) { throw 'Uninstalling failed' }
+
+          $upgrades = @($bases | ForEach-Object { , @($_, "Update-v$version-From-v$_-Patch.zip") }) + , @($bases[-1], "Tunevia-v$version-Windows.zip")
+          foreach ($upgrade in $upgrades) {
+              $root = Join-Path $sandbox ([guid]::NewGuid())
+              Expand-Archive (Join-Path $env:RUNNER_TEMP "base/Tunevia-v$($upgrade[0])-Windows.zip") "$root/app"
+              Expand-Archive "dist/$($upgrade[1])" "$root/incoming"
+              $app = (Resolve-Path "$root/app/Tunevia").Path
+              Set-Content "$app/portable.dat" 'fixture'
+              Set-Content "$app/youtube_player_settings.json" '{"volume":19}'
+              robocopy "$root\incoming\Tunevia" $app /E /IS /IT /XF portable.dat portable.txt youtube_player_settings.json playlists.json cookies.txt www.youtube.com_cookies.txt /XD data /NFL /NDL /NJH /NJS /NP
+              if ($LASTEXITCODE -ge 8) { throw "Copying failed for $upgrade" }
+              if ((Get-Content "$app/portable.dat" -Raw).Trim() -ne 'fixture' -or (Get-Content "$app/youtube_player_settings.json" -Raw | ConvertFrom-Json).volume -ne 19) { throw "$upgrade changed the user's files" }
+              Remove-Item "$app/portable.dat", "$app/youtube_player_settings.json"
+              if (Compare-Object $wanted (Get-Tree $app)) { throw "$upgrade does not match the full package" }
+              Write-Host "Upgrade OK: $upgrade"
+              Remove-Item $root -Recurse -Force
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Create the draft release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:VERSION
+          $section = [regex]::Match((Get-Content docs/changelog_en.txt -Raw), "(?ms)^new in $([regex]::Escape($version)) \(.*?(?=^new in |\z)")
+          if (!$section.Success) { throw "docs/changelog_en.txt has no section for $version" }
+          $notes = Join-Path $env:RUNNER_TEMP 'notes.txt'
+          [IO.File]::WriteAllText($notes, $section.Value.TrimEnd() + "`n")
+          $assets = @(Get-ChildItem dist -File | Where-Object { $_.Name -match "^(Tunevia|Update)-v$([regex]::Escape($version))-" } | ForEach-Object FullName)
+          gh release create "v$version" @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --draft --title "Tunevia v$version" --notes-file $notes
+          if ($LASTEXITCODE) { throw 'Could not create the draft' }
