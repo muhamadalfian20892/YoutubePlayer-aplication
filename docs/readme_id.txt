@@ -31,7 +31,7 @@ Terakhir, kalau kalian pengen Tunevia jadi sepenuhnya portabel (misalnya disimpa
 
 TAMPILAN UTAMA
 --------------
-Waktu buka Tunevia, kalian bakal ketemu tampilan Windows klasik yang rapi dengan 11 tab di bagian atas. Kalian bisa klik tab pakai mouse, atau tahan Control lalu tekan angka 1 sampai 9 (`Ctrl + 1` sampai `Ctrl + 9`) buat lompat langsung antar tab. Control dan 0 (`Ctrl + 0`) membuka tab kesepuluh, dan `Ctrl + J` membuka Shorts.
+Waktu buka Tunevia, kalian bakal ketemu tampilan Windows klasik yang rapi dengan 10 tab di bagian atas. Kalian bisa klik tab pakai mouse, atau tahan Control lalu tekan angka 1 sampai 9 (`Ctrl + 1` sampai `Ctrl + 9`) buat lompat langsung antar tab. Control dan 0 (`Ctrl + 0`) membuka tab kesepuluh, dan `Ctrl + J` membuka Shorts di tab yang sama.
 
 Pas pertama kali jalanin Tunevia, ada dialog Onboarding supaya kalian bisa milih preset awal (seperti Recommended Settings, Music Player, Music + Discovery, atau Power User) sekaligus milih apakah efek suara UI mau dinyalain atau dimatiin. Semua pilihan ini tetap bisa diubah kapan aja di tab Pengaturan.
 
@@ -141,7 +141,7 @@ TAB 10: YOUTUBE SAYA (Ctrl + 0)
 -------------------------------
 Masuk pakai akun Google supaya kalian bisa pakai YouTube seperti biasanya. Tekan Masuk dengan Google, lalu browser yang biasa kalian pakai terbuka. Pilih akun, izinkan aksesnya, lalu kembali ke Tunevia. Google mungkin menyebutnya YouTube di TV, karena ini cara masuk yang dipakai YouTube di TV. Kalau Google meminta kode, kodenya ada di tab YouTube Saya. Kalau halamannya tidak sengaja tertutup, tekan Masuk dengan Google lagi. Tunevia tidak pernah melihat password kalian, dan data login disimpan terenkripsi khusus untuk akun Windows kalian. Kalian juga bisa tekan Impor cookies.txt dan memilih file yang diekspor dari browser.
 
-- Tampilkan: Pilih Beranda, Subscription, Tonton Nanti, Video yang Disukai, Histori Tontonan, Playlist Kamu, atau Channel yang Di-subscribe.
+- Tampilkan: Pilih Beranda, Shorts, Subscription, Tonton Nanti, Video yang Disukai, Histori Tontonan, Playlist Kamu, atau Channel yang Di-subscribe.
 - Enter memutar video, atau membuka playlist dan channel. Backspace atau tombol Kembali membawa kalian ke daftar sebelumnya.
 - Putar Semua memutar video pertama dan memasukkan sisanya ke antrean. Muat Lebih Banyak menambahkan halaman berikutnya, tapi halaman itu juga dimuat sendiri sebelum kalian sampai di ujung daftar.
 - Menu konteks playlist dan channel berisi Buka, Putar Semua, Salin Tautan, dan Buka di Browser.
@@ -153,9 +153,9 @@ Masuk pakai akun Google supaya kalian bisa pakai YouTube seperti biasanya. Tekan
 Google bisa mengakhiri sesi login kapan saja. Kalau itu terjadi, Tunevia akan meminta kalian masuk lagi.
 
 
-TAB 11: SHORTS (Ctrl + J)
--------------------------
-Shorts YouTube yang tidak ada habisnya. Kalau kalian sudah masuk, Tunevia meminta Shorts untuk akun kalian ke YouTube. Fokus langsung ada di panel gulir, dan Short pertama mulai sendiri kecuali ada yang lain sedang diputar.
+SHORTS DI YOUTUBE SAYA (Ctrl + J)
+---------------------------------
+Shorts YouTube yang tidak ada habisnya. Pilih Shorts di kotak Tampilkan di tab YouTube Saya, atau tekan Ctrl + J dari mana saja di Tunevia. Kalian tidak harus masuk akun buat ini. Kalau kalian sudah masuk, Tunevia meminta Shorts untuk akun kalian ke YouTube. Ctrl + J menaruh fokus di panel gulir, dan Short pertama mulai sendiri kecuali ada yang lain sedang diputar.
 
 - Bawah pindah ke Short berikutnya, dan Atas kembali ke yang sebelumnya.
 - Spasi atau Enter buat jeda dan lanjut. Kalau ada yang lain sedang diputar, tombol ini memulai Short yang dipilih.

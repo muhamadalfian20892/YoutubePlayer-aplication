@@ -85,9 +85,9 @@ use crate::core::utils::{
 use crate::network::{innertube, lyrics, sponsorblock, stream_proxy, ytdlp};
 
 mod account_tab;
-mod shorts_tab;
+mod shorts_panel;
 use account_tab::AccountTab;
-use shorts_tab::ShortsTab;
+use shorts_panel::ShortsPanel;
 
 const TIMER_TICK_ID: usize = 1;
 const TIMER_CLIPBOARD_ID: usize = 2;
@@ -411,8 +411,8 @@ struct MainUi {
     // My YouTube tab
     acc: AccountTab,
 
-    // Shorts tab
-    shorts: ShortsTab,
+    // Shorts on the My YouTube tab
+    shorts: ShortsPanel,
 
     // Runtime guards & trackers (UI thread only)
     /// The control that had the focus when the window became inactive.
@@ -1210,8 +1210,6 @@ fn build_ui(
     for (idx, key) in tab_keys.iter().enumerate() {
         let hint = if idx < MAX_TAB_SHORTCUTS {
             format!(" (Ctrl+{})", (idx + 1) % 10)
-        } else if key == "shorts" {
-            " (Ctrl+J)".to_string()
         } else {
             String::new()
         };
@@ -1274,7 +1272,7 @@ fn build_ui(
     let mut fav_pl_combo = HWND::default();
     let mut fav_list = HWND::default();
     let mut acc = AccountTab::hidden();
-    let mut shorts = ShortsTab::hidden();
+    let mut shorts = ShortsPanel::hidden();
     let mut lyr_title = HWND::default();
     let mut lyr_artist = HWND::default();
     let mut lyr_no_artist = HWND::default();
@@ -1445,8 +1443,7 @@ fn build_ui(
                 create_control("BUTTON", &t("Import M3U/PLS"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 489, 492, 125, 30, p, IDC_FAV_IMPORT_M3U, font);
                 create_control("BUTTON", &t("Export M3U/PLS"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 620, 492, 125, 30, p, IDC_FAV_EXPORT_M3U, font);
             }
-            "account" => acc = AccountTab::build(p, font, settings.sync_watch_history),
-            "shorts" => shorts = ShortsTab::build(p, font, settings.shorts_auto_scroll),
+            "account" => (acc, shorts) = AccountTab::build(p, font, &settings),
             "lyrics" => {
                 create_control("STATIC", &t("Song Title:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 12, 85, 22, p, 0, font);
                 lyr_title = create_control("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), WINDOW_EX_STYLE(0), 96, 8, 290, 26, p, IDC_LYR_TITLE, font);
@@ -1912,7 +1909,7 @@ impl MainUi {
         match self.active_tab_key() {
             Some("audio_player") => {}
             // The scrolling panel handles its other keys itself.
-            Some("shorts") if unsafe { GetFocus() } == self.shorts.list
+            Some("account") if unsafe { GetFocus() } == self.shorts.list
                 && u8::try_from(vk).is_ok_and(|key| matches!(key, b'T' | b'I' | b'0'..=b'9')) => {}
             _ => return false,
         }
@@ -2020,8 +2017,7 @@ impl MainUi {
             "audio_player" => self.pl_play_pause,
             "history" => self.hist_list,
             "favorites" => self.fav_list,
-            "account" => self.acc.first_control(),
-            "shorts" => self.shorts.list,
+            "account" => self.first_account_control(),
             "lyrics" => self.lyr_title,
             "settings" => self.set_sidebar,
             "help" => self.help_text,
@@ -2057,8 +2053,6 @@ impl MainUi {
                 self.sync_settings_to_ui();
             } else if key == "account" {
                 self.open_account_tab();
-            } else if key == "shorts" {
-                self.open_shorts_tab();
             } else if key == "discovery" && !self.discovery_loaded.get() {
                 self.discovery_loaded.set(true);
                 self.load_discovery_combined();
@@ -4125,7 +4119,7 @@ impl MainUi {
                 let duration = st.last_known_len_ms.max(track_duration);
                 let interrupted = pstate != PlayerState::Ended
                     || if st.is_short {
-                        shorts_tab::was_cut_off(st.last_known_pos_ms, st.current_track.as_ref())
+                        shorts_panel::was_cut_off(st.last_known_pos_ms, st.current_track.as_ref())
                     } else {
                         ended_before_track_finished(st.last_known_pos_ms, duration)
                     };
@@ -4364,7 +4358,7 @@ impl MainUi {
                 self.run_account_command(cmd);
             }
             CMD_YT_OPEN => self.open_tab("account", "The My YouTube tab is hidden. You can show it with Manage Tabs in Settings."),
-            CMD_SHORTS_OPEN => self.open_tab("shorts", "The Shorts tab is hidden. You can show it with Manage Tabs in Settings."),
+            CMD_SHORTS_OPEN => self.open_shorts_section(),
             CMD_COMMAND_PALETTE => {
                 let commands = vec![
                     (CMD_PLAY_PAUSE, t("Playback: Play / Pause (Ctrl+P)")),
@@ -5083,7 +5077,7 @@ impl MainUi {
                     t("Ctrl+1 .. Ctrl+9, Ctrl+0: Switch Tabs"),
                     t("Ctrl+J: Shorts"),
                     String::new(),
-                    t("Scrolling Panel in the Shorts Tab:"),
+                    t("Scrolling Panel for Shorts:"),
                     t("Up / Down: Previous / Next Short"),
                     t("Space: Play / Pause"),
                     t("Left / Right: Rewind / Fast Forward"),

@@ -31,7 +31,7 @@ Finally, if you want to keep Tunevia completely portable on a USB drive or insid
 
 THE MAIN INTERFACE
 ------------------
-When you open Tunevia, you see a classic, clean Windows interface with 11 tabs across the top. You can click any tab with the mouse, or hold Control and press 1 through 9 (`Ctrl + 1` to `Ctrl + 9`) to jump straight to that tab. Control and 0 (`Ctrl + 0`) opens the tenth, and `Ctrl + J` opens Shorts.
+When you open Tunevia, you see a classic, clean Windows interface with 10 tabs across the top. You can click any tab with the mouse, or hold Control and press 1 through 9 (`Ctrl + 1` to `Ctrl + 9`) to jump straight to that tab. Control and 0 (`Ctrl + 0`) opens the tenth, and `Ctrl + J` opens Shorts in the same tab.
 
 On your very first launch, Tunevia opens an Onboarding dialog so you can pick a preset (such as Recommended Settings, Music Player, Music + Discovery, or Power User) and choose whether you want UI sound effects turned on. You can change any of those choices later in Settings.
 
@@ -141,7 +141,7 @@ TAB 10: MY YOUTUBE (Ctrl + 0)
 -----------------------------
 Sign in with your Google account to use YouTube the way you're used to. Press Sign in with Google and your usual browser opens. Choose your account, allow access, and go back to Tunevia. Google may call it YouTube on TV, because this is the sign-in YouTube uses on TVs. If Google asks for a code, it's shown on the My YouTube tab. If you closed the page by accident, press Sign in with Google again. Tunevia never sees your password, and the sign-in is stored encrypted for your Windows user only. You can also press Import cookies.txt and pick a file you exported from your browser.
 
-- Show: Choose Home, Subscriptions, Watch Later, Liked Videos, Watch History, Your Playlists, or Subscribed Channels.
+- Show: Choose Home, Shorts, Subscriptions, Watch Later, Liked Videos, Watch History, Your Playlists, or Subscribed Channels.
 - Enter plays a video, or opens a playlist or channel. Backspace or the Back button takes you back to the previous list.
 - Play All plays the first video and adds the rest to the Up-Next Queue. Load More adds the next page, but it also loads by itself before you reach the end of the list.
 - The context menu of a playlist or channel has Open, Play All, Copy Link, and Open in Browser.
@@ -153,9 +153,9 @@ Sign in with your Google account to use YouTube the way you're used to. Press Si
 Google can end a sign-in at any time. If that happens, Tunevia tells you to sign in again.
 
 
-TAB 11: SHORTS (Ctrl + J)
--------------------------
-An endless feed of YouTube Shorts. If you're signed in, Tunevia asks YouTube for the Shorts of your account. The focus lands in the scrolling panel, and the first Short starts by itself unless something else is playing.
+SHORTS IN MY YOUTUBE (Ctrl + J)
+-------------------------------
+An endless feed of YouTube Shorts. Choose Shorts under Show on the My YouTube tab, or press Ctrl + J from anywhere in Tunevia. You don't have to sign in for this. If you're signed in, Tunevia asks YouTube for the Shorts of your account. Ctrl + J puts the focus in the scrolling panel, and the first Short starts by itself unless something else is playing.
 
 - Down goes to the next Short, and Up goes back to the one before.
 - Space or Enter pauses and continues. If something else is playing, it starts the selected Short.

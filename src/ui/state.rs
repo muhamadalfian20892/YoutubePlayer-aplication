@@ -169,7 +169,7 @@ pub struct AppState {
     pub audio_devices: Vec<AudioDeviceInfo>,
 
     pub current_track: Option<TrackItem>,
-    /// The current track was started by the Shorts tab, which decides what happens at its end.
+    /// The current track was started from the Shorts panel, which decides what happens at its end.
     pub is_short: bool,
     pub current_stream_url: Option<String>,
     pub active_stream_raw_url: Option<String>,

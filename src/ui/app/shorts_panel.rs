@@ -1,4 +1,4 @@
-//! The Shorts tab: a panel that scrolls through an endless feed of Shorts.
+//! Shorts on the My YouTube tab: a panel that scrolls through an endless feed.
 
 use super::*;
 use crate::network::account::Rating;
@@ -12,9 +12,13 @@ const WATCHED_AFTER_MS: i64 = 3_000;
 /// A Short that stops this long before its end was interrupted.
 const CUT_OFF_MS: i64 = 2_000;
 
-pub(super) struct ShortsTab {
+pub(super) struct ShortsPanel {
     pub(super) list: HWND,
     auto_check: HWND,
+    /// Everything that is only visible while Shorts are selected on the tab.
+    controls: Vec<HWND>,
+    /// Shorts are selected on the tab, instead of a section of the account.
+    pub(super) open: Cell<bool>,
 
     items: RefCell<Vec<Short>>,
     loader: RefCell<Option<Loader>>,
@@ -29,13 +33,15 @@ pub(super) struct ShortsTab {
     last_scroll: Cell<Option<Instant>>,
 }
 
-impl ShortsTab {
-    /// An empty tab, used when the feature is turned off.
+impl ShortsPanel {
+    /// An empty panel, used when the My YouTube tab is turned off.
     pub(super) fn hidden() -> Self {
         let none = HWND::default();
         Self {
             list: none,
             auto_check: none,
+            controls: Vec::new(),
+            open: Cell::new(false),
             items: RefCell::new(Vec::new()),
             loader: RefCell::new(None),
             generation: Cell::new(0),
@@ -47,23 +53,33 @@ impl ShortsTab {
         }
     }
 
+    /// The panel is created hidden, because the tab opens with a section of the account.
     pub(super) fn build(p: HWND, font: HFONT, auto_scroll: bool) -> Self {
         let button = |text: &str, x: i32, w: i32, id: isize| {
-            create_control("BUTTON", &t(text), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), x, 492, w, 30, p, id, font)
+            create_control("BUTTON", &t(text), WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), x, 456, w, 30, p, id, font)
         };
-        create_control("STATIC", &t("Up and Down scroll, Space pauses, Left and Right rewind and fast forward."), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 9, 822, 22, p, 0, font);
-        create_control("STATIC", &t("Scrolling panel:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 34, 300, 20, p, 0, font);
-        let list = create_control("LISTBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 56, 822, 426, p, IDC_SH_LIST, font);
+        let hint = create_control("STATIC", &t("Up and Down scroll, Space pauses, Left and Right rewind and fast forward."), WS_CHILD, WINDOW_EX_STYLE(0), 8, 38, 822, 22, p, 0, font);
+        let label = create_control("STATIC", &t("Scrolling panel:"), WS_CHILD, WINDOW_EX_STYLE(0), 8, 62, 300, 20, p, 0, font);
+        let list = create_control("LISTBOX", "", WS_CHILD | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32), WINDOW_EX_STYLE(0), 8, 84, 822, 364, p, IDC_SH_LIST, font);
         subclass_track_listbox(list);
         unsafe {
             let _ = SetWindowSubclass(list, Some(panel_keys_proc), 2, 0);
         }
-        let auto_check = create_control("BUTTON", &t("Continuous scrolling"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 495, 230, 24, p, IDC_SH_AUTO, font);
+        let auto_check = create_control("BUTTON", &t("Continuous scrolling"), WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 459, 230, 24, p, IDC_SH_AUTO, font);
         checkbox_set(auto_check, auto_scroll);
-        button("Like (Ctrl+L)", 246, 130, IDC_SH_LIKE);
-        button("Comments", 384, 120, IDC_SH_COMMENTS);
-        button("New Shorts", 512, 130, IDC_SH_REFRESH);
-        Self { list, auto_check, ..Self::hidden() }
+        let like_btn = button("Like (Ctrl+L)", 246, 130, IDC_SH_LIKE);
+        let comments_btn = button("Comments", 384, 120, IDC_SH_COMMENTS);
+        let refresh_btn = button("New Shorts", 512, 130, IDC_SH_REFRESH);
+        let controls = vec![hint, label, list, auto_check, like_btn, comments_btn, refresh_btn];
+        Self { list, auto_check, controls, ..Self::hidden() }
+    }
+
+    pub(super) fn show_controls(&self, visible: bool) {
+        for &ctrl in &self.controls {
+            unsafe {
+                let _ = ShowWindow(ctrl, if visible { SW_SHOW } else { SW_HIDE });
+            }
+        }
     }
 }
 
@@ -105,8 +121,8 @@ fn neighbours(idx: usize, len: usize) -> Vec<usize> {
 }
 
 impl MainUi {
-    /// Called when the tab opens. The first time, this starts loading Shorts.
-    pub(super) fn open_shorts_tab(&self) {
+    /// The first time, this starts loading Shorts.
+    pub(super) fn open_shorts(&self) {
         if self.shorts.loader.borrow().is_none() {
             self.load_new_shorts();
         }

@@ -483,17 +483,18 @@ impl AppSettings {
         }
         self.window_size[0] = self.window_size[0].max(500);
         self.window_size[1] = self.window_size[1].max(420);
-        self.tab_order.retain(|t| t != "stats");
-        self.visible_tabs.retain(|t| t != "stats");
-        self.enabled_features.remove("stats");
-        // Show newer tabs once to people who saved their tabs before they existed. Hiding one
+        // Shorts had a tab of their own in test builds.
+        for removed in ["stats", "shorts"] {
+            self.tab_order.retain(|t| t != removed);
+            self.visible_tabs.retain(|t| t != removed);
+            self.enabled_features.remove(removed);
+        }
+        // Show the newer tab once to people who saved their tabs before it existed. Hiding it
         // keeps it in tab_order, so it does not come back.
-        for tab in ["account", "shorts"] {
-            if !self.tab_order.is_empty() && !self.tab_order.iter().any(|t| t == tab) {
-                self.tab_order.push(tab.to_string());
-                if !self.visible_tabs.is_empty() && !self.visible_tabs.iter().any(|t| t == tab) {
-                    self.visible_tabs.push(tab.to_string());
-                }
+        if !self.tab_order.is_empty() && !self.tab_order.iter().any(|t| t == "account") {
+            self.tab_order.push("account".to_string());
+            if !self.visible_tabs.is_empty() && !self.visible_tabs.iter().any(|t| t == "account") {
+                self.visible_tabs.push("account".to_string());
             }
         }
         self.extra.remove("night_mode_enabled");
@@ -834,14 +835,14 @@ mod tests {
     }
 
     #[test]
-    fn adds_new_tabs_once_and_respects_hiding_them() {
+    fn adds_the_account_tab_once_and_respects_hiding_it() {
         let tabs = |list: &[&str]| list.iter().map(|t| t.to_string()).collect::<Vec<_>>();
         let mut settings = AppSettings::default();
-        settings.tab_order = tabs(&["youtube", "audio_player", "settings", "help"]);
-        settings.visible_tabs = tabs(&["youtube", "audio_player"]);
+        settings.tab_order = tabs(&["youtube", "audio_player", "settings", "help", "shorts"]);
+        settings.visible_tabs = tabs(&["youtube", "audio_player", "shorts"]);
         settings.clamp_and_normalize();
-        assert_eq!(settings.tab_order, tabs(&["youtube", "audio_player", "settings", "help", "account", "shorts"]));
-        assert_eq!(settings.visible_tabs, tabs(&["youtube", "audio_player", "account", "shorts"]));
+        assert_eq!(settings.tab_order, tabs(&["youtube", "audio_player", "settings", "help", "account"]));
+        assert_eq!(settings.visible_tabs, tabs(&["youtube", "audio_player", "account"]));
 
         settings.visible_tabs = tabs(&["youtube", "audio_player"]);
         settings.clamp_and_normalize();

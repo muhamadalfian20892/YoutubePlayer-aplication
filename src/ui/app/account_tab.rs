@@ -1,6 +1,8 @@
-//! The My YouTube tab and every action that needs the signed-in account.
+//! The My YouTube tab and every action that needs the signed-in account. Shorts are part of the tab
+//! too, but work without an account, so `shorts_panel` handles them.
 
 use super::*;
+use crate::core::settings::AppSettings;
 use crate::network::account::{self, Entry, PageResult, Rating, Section, SignInStep, View};
 use crate::network::tv_account;
 use crate::ui::state::AccountAction;
@@ -12,6 +14,16 @@ const ERR_SIGN_IN_FIRST: &str = "Sign in to your YouTube account first. You can 
 const KEEP_SECTION_FOR: Duration = Duration::from_secs(10 * 60);
 /// The next page starts loading this many rows before the end of the list.
 const LOAD_AHEAD_ROWS: usize = 8;
+
+/// Where Shorts are in the list of sections, right after Home.
+const SHORTS_ROW: usize = 1;
+
+/// What the tab can show, in order. `None` stands for Shorts.
+fn choices() -> Vec<Option<Section>> {
+    let mut choices: Vec<_> = Section::ALL.into_iter().map(Some).collect();
+    choices.insert(SHORTS_ROW, None);
+    choices
+}
 
 struct BackPage {
     view: View,
@@ -79,14 +91,14 @@ impl AccountTab {
         }
     }
 
-    pub(super) fn build(p: HWND, font: HFONT, sync_watch_history: bool) -> Self {
+    pub(super) fn build(p: HWND, font: HFONT, settings: &AppSettings) -> (Self, ShortsPanel) {
         let button = |text: &str, x: i32, y: i32, w: i32, h: i32, id: isize| {
             create_control("BUTTON", &t(text), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), x, y, w, h, p, id, font)
         };
         create_control("STATIC", &t("Show:"), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 9, 70, 22, p, 0, font);
         let section = create_control("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), WINDOW_EX_STYLE(0), 82, 5, 200, 240, p, IDC_ACC_SECTION, font);
-        for item in Section::ALL {
-            combobox_add(section, &t(item.name()));
+        for choice in choices() {
+            combobox_add(section, &t(choice.map_or("Shorts", Section::name)));
         }
         combobox_set_sel(section, 0);
         let status = create_control("STATIC", "", WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 38, 822, 22, p, 0, font);
@@ -96,12 +108,14 @@ impl AccountTab {
         let back_btn = button("Back", 114, 456, 90, 30, IDC_ACC_BACK);
         let more_btn = button("Load More", 210, 456, 150, 30, IDC_ACC_MORE);
         let refresh_btn = button("Refresh", 366, 456, 100, 30, IDC_ACC_REFRESH);
+        // Only one of the two is visible, so the Tab key goes from the sections to the list in both.
+        let shorts = ShortsPanel::build(p, font, settings.shorts_auto_scroll);
         // What is rarely needed comes last, so the list is one Tab away from the sections.
         let sync_check = create_control("BUTTON", &t("Add what I play to my YouTube watch history"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 497, 440, 24, p, IDC_ACC_SYNC, font);
         let sign_in_btn = button("Sign in with Google", 454, 494, 184, 30, IDC_ACC_SIGN_IN);
         let cookies_btn = button("Import cookies.txt...", 644, 494, 180, 30, IDC_ACC_COOKIES);
-        checkbox_set(sync_check, sync_watch_history);
-        Self {
+        checkbox_set(sync_check, settings.sync_watch_history);
+        let tab = Self {
             section,
             refresh_btn,
             back_btn,
@@ -113,20 +127,14 @@ impl AccountTab {
             more_btn,
             sync_check,
             ..Self::hidden()
-        }
+        };
+        (tab, shorts)
     }
 
     fn signed_in(&self) -> bool {
         account::is_signed_in() && !self.expired.get()
     }
 
-    pub(super) fn first_control(&self) -> HWND {
-        if self.signed_in() {
-            self.list
-        } else {
-            self.sign_in_btn
-        }
-    }
 }
 
 fn view_name(view: &View) -> String {
@@ -199,6 +207,25 @@ fn append_new_entries(entries: &mut Vec<Entry>, page: Vec<Entry>) -> usize {
 }
 
 impl MainUi {
+    pub(super) fn first_account_control(&self) -> HWND {
+        if self.shorts.open.get() {
+            self.shorts.list
+        } else if self.acc.signed_in() {
+            self.acc.list
+        } else {
+            self.acc.sign_in_btn
+        }
+    }
+
+    /// Ctrl+J: opens the tab with Shorts selected.
+    pub(super) fn open_shorts_section(&self) {
+        if !self.acc.section.0.is_null() {
+            combobox_set_sel(self.acc.section, SHORTS_ROW);
+            self.apply_account_section();
+        }
+        self.handle_command(CMD_YT_OPEN);
+    }
+
     /// Sets the buttons and the list of the tab to match the account.
     pub(super) fn refresh_account_controls(&self) {
         let acc = &self.acc;
@@ -211,7 +238,6 @@ impl MainUi {
         let has_more = signed_in && acc.next_page.borrow().is_some();
         let has_videos = signed_in && acc.entries.borrow().iter().any(|e| matches!(e, Entry::Video(_)));
         for (ctrl, on) in [
-            (acc.section, signed_in),
             (acc.refresh_btn, signed_in),
             (acc.back_btn, can_go_back),
             (acc.play_all_btn, has_videos),
@@ -227,14 +253,28 @@ impl MainUi {
                 let _ = EnableWindow(ctrl, on);
             }
         }
-        unsafe {
-            let _ = ShowWindow(acc.cookies_btn, if signed_in { SW_HIDE } else { SW_SHOW });
+        let shorts_open = self.shorts.open.get();
+        for (ctrl, visible) in [
+            (acc.status, true),
+            (acc.list, true),
+            (acc.play_all_btn, true),
+            (acc.back_btn, true),
+            (acc.more_btn, true),
+            (acc.refresh_btn, true),
+            (acc.sync_check, true),
+            (acc.sign_in_btn, true),
+            (acc.cookies_btn, !signed_in),
+        ] {
+            unsafe {
+                let _ = ShowWindow(ctrl, if visible && !shorts_open { SW_SHOW } else { SW_HIDE });
+            }
         }
+        self.shorts.show_controls(shorts_open);
         if !signed_in {
             let text = t(if acc.expired.get() {
                 account::ERR_SIGNED_OUT
             } else {
-                "Sign in to see your recommendations, subscriptions, playlists, and watch history."
+                "Sign in to see your recommendations, subscriptions, playlists, and watch history. Shorts also work without signing in."
             });
             set_text(acc.status, &text);
             listbox_clear(acc.list);
@@ -245,7 +285,9 @@ impl MainUi {
     /// Called when the tab opens. The first time, this loads the home page.
     pub(super) fn open_account_tab(&self) {
         self.refresh_account_controls();
-        if self.acc.signed_in() && !self.acc.loaded.get() && !self.acc.loading.get() {
+        if self.shorts.open.get() {
+            self.open_shorts();
+        } else if self.acc.signed_in() && !self.acc.loaded.get() && !self.acc.loading.get() {
             self.load_account_page(false, false);
         }
     }
@@ -328,7 +370,7 @@ impl MainUi {
                 } else {
                     self.render_account_list(0);
                 }
-                if !acc.quiet.get() {
+                if !acc.quiet.get() && !self.shorts.open.get() {
                     nvda::speak(&if append {
                         tf("Loaded {} more", &[&added])
                     } else {
@@ -371,10 +413,21 @@ impl MainUi {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_ACCOUNT_ID);
         }
-        let Some(section) = combobox_get_sel(self.acc.section).and_then(|i| Section::ALL.get(i).copied()) else {
+        let Some(choice) = combobox_get_sel(self.acc.section).and_then(|i| choices().get(i).copied()) else {
+            return;
+        };
+        if self.shorts.open.replace(choice.is_none()) != choice.is_none() {
+            self.refresh_account_controls();
+        }
+        let Some(section) = choice else {
+            self.open_shorts();
             return;
         };
         let view = View::Section(section);
+        if !self.acc.signed_in() {
+            self.acc.view.replace(view);
+            return;
+        }
         if *self.acc.view.borrow() == view && self.acc.loaded.get() {
             return;
         }
@@ -678,6 +731,12 @@ impl MainUi {
                 self.set_status(&message);
                 nvda::speak(&message);
                 self.acc.view.replace(View::Section(Section::Home));
+                if self.shorts.open.get() {
+                    // Home loads when the user goes there.
+                    self.acc.loaded.set(false);
+                    self.refresh_account_controls();
+                    return;
+                }
                 combobox_set_sel(self.acc.section, 0);
                 self.start_new_account_view();
                 if self.active_tab_key() == Some("account") {
@@ -911,6 +970,14 @@ mod tests {
     fn video(id: &str) -> Entry {
         let url = format!("https://www.youtube.com/watch?v={id}");
         Entry::Video(serde_json::from_value(serde_json::json!({ "url": url, "title": id })).unwrap())
+    }
+
+    #[test]
+    fn shorts_come_right_after_home() {
+        let choices = choices();
+        assert_eq!(choices[0], Some(Section::Home));
+        assert_eq!(choices.iter().position(Option::is_none), Some(SHORTS_ROW));
+        assert_eq!(choices.len(), Section::ALL.len() + 1);
     }
 
     #[test]

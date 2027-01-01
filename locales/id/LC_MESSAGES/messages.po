@@ -3462,9 +3462,6 @@ msgstr "Berhenti Subscribe dari Channel"
 msgid "Remove from This List"
 msgstr "Hapus dari Daftar Ini"
 
-msgid "Sign in to see your recommendations, subscriptions, playlists, and watch history."
-msgstr "Masuk untuk melihat rekomendasi, subscription, playlist, dan histori tontonan kamu."
-
 msgid "Your browser opens for sign-in. Sign in with Google there. The window closes by itself when you are done. If it stays open, close it."
 msgstr "Browser terbuka untuk masuk. Masuk dengan akun Google di sana. Jendelanya menutup sendiri kalau sudah selesai. Kalau masih terbuka, tutup saja."
 
@@ -3558,9 +3555,6 @@ msgstr "YouTube tidak mengirim aliran yang bisa diputar untuk video ini."
 msgid "Shorts"
 msgstr "Shorts"
 
-msgid "Scroll through an endless feed of YouTube Shorts."
-msgstr "Gulir Shorts YouTube tanpa habis."
-
 msgid "Continuous scrolling"
 msgstr "Gulir otomatis"
 
@@ -3581,9 +3575,6 @@ msgstr "Buka Shorts\tCtrl+J"
 
 msgid "YouTube: Open Shorts (Ctrl+J)"
 msgstr "YouTube: Buka Shorts (Ctrl+J)"
-
-msgid "Scrolling Panel in the Shorts Tab:"
-msgstr "Panel Gulir di Tab Shorts:"
 
 msgid "Scrolling panel:"
 msgstr "Panel gulir:"
@@ -3606,9 +3597,6 @@ msgstr "Atas / Bawah: Short Sebelumnya / Berikutnya"
 msgid "Up and Down scroll, Space pauses, Left and Right rewind and fast forward."
 msgstr "Atas dan Bawah untuk menggulir, Spasi untuk jeda, Kiri dan Kanan untuk mundur dan maju."
 
-msgid "The Shorts tab is hidden. You can show it with Manage Tabs in Settings."
-msgstr "Tab Shorts sedang disembunyikan. Kamu bisa menampilkannya lewat Kelola Tab di Pengaturan."
-
 msgid "YouTube did not send any Shorts. Try again in a moment."
 msgstr "YouTube tidak mengirim Shorts. Coba lagi sebentar lagi."
 
@@ -3623,3 +3611,9 @@ msgstr "Buka"
 
 msgid "Open in Browser"
 msgstr "Buka di Browser"
+
+msgid "Scrolling Panel for Shorts:"
+msgstr "Panel Gulir untuk Shorts:"
+
+msgid "Sign in to see your recommendations, subscriptions, playlists, and watch history. Shorts also work without signing in."
+msgstr "Masuk untuk melihat rekomendasi, subscription, playlist, dan histori tontonan kamu. Shorts juga bisa dipakai tanpa masuk."
