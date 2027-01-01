@@ -1,7 +1,8 @@
 //! The endless Shorts feed.
 //!
-//! [`Loader`] keeps a few Shorts ready ahead of the one that is playing: found, resolved, and with
-//! their sound already in memory. Scrolling to one of them starts it without asking YouTube first.
+//! [`Loader`] keeps some Shorts ready ahead of the one that is playing: found, resolved, and with
+//! the beginning of their sound in memory. Scrolling to one of them starts it without asking YouTube
+//! first. One thread reads the feed, and others prepare what it finds.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -13,9 +14,11 @@ use super::{account, innertube, stream_proxy};
 use crate::core::settings::TrackItem;
 
 /// How many Shorts are prepared ahead of the one that is playing.
-pub const AHEAD: usize = 4;
-/// Two can be prepared at once, so scrolling quickly does not run out of them.
-const WORKERS: usize = 2;
+pub const AHEAD: usize = 8;
+/// Several are prepared at once, so scrolling quickly does not run out of them.
+const WORKERS: usize = 3;
+/// The next page of the feed is requested when fewer Shorts than this are waiting.
+const MIN_WAITING: usize = 8;
 /// Pages without a new Short that are skipped before giving up. YouTube often repeats some.
 const MAX_REPEATED_PAGES: usize = 6;
 /// Shorts that cannot be played are skipped, but this many in a row mean that something else is wrong.
@@ -63,33 +66,46 @@ fn parse_page(val: &Value) -> (Vec<String>, Option<String>) {
 
 #[derive(Default)]
 struct Feed {
-    generation: u64,
     signed_in: bool,
     /// Set when YouTube has no Shorts for the account, so the general feed is used instead.
     general_only: bool,
     next_page: Option<String>,
     waiting: VecDeque<String>,
     seen: HashSet<String>,
+    repeated_pages: usize,
+    /// Why no more Shorts can be found. Cleared when the user asks for more.
+    error: Option<String>,
+}
+
+/// One request to the feed.
+struct PageRequest {
+    personal: bool,
+    endpoint: &'static str,
+    payload: Value,
+}
+
+impl PageRequest {
+    fn send(self) -> Result<Value, String> {
+        if self.personal {
+            account::call(self.endpoint, self.payload)
+        } else {
+            innertube::web_request(self.endpoint, self.payload)
+        }
+    }
 }
 
 impl Feed {
     /// Starts over, but still leaves out what was shown before.
-    fn restart(&mut self, generation: u64, signed_in: bool) {
+    fn restart(&mut self, signed_in: bool) {
         let seen = std::mem::take(&mut self.seen);
-        *self = Self { generation, signed_in, seen, ..Self::default() };
+        *self = Self { signed_in, seen, ..Self::default() };
     }
 
-    fn add_page(&mut self, val: &Value) {
-        let (ids, next) = parse_page(val);
-        self.next_page = next;
-        for id in ids {
-            if self.seen.insert(id.clone()) {
-                self.waiting.push_back(id);
-            }
-        }
+    fn needs_page(&self) -> bool {
+        self.error.is_none() && self.waiting.len() < MIN_WAITING
     }
 
-    fn load_page(&mut self) -> Result<(), String> {
+    fn next_request(&mut self) -> PageRequest {
         let (endpoint, payload) = match self.next_page.take() {
             Some(token) => ("reel/reel_watch_sequence", json!({ "sequenceParams": token })),
             None => (
@@ -101,35 +117,47 @@ impl Feed {
                 }),
             ),
         };
-        if self.signed_in && !self.general_only {
-            match account::call(endpoint, payload) {
-                Ok(val) => self.add_page(&val),
-                Err(_) => self.general_only = true,
-            }
-            if self.waiting.is_empty() && self.next_page.is_none() {
-                self.general_only = true;
-            }
-            return Ok(());
-        }
-        self.add_page(&innertube::web_request(endpoint, payload)?);
-        Ok(())
+        PageRequest { personal: self.signed_in && !self.general_only, endpoint, payload }
     }
 
-    fn next_id(&mut self) -> Result<String, String> {
-        for _ in 0..MAX_REPEATED_PAGES {
-            if let Some(id) = self.waiting.pop_front() {
-                return Ok(id);
+    fn add_page(&mut self, personal: bool, page: Result<Value, String>) {
+        let (ids, next) = match page {
+            Ok(val) => parse_page(&val),
+            Err(_) if personal => (Vec::new(), None),
+            Err(e) => {
+                self.error = Some(e);
+                return;
             }
-            self.load_page()?;
+        };
+        if personal && ids.is_empty() && next.is_none() {
+            self.general_only = true;
+            return;
         }
-        self.waiting.pop_front().ok_or_else(|| ERR_NO_SHORTS.to_string())
+        self.next_page = next;
+        let before = self.waiting.len();
+        for id in ids {
+            if self.seen.insert(id.clone()) {
+                self.waiting.push_back(id);
+            }
+        }
+        if self.waiting.len() > before {
+            self.repeated_pages = 0;
+        } else {
+            self.repeated_pages += 1;
+            if self.repeated_pages >= MAX_REPEATED_PAGES {
+                self.repeated_pages = 0;
+                self.error = Some(ERR_NO_SHORTS.to_string());
+            }
+        }
     }
 }
 
 #[derive(Default)]
 struct Plan {
+    /// 0 until the first list is requested.
     generation: u64,
     audio: AudioChoice,
+    feed: Feed,
     /// How many Shorts of this generation should exist, and how many are ready or being prepared.
     wanted: usize,
     started: usize,
@@ -140,11 +168,24 @@ struct Plan {
 }
 
 enum Job {
-    Prepare { generation: u64, audio: AudioChoice },
+    Prepare { id: String, audio: AudioChoice },
     Revisit(String),
+    Report(String),
 }
 
 impl Plan {
+    fn restart(&mut self, audio: AudioChoice) -> u64 {
+        let signed_in = self.feed.signed_in;
+        self.feed.restart(signed_in);
+        self.generation += 1;
+        self.audio = audio;
+        self.wanted = AHEAD;
+        self.started = 0;
+        self.failures = 0;
+        self.revisit.clear();
+        self.generation
+    }
+
     fn next_job(&mut self) -> Option<Job> {
         if let Some(url) = self.revisit.pop_front() {
             return Some(Job::Revisit(url));
@@ -152,17 +193,22 @@ impl Plan {
         if self.started >= self.wanted {
             return None;
         }
-        self.started += 1;
-        Some(Job::Prepare { generation: self.generation, audio: self.audio.clone() })
+        if let Some(id) = self.feed.waiting.pop_front() {
+            self.started += 1;
+            return Some(Job::Prepare { id, audio: self.audio.clone() });
+        }
+        let error = self.feed.error.clone()?;
+        // Waits until the user asks for more.
+        self.wanted = self.started;
+        Some(Job::Report(error))
     }
 
     /// Records a Short that could not be prepared. Returns whether to stop and report it.
-    fn record_failure(&mut self, feed_failed: bool) -> bool {
+    fn record_failure(&mut self) -> bool {
         self.started = self.started.saturating_sub(1);
         self.failures += 1;
-        let give_up = feed_failed || self.failures >= MAX_FAILURES;
+        let give_up = self.failures >= MAX_FAILURES;
         if give_up {
-            // Waits until the user asks for more.
             self.failures = 0;
             self.wanted = self.started;
         }
@@ -173,7 +219,6 @@ impl Plan {
 struct Shared {
     plan: Mutex<Plan>,
     wake: Condvar,
-    feed: Mutex<Feed>,
 }
 
 impl Shared {
@@ -181,13 +226,40 @@ impl Shared {
         self.plan.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn next_id(&self, generation: u64) -> Result<String, String> {
-        let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
-        let signed_in = account::is_signed_in();
-        if feed.generation != generation || feed.signed_in != signed_in {
-            feed.restart(generation, signed_in);
+    /// Waits until `pick` finds something to do. `None` means that the loader was closed.
+    fn wait_for<T>(&self, mut pick: impl FnMut(&mut Plan) -> Option<T>) -> Option<T> {
+        let mut plan = self.plan();
+        loop {
+            if plan.closed {
+                return None;
+            }
+            if let Some(found) = pick(&mut plan) {
+                return Some(found);
+            }
+            plan = self.wake.wait(plan).unwrap_or_else(|e| e.into_inner());
         }
-        feed.next_id()
+    }
+}
+
+/// Reads the feed, so that there are always some Shorts to prepare.
+fn read_feed(shared: &Shared) {
+    while shared.wait_for(|plan| (plan.generation > 0 && plan.feed.needs_page()).then_some(())).is_some() {
+        let signed_in = account::is_signed_in();
+        let (generation, request) = {
+            let mut plan = shared.plan();
+            if plan.feed.signed_in != signed_in {
+                plan.feed.restart(signed_in);
+            }
+            (plan.generation, plan.feed.next_request())
+        };
+        let personal = request.personal;
+        let page = request.send();
+        let mut plan = shared.plan();
+        if plan.generation == generation {
+            plan.feed.add_page(personal, page);
+        }
+        drop(plan);
+        shared.wake.notify_all();
     }
 }
 
@@ -209,44 +281,38 @@ fn prepare(id: &str, audio: &AudioChoice) -> Option<Short> {
 }
 
 fn work(shared: &Shared, on_result: &(dyn Fn(u64, Result<Short, String>) + Send + Sync)) {
-    loop {
-        let job = {
-            let mut plan = shared.plan();
-            loop {
-                if plan.closed {
-                    return;
-                }
-                if let Some(job) = plan.next_job() {
-                    break job;
-                }
-                plan = shared.wake.wait(plan).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let (generation, audio) = match job {
+    while let Some((generation, job)) = shared.wait_for(|plan| plan.next_job().map(|job| (plan.generation, job))) {
+        // Another Short may have been taken out of the feed.
+        shared.wake.notify_all();
+        let (id, audio) = match job {
             Job::Revisit(url) => {
                 stream_proxy::preload(&url);
                 continue;
             }
-            Job::Prepare { generation, audio } => (generation, audio),
+            Job::Report(error) => {
+                on_result(generation, Err(error));
+                continue;
+            }
+            Job::Prepare { id, audio } => (id, audio),
         };
-        let found = shared.next_id(generation).map(|id| prepare(&id, &audio));
+        let short = prepare(&id, &audio);
         let report = {
             let mut plan = shared.plan();
             if plan.generation != generation {
                 continue;
             }
-            match found {
-                Ok(Some(short)) => {
+            match short {
+                Some(short) => {
                     plan.failures = 0;
                     Some(Ok(short))
                 }
-                Ok(None) => plan.record_failure(false).then(|| Err(ERR_NO_SHORTS.to_string())),
-                Err(e) => plan.record_failure(true).then_some(Err(e)),
+                None => plan.record_failure().then(|| Err(ERR_NO_SHORTS.to_string())),
             }
         };
         if let Some(result) = report {
             on_result(generation, result);
         }
+        shared.wake.notify_all();
     }
 }
 
@@ -261,9 +327,12 @@ impl Loader {
         let shared = Arc::new(Shared {
             plan: Mutex::new(Plan::default()),
             wake: Condvar::new(),
-            feed: Mutex::new(Feed::default()),
         });
         let on_result = Arc::new(on_result);
+        let feed = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("tunevia-shorts-feed".to_string())
+            .spawn(move || read_feed(&feed));
         for _ in 0..WORKERS {
             let shared = Arc::clone(&shared);
             let on_result = Arc::clone(&on_result);
@@ -276,10 +345,7 @@ impl Loader {
 
     /// Starts a new list. Results with another generation belong to an older one.
     pub fn restart(&self, audio: AudioChoice) -> u64 {
-        let mut plan = self.shared.plan();
-        let generation = plan.generation + 1;
-        *plan = Plan { generation, audio, wanted: AHEAD, ..Plan::default() };
-        drop(plan);
+        let generation = self.shared.plan().restart(audio);
         self.shared.wake.notify_all();
         generation
     }
@@ -289,6 +355,7 @@ impl Loader {
         let mut plan = self.shared.plan();
         plan.wanted = plan.wanted.max(total);
         plan.revisit = revisit.into();
+        plan.feed.error = None;
         drop(plan);
         self.shared.wake.notify_all();
     }
@@ -333,42 +400,83 @@ mod tests {
         assert_eq!(parse_page(&json!({})), (Vec::new(), None));
     }
 
+    fn page(ids: &[&str], next: Option<&str>) -> Result<Value, String> {
+        Ok(json!({
+            "entries": ids.iter().map(|id| entry(id)).collect::<Vec<_>>(),
+            "sequenceContinuation": next
+        }))
+    }
+
     #[test]
     fn a_new_list_leaves_out_shorts_that_were_shown_before() {
         let mut feed = Feed::default();
-        feed.add_page(&json!({ "entries": [entry("aaaaaaaaaaa"), entry("bbbbbbbbbbb")] }));
-        assert_eq!(feed.next_id().as_deref(), Ok("aaaaaaaaaaa"));
-        feed.restart(2, false);
-        feed.add_page(&json!({ "entries": [entry("aaaaaaaaaaa"), entry("bbbbbbbbbbb"), entry("ccccccccccc")] }));
-        assert_eq!(feed.next_id().as_deref(), Ok("ccccccccccc"));
+        feed.add_page(false, page(&["aaaaaaaaaaa", "bbbbbbbbbbb"], None));
+        assert_eq!(feed.waiting, ["aaaaaaaaaaa", "bbbbbbbbbbb"]);
+        feed.restart(false);
+        feed.add_page(false, page(&["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"], None));
+        assert_eq!(feed.waiting, ["ccccccccccc"]);
+    }
+
+    #[test]
+    fn uses_the_general_feed_when_the_account_has_none() {
+        let mut feed = Feed { signed_in: true, ..Feed::default() };
+        assert!(feed.next_request().personal);
+        feed.add_page(true, page(&["aaaaaaaaaaa"], Some("page2")));
+        let request = feed.next_request();
+        assert!(request.personal);
+        assert_eq!(request.payload["sequenceParams"], "page2");
+        feed.add_page(true, Err("offline".to_string()));
+        assert!(feed.error.is_none());
+        assert!(!feed.next_request().personal);
+        feed.add_page(false, Err("offline".to_string()));
+        assert_eq!(feed.error.as_deref(), Some("offline"));
+        assert!(!feed.needs_page());
+    }
+
+    #[test]
+    fn stops_reading_a_feed_that_only_repeats_itself() {
+        let mut feed = Feed::default();
+        feed.add_page(false, page(&["aaaaaaaaaaa"], Some("next")));
+        for _ in 0..MAX_REPEATED_PAGES {
+            assert!(feed.needs_page());
+            feed.add_page(false, page(&["aaaaaaaaaaa"], Some("next")));
+        }
+        assert!(!feed.needs_page());
     }
 
     #[test]
     fn prepares_only_as_many_shorts_as_needed() {
         let mut plan = Plan { wanted: 2, ..Plan::default() };
-        assert!(matches!(plan.next_job(), Some(Job::Prepare { .. })));
-        assert!(matches!(plan.next_job(), Some(Job::Prepare { .. })));
+        assert!(plan.next_job().is_none());
+        plan.feed.add_page(false, page(&["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"], None));
+        assert!(matches!(plan.next_job(), Some(Job::Prepare { id, .. }) if id == "aaaaaaaaaaa"));
+        assert!(matches!(plan.next_job(), Some(Job::Prepare { id, .. }) if id == "bbbbbbbbbbb"));
         assert!(plan.next_job().is_none());
 
         // One that cannot be played is replaced by another one.
-        assert!(!plan.record_failure(false));
-        assert!(plan.next_job().is_some());
+        assert!(!plan.record_failure());
+        assert!(matches!(plan.next_job(), Some(Job::Prepare { id, .. }) if id == "ccccccccccc"));
 
         plan.revisit.push_back("earlier".into());
         assert!(matches!(plan.next_job(), Some(Job::Revisit(url)) if url == "earlier"));
     }
 
     #[test]
-    fn stops_asking_when_nothing_works() {
+    fn reports_a_problem_once_and_after_the_remaining_shorts() {
         let mut plan = Plan { wanted: 3, ..Plan::default() };
-        plan.next_job();
-        assert!(plan.record_failure(true));
+        plan.feed.add_page(false, page(&["aaaaaaaaaaa"], None));
+        plan.feed.add_page(false, Err("offline".to_string()));
+        assert!(matches!(plan.next_job(), Some(Job::Prepare { .. })));
+        assert!(matches!(plan.next_job(), Some(Job::Report(error)) if error == "offline"));
         assert!(plan.next_job().is_none());
 
-        plan.wanted = 3;
-        let gave_up = (0..MAX_FAILURES).map(|_| { plan.next_job(); plan.record_failure(false) }).collect::<Vec<_>>();
-        assert_eq!(gave_up.iter().filter(|stopped| **stopped).count(), 1);
-        assert!(gave_up[MAX_FAILURES - 1]);
+        plan.wanted = 20;
+        let gave_up = (0..MAX_FAILURES).filter(|_| {
+            plan.started += 1;
+            plan.record_failure()
+        });
+        assert_eq!(gave_up.count(), 1);
+        assert_eq!(plan.wanted, plan.started);
     }
 
     /// Needs the internet: `cargo test live_shorts -- --ignored --nocapture`.

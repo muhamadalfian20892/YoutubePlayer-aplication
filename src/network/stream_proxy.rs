@@ -29,10 +29,11 @@ pub const MAX_REGISTRATIONS: usize = 32;
 pub const MAX_HEAD_CACHE_ENTRIES: usize = 4;
 /// Enough to open the stream and start playing without delaying playback on slow connections.
 pub const HEAD_PREFETCH_BYTES: u64 = 128 * 1024;
-/// How much of a Short is kept in memory. Most of them are smaller than this.
-const PRELOAD_BYTES: u64 = 1536 * 1024;
+/// How much of a Short is loaded before it is played. About 16 seconds of sound are enough to start
+/// at once and load the rest meanwhile, also on slow connections.
+const PRELOAD_BYTES: u64 = 256 * 1024;
 /// The Shorts ahead of the current one, the current one, and a few before it.
-const MAX_PRELOADED_ENTRIES: usize = 8;
+const MAX_PRELOADED_ENTRIES: usize = 16;
 /// About two minutes of 128 kbps audio.
 const READ_AHEAD_BYTES: usize = 2 * 1024 * 1024;
 const MIN_PARTIAL_CACHE_BYTES: usize = 16 * 1024;
