@@ -36,7 +36,7 @@ License: GNU Lesser General Public License, version 2.1
 Website: https://www.nvaccess.org
 Source code: https://github.com/nvaccess/nvda/tree/master/extras/controllerClient
 
-Smaller parts inside Tunevia.exe, including the yt-dlp EJS solver, are listed with their licenses in components.txt.
+Smaller parts inside Tunevia.exe, including the yt-dlp EJS solver, are listed with their licenses and source addresses in components.txt. The Symphonia audio packages use the license in MPL-2.0.txt.
 
 If a source link no longer works, open an issue in the Tunevia repository and you'll get a copy.
 
