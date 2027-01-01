@@ -636,7 +636,6 @@ struct SpatialCtx {
     sld_depth: HWND,
     sld_bass: HWND,
     chk_vocal: HWND,
-    chk_night: HWND,
     chk_norm: HWND,
     lbl_status: HWND,
 }
@@ -675,7 +674,6 @@ fn apply_spatial_from_ui(ctx: &SpatialCtx, persist_now: bool) {
         let depth = SendMessageW(ctx.sld_depth, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32;
         let bass = SendMessageW(ctx.sld_bass, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32;
         let vocal = SendMessageW(ctx.chk_vocal, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED;
-        let night = SendMessageW(ctx.chk_night, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED;
         let norm = SendMessageW(ctx.chk_norm, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED;
         let (preset, lossless) = if let Ok(mut st) = ctx.state.lock() {
             st.settings.spatial_audio_enabled = sp;
@@ -684,7 +682,6 @@ fn apply_spatial_from_ui(ctx: &SpatialCtx, persist_now: bool) {
             st.settings.spatial_audio_depth = depth;
             st.settings.bass_boost = bass;
             st.settings.vocal_clarity_enabled = vocal;
-            st.settings.night_mode_enabled = night;
             st.settings.audio_normalization = norm;
             st.sync_dsp_from_settings();
             if persist_now {
@@ -736,7 +733,7 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 });
                 return LRESULT(0);
             }
-            if matches!(id, 301 | 307 | 308 | 309) {
+            if matches!(id, 301 | 307 | 309) {
                 SPATIAL_CTX.with(|c| {
                     if let Some(ctx) = c.borrow().as_ref() {
                         apply_spatial_from_ui(ctx, false);
@@ -787,7 +784,7 @@ unsafe extern "system" fn spatial_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
 pub fn show_spatial_dialog(parent: HWND, font: HFONT, state: SharedState) {
     ensure_dialog_class("TuneviaSpatialDlg", spatial_proc);
-    let dlg = create_modal_window(parent, "TuneviaSpatialDlg", &t("Spatial Audio and DSP Settings"), 480, 420);
+    let dlg = create_modal_window(parent, "TuneviaSpatialDlg", &t("Spatial Audio and DSP Settings"), 480, 390);
     if dlg.0.is_null() {
         return;
     }
@@ -819,8 +816,7 @@ pub fn show_spatial_dialog(parent: HWND, font: HFONT, state: SharedState) {
     let sld_bass = create_control("msctls_trackbar32", &t("Bass Boost"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 185, 164, 265, 28, dlg, 306, font);
 
     let chk_vocal = create_control("BUTTON", &t("Vocal Clarity Mode"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 16, 208, 200, 24, dlg, 307, font);
-    let chk_night = create_control("BUTTON", &t("Night Listening Mode"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 16, 238, 200, 24, dlg, 308, font);
-    let chk_norm = create_control("BUTTON", &t("Loudness Normalization"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 16, 268, 220, 24, dlg, 309, font);
+    let chk_norm = create_control("BUTTON", &t("Loudness Normalization"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 16, 238, 220, 24, dlg, 309, font);
 
     let init_status = format_spatial_status(
         s.spatial_audio_enabled,
@@ -830,13 +826,12 @@ pub fn show_spatial_dialog(parent: HWND, font: HFONT, state: SharedState) {
         s.spatial_audio_depth,
         s.lossless_mode,
     );
-    let lbl_status = create_control("STATIC", &init_status, WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 16, 302, 434, 22, dlg, 0, font);
-    create_control("BUTTON", &t("Close"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), 350, 336, 100, 30, dlg, ID_OK, font);
+    let lbl_status = create_control("STATIC", &init_status, WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 16, 272, 434, 22, dlg, 0, font);
+    create_control("BUTTON", &t("Close"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), 350, 306, 100, 30, dlg, ID_OK, font);
 
     unsafe {
         SendMessageW(chk_spatial, BM_SETCHECK, WPARAM(s.spatial_audio_enabled as usize), LPARAM(0));
         SendMessageW(chk_vocal, BM_SETCHECK, WPARAM(s.vocal_clarity_enabled as usize), LPARAM(0));
-        SendMessageW(chk_night, BM_SETCHECK, WPARAM(s.night_mode_enabled as usize), LPARAM(0));
         SendMessageW(chk_norm, BM_SETCHECK, WPARAM(s.audio_normalization as usize), LPARAM(0));
 
         SendMessageW(sld_width, TBM_SETRANGEMIN, WPARAM(0), LPARAM(100));
@@ -866,7 +861,6 @@ pub fn show_spatial_dialog(parent: HWND, font: HFONT, state: SharedState) {
             sld_depth,
             sld_bass,
             chk_vocal,
-            chk_night,
             chk_norm,
             lbl_status,
         });

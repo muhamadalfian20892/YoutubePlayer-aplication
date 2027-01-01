@@ -96,7 +96,7 @@ Di bawah tombol utama ada alat-alat audio dan pemutaran:
 - Shuffle (Ctrl + S) dan Repeat (Ctrl + R): Acak urutan putar atau ganti mode ulang (Off, Repeat One, Repeat All).
 - Mono Audio (Ctrl + M): Menggabungkan stereo jadi satu saluran mono.
 - Spatial Audio (Ctrl + Shift + S buat toggle, Ctrl + Shift + E buat pengaturan): Memperlebar panggung suara dan memberi ruang secara real-time di 48 kHz pakai lima preset (Subtle Air, Studio Wide, Concert Hall, 3D Headphones, Ultra Wide) atau geser sendiri slider Width (100-250%), Room Size (0-100%), dan 3D Depth (0-100%).
-- Efek DSP Tambahan: Atur Bass Boost (Ctrl + Shift + B), nyalain Vocal Clarity (Ctrl + Shift + V), Night Listening Mode (Ctrl + Shift + N), dan Smart NVDA Audio Ducking (Ctrl + Shift + D) supaya volume musik pelan otomatis saat NVDA berbicara.
+- Efek DSP Tambahan: Atur Bass Boost (Ctrl + Shift + B) dan nyalain Vocal Clarity (Ctrl + Shift + V).
 - Utilitas Pemutaran: Atur A-B Loop (Ctrl + Shift + A), Sleep Timer dengan fade-out (Ctrl + Shift + Z), kelola antrean di Up-Next Queue Manager (Ctrl + Shift + Q), navigasi Chapter (Ctrl + H, Ctrl + [ / Ctrl + ]), atau buka Bookmarks Manager (Ctrl + B) buat nyimpen dan lompat balik ke momen penting dengan catatan.
 - Show Video: Bawaannya Tunevia cuma muter audio buat hemat kuota dan RAM. Klik Show Video kalau kalian pengen nonton videonya di jendela Video Player terpisah, lalu tutup jendelanya buat balik bersih ke mode audio saja.
 

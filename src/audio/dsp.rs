@@ -1,6 +1,5 @@
 use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use crate::core::constants::{
     DEFAULT_PREAMP_PERCENT, EQUALIZER_BANDS, EQUALIZER_FREQUENCIES, EQUALIZER_MAX_GAIN,
@@ -21,8 +20,6 @@ pub struct DspParams {
     pub volume_percent: i32,
     pub bass_boost: i32,
     pub vocal_clarity: bool,
-    pub night_mode: bool,
-    pub duck_factor: f32,
     pub eq_enabled: bool,
     pub eq_preamp: i32,
     pub eq_bands: [f32; EQUALIZER_BANDS],
@@ -40,8 +37,6 @@ impl Default for DspParams {
             volume_percent: 100,
             bass_boost: 0,
             vocal_clarity: false,
-            night_mode: false,
-            duck_factor: 1.0,
             eq_enabled: false,
             eq_preamp: DEFAULT_PREAMP_PERCENT,
             eq_bands: [0.0; EQUALIZER_BANDS],
@@ -65,8 +60,6 @@ impl DspParams {
             || self.normalization_enabled
             || self.bass_boost > 0
             || self.vocal_clarity
-            || self.night_mode
-            || self.duck_factor < 0.99
             || self.eq_active()
     }
 }
@@ -215,8 +208,6 @@ struct DspState {
     vc_prev_out: f32,
     norm_gain: f32,
     last_norm_gain: f32,
-    night_gain: f32,
-    last_night_gain: f32,
     last_gain: Option<f32>,
     was_spatial: bool,
     eq_cached_bands: [f32; EQUALIZER_BANDS],
@@ -267,7 +258,6 @@ impl DspState {
 
 pub struct SpatialAudioProcessor {
     params: Mutex<DspParams>,
-    duck: Mutex<(f32, Option<Instant>)>,
     state: Mutex<DspState>,
 }
 
@@ -302,8 +292,6 @@ impl SpatialAudioProcessor {
             vc_prev_out: 0.0,
             norm_gain: 1.0,
             last_norm_gain: 1.0,
-            night_gain: 1.0,
-            last_night_gain: 1.0,
             last_gain: None,
             was_spatial: false,
             eq_cached_bands: [0.0; EQUALIZER_BANDS],
@@ -314,7 +302,6 @@ impl SpatialAudioProcessor {
         };
         Arc::new(Self {
             params: Mutex::new(DspParams::default()),
-            duck: Mutex::new((1.0, None)),
             state: Mutex::new(state),
         })
     }
@@ -325,7 +312,6 @@ impl SpatialAudioProcessor {
         next.depth = next.depth.clamp(0, 100);
         next.volume_percent = next.volume_percent.clamp(0, 100);
         next.bass_boost = next.bass_boost.clamp(0, 100);
-        next.duck_factor = next.duck_factor.clamp(0.15, 1.0);
         next.eq_preamp = next.eq_preamp.clamp(PREAMP_MIN_PERCENT, PREAMP_MAX_PERCENT);
         for g in &mut next.eq_bands {
             *g = if g.is_finite() {
@@ -343,14 +329,6 @@ impl SpatialAudioProcessor {
         self.params.lock().map(|g| *g).unwrap_or_default()
     }
 
-    pub fn trigger_duck(&self, duration_s: f32, level: f32) {
-        let dur = Duration::from_secs_f32(duration_s.clamp(0.1, 6.0));
-        let lvl = level.clamp(0.15, 1.0);
-        if let Ok(mut guard) = self.duck.lock() {
-            *guard = (lvl, Some(Instant::now() + dur));
-        }
-    }
-
     pub fn reset(&self) {
         if let Ok(mut st) = self.state.lock() {
             st.clear_spatial();
@@ -361,12 +339,7 @@ impl SpatialAudioProcessor {
             st.vc_prev_out = 0.0;
             st.norm_gain = 1.0;
             st.last_norm_gain = 1.0;
-            st.night_gain = 1.0;
-            st.last_night_gain = 1.0;
             st.last_gain = None;
-        }
-        if let Ok(mut d) = self.duck.lock() {
-            d.1 = None;
         }
     }
 
@@ -377,24 +350,12 @@ impl SpatialAudioProcessor {
             return;
         }
         let p = self.params();
-        let active_duck = self
-            .duck
-            .lock()
-            .ok()
-            .and_then(|d| {
-                if d.1.map(|until| Instant::now() < until).unwrap_or(false) {
-                    Some(d.0)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(p.duck_factor);
 
         let Ok(mut st) = self.state.lock() else {
             return;
         };
 
-        let target_vol = volume_gain(p.volume_percent) * active_duck;
+        let target_vol = volume_gain(p.volume_percent);
         let prev_vol = st.last_gain.unwrap_or(target_vol);
         st.last_gain = Some(target_vol);
 
@@ -404,7 +365,7 @@ impl SpatialAudioProcessor {
         }
 
         // Ultra-fast pass-through when all DSP effects are off (always-attached pipeline stays ~0.1% CPU).
-        if !p.any_dsp_active() && active_duck >= 0.99 {
+        if !p.any_dsp_active() {
             if st.was_spatial {
                 st.clear_spatial();
             }
@@ -417,8 +378,6 @@ impl SpatialAudioProcessor {
             st.vc_prev_out = 0.0;
             st.norm_gain = 1.0;
             st.last_norm_gain = 1.0;
-            st.night_gain = 1.0;
-            st.last_night_gain = 1.0;
 
             if (target_vol - 1.0).abs() < 1e-4 && (prev_vol - 1.0).abs() < 1e-4 {
                 for s in samples.iter_mut() {
@@ -660,44 +619,12 @@ impl SpatialAudioProcessor {
             st.clear_eq();
         }
 
-        // 4. Night Listening Mode smooth peak limiter.
-        let (prev_night, night_step) = if p.night_mode {
-            let mut sq_sum = 0.0f32;
-            let mut peak = 0.0f32;
-            for frame in samples.chunks_exact(2) {
-                sq_sum += frame[0] * frame[0] + frame[1] * frame[1];
-                peak = peak.max(frame[0].abs()).max(frame[1].abs());
-            }
-            let rms = (sq_sum / (n_frames * 2) as f32).sqrt();
-            let mut target = st.night_gain;
-            if rms > 0.0015 {
-                target = (0.11 / rms).clamp(0.35, 1.5);
-            }
-            if peak > 0.0 {
-                target = target.min(0.75 / peak);
-            }
-            let dt = n_frames as f32 / st.sample_rate as f32;
-            let tau = if target < st.night_gain { 0.08 } else { 0.60 };
-            let alpha = 1.0 - (-dt / tau).exp();
-            st.night_gain += (target - st.night_gain) * alpha;
-            let prev = st.last_night_gain;
-            st.last_night_gain = st.night_gain;
-            (prev, (st.night_gain - prev) / n_frames as f32)
-        } else {
-            st.night_gain = 1.0;
-            st.last_night_gain = 1.0;
-            (1.0, 0.0)
-        };
-
         let vol_step = (target_vol - prev_vol) / n_frames as f32;
         let mut cur_vol = prev_vol;
-        let mut cur_night = prev_night;
         for frame in samples.chunks_exact_mut(2) {
             cur_vol += vol_step;
-            cur_night += night_step;
-            let gain = cur_vol * cur_night;
-            frame[0] = soft_clip(frame[0] * gain);
-            frame[1] = soft_clip(frame[1] * gain);
+            frame[0] = soft_clip(frame[0] * cur_vol);
+            frame[1] = soft_clip(frame[1] * cur_vol);
         }
     }
 }
@@ -719,19 +646,6 @@ mod tests {
         assert!((buf[0] - buf[1]).abs() < 1e-5);
         assert!((buf[0] - 0.3).abs() < 1e-4);
         assert!(buf[2] < 1.0 && buf[2] > 0.92);
-    }
-
-    #[test]
-    fn nvda_ducking_attenuates_audio() {
-        let dsp = SpatialAudioProcessor::new(48_000);
-        dsp.configure(DspParams {
-            volume_percent: 100,
-            ..Default::default()
-        });
-        dsp.trigger_duck(2.0, 0.30);
-        let mut buf = vec![0.5f32; 256];
-        dsp.process_interleaved(&mut buf);
-        assert!(buf.last().copied().unwrap().abs() <= 0.16);
     }
 
     #[test]

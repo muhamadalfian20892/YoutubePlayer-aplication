@@ -1002,10 +1002,6 @@ impl VlcEngine {
         self.dsp.configure(params);
     }
 
-    pub fn trigger_nvda_duck(&self) {
-        self.dsp.trigger_duck(1.6, 0.30);
-    }
-
     pub fn play(&self) {
         self.paused.store(false, Ordering::Release);
         let _ = self.cmd_tx.send(VlcControlCmd::Play);

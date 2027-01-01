@@ -28,7 +28,6 @@ struct NvdaState {
     running: bool,
     last_check: Instant,
     verbosity: String,
-    speech_hook: Option<Box<dyn Fn(&str) + Send + Sync>>,
 }
 
 static NVDA_STATE: OnceLock<Mutex<NvdaState>> = OnceLock::new();
@@ -41,7 +40,6 @@ fn state() -> &'static Mutex<NvdaState> {
             running: false,
             last_check: Instant::now() - Duration::from_secs(10),
             verbosity: DEFAULT_NVDA_VERBOSITY.to_string(),
-            speech_hook: None,
         })
     })
 }
@@ -109,15 +107,6 @@ pub fn set_verbosity(verbosity: &str) {
     }
 }
 
-pub fn set_speech_hook<F>(hook: F)
-where
-    F: Fn(&str) + Send + Sync + 'static,
-{
-    if let Ok(mut guard) = state().lock() {
-        guard.speech_hook = Some(Box::new(hook));
-    }
-}
-
 pub fn is_running() -> bool {
     let mut guard = match state().lock() {
         Ok(g) => g,
@@ -178,10 +167,6 @@ pub fn speak_with(text: &str, verbosity: &str, cancel: bool) {
     }
     if !guard.running {
         return;
-    }
-
-    if let Some(hook) = guard.speech_hook.as_ref() {
-        hook(trimmed);
     }
 
     let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();

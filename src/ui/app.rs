@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -111,11 +111,9 @@ const CMD_OPEN_EQ: usize = 1023;
 const CMD_TOGGLE_LOSSLESS: usize = 1024;
 const CMD_CYCLE_BASS: usize = 1025;
 const CMD_TOGGLE_VOCAL: usize = 1026;
-const CMD_TOGGLE_NIGHT: usize = 1027;
 const CMD_TOGGLE_AB_LOOP: usize = 1028;
 const CMD_SLEEP_TIMER: usize = 1029;
 const CMD_OPEN_QUEUE: usize = 1030;
-const CMD_TOGGLE_DUCKING: usize = 1031;
 const CMD_ADD_BOOKMARK: usize = 1032;
 const CMD_OPEN_BOOKMARKS: usize = 1033;
 const CMD_OPEN_CHAPTERS: usize = 1034;
@@ -257,7 +255,6 @@ const IDC_SET_LANG: isize = 2110;
 const IDC_SET_THEME: isize = 2111;
 const IDC_SET_VERBOSITY: isize = 2112;
 const IDC_SET_DL_FMT: isize = 2113;
-const IDC_SET_DUCKING: isize = 2114;
 const IDC_SET_SPONSORBLOCK: isize = 2115;
 const IDC_SET_SFX: isize = 2116;
 const IDC_SET_AUTO_LYRICS: isize = 2117;
@@ -282,7 +279,6 @@ const IDC_SET_LOSSLESS: isize = 2145;
 const IDC_SET_MONO: isize = 2146;
 const IDC_SET_NORMALIZE: isize = 2147;
 const IDC_SET_VOCAL: isize = 2148;
-const IDC_SET_NIGHT: isize = 2149;
 const IDC_SET_BASS: isize = 2150;
 const IDC_SET_OPEN_EQ: isize = 2151;
 const IDC_SET_OPEN_SPATIAL: isize = 2152;
@@ -417,11 +413,9 @@ struct MainUi {
     set_mono: HWND,
     set_normalize: HWND,
     set_vocal: HWND,
-    set_night: HWND,
     set_bass: HWND,
     set_bass_lbl: HWND,
     set_verbosity: HWND,
-    set_ducking: HWND,
     set_player_shortcuts: HWND,
     set_sfx: HWND,
     set_sfx_vol: HWND,
@@ -450,17 +444,6 @@ pub fn run_app() -> Result<(), String> {
     sound_fx::init_async();
 
     let state = Arc::new(Mutex::new(AppState::new(settings.clone())));
-
-    // Wire lock-free NVDA Smart Audio Ducking speech hook (never locks AppState).
-    let (duck_flag, duck_dsp) = {
-        let st = state.lock().unwrap();
-        (st.nvda_ducking_flag.clone(), st.dsp.clone())
-    };
-    nvda::set_speech_hook(move |_| {
-        if duck_flag.load(Ordering::Relaxed) {
-            duck_dsp.trigger_duck(1.6, 0.30);
-        }
-    });
 
     unsafe {
         let icc = windows::Win32::UI::Controls::INITCOMMONCONTROLSEX {
@@ -704,11 +687,9 @@ fn create_accelerators() -> HACCEL {
         ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'L' as u16, cmd: CMD_TOGGLE_LOSSLESS as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'B' as u16, cmd: CMD_CYCLE_BASS as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'V' as u16, cmd: CMD_TOGGLE_VOCAL as u16 },
-        ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'N' as u16, cmd: CMD_TOGGLE_NIGHT as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'A' as u16, cmd: CMD_TOGGLE_AB_LOOP as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'Z' as u16, cmd: CMD_SLEEP_TIMER as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'Q' as u16, cmd: CMD_OPEN_QUEUE as u16 },
-        ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'D' as u16, cmd: CMD_TOGGLE_DUCKING as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'T' as u16, cmd: CMD_CHANGE_AUDIO_TRACK as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'H' as u16, cmd: CMD_SEARCH_HISTORY as u16 },
         ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'1' as u16, cmd: (CMD_TAB_BASE) as u16 },
@@ -790,8 +771,6 @@ fn build_menus(hwnd: HWND) {
         let _ = AppendMenuW(m_audio, MF_STRING, CMD_TOGGLE_LOSSLESS, PCWSTR(wide(&t("Toggle Lossless Bit-Perfect\tCtrl+Shift+L")).as_ptr()));
         let _ = AppendMenuW(m_audio, MF_STRING, CMD_CYCLE_BASS, PCWSTR(wide(&t("Cycle Bass Boost\tCtrl+Shift+B")).as_ptr()));
         let _ = AppendMenuW(m_audio, MF_STRING, CMD_TOGGLE_VOCAL, PCWSTR(wide(&t("Toggle Vocal Clarity\tCtrl+Shift+V")).as_ptr()));
-        let _ = AppendMenuW(m_audio, MF_STRING, CMD_TOGGLE_NIGHT, PCWSTR(wide(&t("Toggle Night Listening\tCtrl+Shift+N")).as_ptr()));
-        let _ = AppendMenuW(m_audio, MF_STRING, CMD_TOGGLE_DUCKING, PCWSTR(wide(&t("Toggle NVDA Audio Ducking\tCtrl+Shift+D")).as_ptr()));
         let _ = AppendMenuW(bar, MF_POPUP, m_audio.0 as usize, PCWSTR(wide(&t("&Audio")).as_ptr()));
 
         let m_tools = CreatePopupMenu().unwrap();
@@ -1250,11 +1229,9 @@ fn build_ui(
     let mut set_mono = HWND::default();
     let mut set_normalize = HWND::default();
     let mut set_vocal = HWND::default();
-    let mut set_night = HWND::default();
     let mut set_bass = HWND::default();
     let mut set_bass_lbl = HWND::default();
     let mut set_verbosity = HWND::default();
-    let mut set_ducking = HWND::default();
     let mut set_player_shortcuts = HWND::default();
     let mut set_sfx = HWND::default();
     let mut set_sfx_vol = HWND::default();
@@ -1560,21 +1537,19 @@ fn build_ui(
                 set_mono = create_control("BUTTON", &t("Mono Audio (sum stereo channels)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 102, 420, 24, pg2, IDC_SET_MONO, font);
                 set_normalize = create_control("BUTTON", &t("Loudness Normalization"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 132, 420, 24, pg2, IDC_SET_NORMALIZE, font);
                 set_vocal = create_control("BUTTON", &t("Vocal Clarity Mode"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 162, 420, 24, pg2, IDC_SET_VOCAL, font);
-                set_night = create_control("BUTTON", &t("Night Listening Mode"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 192, 420, 24, pg2, IDC_SET_NIGHT, font);
                 checkbox_set(set_spatial, settings.spatial_audio_enabled);
                 checkbox_set(set_eq, settings.equalizer_enabled);
                 checkbox_set(set_lossless, settings.lossless_mode);
                 checkbox_set(set_mono, settings.mono_audio);
                 checkbox_set(set_normalize, settings.audio_normalization);
                 checkbox_set(set_vocal, settings.vocal_clarity_enabled);
-                checkbox_set(set_night, settings.night_mode_enabled);
 
-                set_bass_lbl = create_control("STATIC", &format!("{} ({}%):", t("Bass Boost"), settings.bass_boost), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 232, 165, 22, pg2, 0, font);
-                set_bass = create_control("msctls_trackbar32", &t("Bass Boost"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 180, 228, 260, 28, pg2, IDC_SET_BASS, font);
+                set_bass_lbl = create_control("STATIC", &format!("{} ({}%):", t("Bass Boost"), settings.bass_boost), WS_CHILD | WS_VISIBLE, WINDOW_EX_STYLE(0), 8, 202, 165, 22, pg2, 0, font);
+                set_bass = create_control("msctls_trackbar32", &t("Bass Boost"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, WINDOW_EX_STYLE(0), 180, 198, 260, 28, pg2, IDC_SET_BASS, font);
                 trackbar_setup(set_bass, 0, 100, settings.bass_boost);
 
-                create_control("BUTTON", &t("Open 10-Band Equalizer..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 274, 210, 30, pg2, IDC_SET_OPEN_EQ, font);
-                create_control("BUTTON", &t("Open Spatial Audio & DSP..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 228, 274, 220, 30, pg2, IDC_SET_OPEN_SPATIAL, font);
+                create_control("BUTTON", &t("Open 10-Band Equalizer..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 8, 244, 210, 30, pg2, IDC_SET_OPEN_EQ, font);
+                create_control("BUTTON", &t("Open Spatial Audio & DSP..."), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), 228, 244, 220, 30, pg2, IDC_SET_OPEN_SPATIAL, font);
                 set_pages.push(pg2);
                 set_page_first_ctrl.push(set_spatial);
 
@@ -1596,9 +1571,7 @@ fn build_ui(
                         combobox_set_sel(set_verbosity, i);
                     }
                 }
-                set_ducking = create_control("BUTTON", &t("Smart NVDA Audio Ducking (lower music while screen reader speaks)"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 52, 540, 24, pg3, IDC_SET_DUCKING, font);
-                set_player_shortcuts = create_control("BUTTON", &t("Enable player keyboard shortcuts"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 84, 420, 24, pg3, IDC_SET_PLAYER_SHORTCUTS, font);
-                checkbox_set(set_ducking, settings.nvda_ducking_enabled);
+                set_player_shortcuts = create_control("BUTTON", &t("Enable player keyboard shortcuts"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), WINDOW_EX_STYLE(0), 8, 52, 420, 24, pg3, IDC_SET_PLAYER_SHORTCUTS, font);
                 checkbox_set(set_player_shortcuts, settings.enable_player_shortcuts);
                 set_pages.push(pg3);
                 set_page_first_ctrl.push(set_verbosity);
@@ -1800,11 +1773,9 @@ fn build_ui(
         set_mono,
         set_normalize,
         set_vocal,
-        set_night,
         set_bass,
         set_bass_lbl,
         set_verbosity,
-        set_ducking,
         set_player_shortcuts,
         set_sfx,
         set_sfx_vol,
@@ -2092,7 +2063,6 @@ impl MainUi {
         checkbox_set(self.set_mono, s.mono_audio);
         checkbox_set(self.set_normalize, s.audio_normalization);
         checkbox_set(self.set_vocal, s.vocal_clarity_enabled);
-        checkbox_set(self.set_night, s.night_mode_enabled);
         trackbar_set_pos(self.set_bass, s.bass_boost);
         set_text(self.set_bass_lbl, &format!("{} ({}%):", t("Bass Boost"), s.bass_boost));
 
@@ -2100,7 +2070,6 @@ impl MainUi {
         if let Some(i) = verbs.iter().position(|&v| v == s.nvda_verbosity) {
             combobox_set_sel(self.set_verbosity, i);
         }
-        checkbox_set(self.set_ducking, s.nvda_ducking_enabled);
         checkbox_set(self.set_player_shortcuts, s.enable_player_shortcuts);
 
         checkbox_set(self.set_sfx, s.sound_effects_enabled);
@@ -3145,15 +3114,13 @@ impl MainUi {
             off_txt.clone()
         };
         let line = format!(
-            "Spatial: {} | EQ: {} | Bass: {}% | Vocal: {} | Night: {} | Mono: {} | Lossless: {} | Ducking: {} | Repeat: {} | Shuffle: {} | {}",
+            "Spatial: {} | EQ: {} | Bass: {}% | Vocal: {} | Mono: {} | Lossless: {} | Repeat: {} | Shuffle: {} | {}",
             spatial_label,
             if s.equalizer_enabled { &on_txt } else { &off_txt },
             s.bass_boost,
             if s.vocal_clarity_enabled { &on_txt } else { &off_txt },
-            if s.night_mode_enabled { &on_txt } else { &off_txt },
             if s.mono_audio { &on_txt } else { &off_txt },
             if s.lossless_mode { &on_txt } else { &off_txt },
-            if s.nvda_ducking_enabled { &on_txt } else { &off_txt },
             rep,
             if s.shuffle_mode { &on_txt } else { &off_txt },
             ab
@@ -4203,8 +4170,6 @@ impl MainUi {
                     (CMD_TOGGLE_LOSSLESS, t("Audio: Toggle Lossless Bit-Perfect Mode (Ctrl+Shift+L)")),
                     (CMD_CYCLE_BASS, t("Audio: Cycle Bass Boost (Ctrl+Shift+B)")),
                     (CMD_TOGGLE_VOCAL, t("Audio: Toggle Vocal Clarity (Ctrl+Shift+V)")),
-                    (CMD_TOGGLE_NIGHT, t("Audio: Toggle Night Listening Mode (Ctrl+Shift+N)")),
-                    (CMD_TOGGLE_DUCKING, t("Audio: Toggle NVDA Audio Ducking (Ctrl+Shift+D)")),
                     (CMD_TOGGLE_AB_LOOP, t("Playback: Set / Clear A-B Loop (Ctrl+Shift+A)")),
                     (CMD_SLEEP_TIMER, t("Playback: Open Sleep Timer (Ctrl+Shift+Z)")),
                     (CMD_OPEN_QUEUE, t("Playback: Open Up-Next Queue (Ctrl+Shift+Q)")),
@@ -4486,29 +4451,6 @@ impl MainUi {
                 self.refresh_player_flags();
                 nvda::speak(&t(if on { "Vocal Clarity On" } else { "Vocal Clarity Off" }));
             }
-            CMD_TOGGLE_NIGHT => {
-                let on = {
-                    let mut st = self.state.lock().unwrap();
-                    st.settings.night_mode_enabled = !st.settings.night_mode_enabled;
-                    st.sync_dsp_from_settings();
-                    save_settings_debounced(&st.settings);
-                    st.settings.night_mode_enabled
-                };
-                self.refresh_player_flags();
-                nvda::speak(&t(if on { "Night Listening Mode On" } else { "Night Listening Mode Off" }));
-            }
-            CMD_TOGGLE_DUCKING => {
-                let on = {
-                    let mut st = self.state.lock().unwrap();
-                    st.settings.nvda_ducking_enabled = !st.settings.nvda_ducking_enabled;
-                    let on = st.settings.nvda_ducking_enabled;
-                    st.nvda_ducking_flag.store(on, Ordering::Relaxed);
-                    save_settings_debounced(&st.settings);
-                    on
-                };
-                self.refresh_player_flags();
-                nvda::speak(&t(if on { "NVDA Audio Ducking On" } else { "NVDA Audio Ducking Off" }));
-            }
             CMD_TOGGLE_AB_LOOP => {
                 let msg = {
                     let mut st = self.state.lock().unwrap();
@@ -4717,9 +4659,6 @@ impl MainUi {
                         if s.vocal_clarity_enabled {
                             active.push(t("Vocal Clarity"));
                         }
-                        if s.night_mode_enabled {
-                            active.push(t("Night Mode"));
-                        }
                         if s.audio_normalization {
                             active.push(t("Normalization"));
                         }
@@ -4903,8 +4842,6 @@ impl MainUi {
                     t("Ctrl+Shift+L: Toggle Lossless Bit-Perfect Mode"),
                     t("Ctrl+Shift+B: Cycle Bass Boost"),
                     t("Ctrl+Shift+V: Toggle Vocal Clarity"),
-                    t("Ctrl+Shift+N: Toggle Night Listening Mode"),
-                    t("Ctrl+Shift+D: Toggle NVDA Audio Ducking"),
                     t("Ctrl+Shift+A: Set / Clear A-B Loop"),
                     t("Ctrl+Shift+Z: Sleep Timer"),
                     t("Ctrl+Shift+Q: Up-Next Queue"),
@@ -5597,8 +5534,6 @@ impl MainUi {
             | IDC_SET_MONO
             | IDC_SET_NORMALIZE
             | IDC_SET_VOCAL
-            | IDC_SET_NIGHT
-            | IDC_SET_DUCKING
             | IDC_SET_PLAYER_SHORTCUTS
             | IDC_SET_SFX => {
                 self.save_settings_from_ui(false);
@@ -6219,14 +6154,12 @@ impl MainUi {
             st.settings.mono_audio = checkbox_get(self.set_mono);
             st.settings.audio_normalization = checkbox_get(self.set_normalize);
             st.settings.vocal_clarity_enabled = checkbox_get(self.set_vocal);
-            st.settings.night_mode_enabled = checkbox_get(self.set_night);
             st.settings.bass_boost = bass;
 
             if let Some(&v) = verbs.get(verb_idx) {
                 st.settings.nvda_verbosity = v.to_string();
                 nvda::set_verbosity(v);
             }
-            st.settings.nvda_ducking_enabled = checkbox_get(self.set_ducking);
             let shortcuts_on = checkbox_get(self.set_player_shortcuts);
             st.settings.enable_player_shortcuts = shortcuts_on;
             self.player_shortcuts_enabled.set(shortcuts_on);

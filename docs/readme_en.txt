@@ -96,7 +96,7 @@ Below the main controls are your audio and playback tools:
 - Shuffle (Ctrl + S) and Repeat (Ctrl + R): Toggle shuffle or cycle between Repeat Off, Repeat One, and Repeat All.
 - Mono Audio (Ctrl + M): Forces stereo audio into a single mono channel.
 - Spatial Audio (Ctrl + Shift + S to toggle, Ctrl + Shift + E for settings): Widen the soundstage and add room depth in real time at 48 kHz using five presets (Subtle Air, Studio Wide, Concert Hall, 3D Headphones, Ultra Wide) or live Width (100-250%), Room Size (0-100%), and 3D Depth (0-100%) sliders.
-- Enhanced DSP Toggles: Cycle Bass Boost (Ctrl + Shift + B), toggle Vocal Clarity (Ctrl + Shift + V), toggle Night Listening Mode (Ctrl + Shift + N), and toggle Smart NVDA Audio Ducking (Ctrl + Shift + D) so music gently lowers while NVDA speaks.
+- Enhanced DSP Toggles: Cycle Bass Boost (Ctrl + Shift + B) and toggle Vocal Clarity (Ctrl + Shift + V).
 - Playback Utilities: Set A-B Loop points (Ctrl + Shift + A), open Sleep Timer with fade-out (Ctrl + Shift + Z), manage your Up-Next Queue (Ctrl + Shift + Q), jump between Chapters (Ctrl + H, Ctrl + [ / Ctrl + ]), or open Bookmarks (Ctrl + B) to save and revisit timestamps with notes.
 - Show Video: By default, Tunevia streams audio only to save bandwidth and RAM. Click Show Video when you want to watch the video in a separate Video Player window, and close it to return cleanly to audio-only playback.
 

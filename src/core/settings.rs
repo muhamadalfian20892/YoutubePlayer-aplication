@@ -228,10 +228,6 @@ pub struct AppSettings {
     #[serde(default)]
     pub vocal_clarity_enabled: bool,
     #[serde(default)]
-    pub night_mode_enabled: bool,
-    #[serde(default)]
-    pub nvda_ducking_enabled: bool,
-    #[serde(default)]
     pub equalizer_enabled: bool,
     #[serde(default = "default_preamp")]
     pub equalizer_preamp: i32,
@@ -363,8 +359,6 @@ impl Default for AppSettings {
             prefer_high_bitrate_audio: true,
             bass_boost: DEFAULT_BASS_BOOST,
             vocal_clarity_enabled: false,
-            night_mode_enabled: false,
-            nvda_ducking_enabled: false,
             equalizer_enabled: false,
             equalizer_preamp: DEFAULT_PREAMP_PERCENT,
             equalizer_bands: default_eq_bands(),
@@ -454,6 +448,8 @@ impl AppSettings {
         self.tab_order.retain(|t| t != "stats");
         self.visible_tabs.retain(|t| t != "stats");
         self.enabled_features.remove("stats");
+        self.extra.remove("night_mode_enabled");
+        self.extra.remove("nvda_ducking_enabled");
         super::features::sync_all_features(self);
     }
 
@@ -614,6 +610,29 @@ mod tests {
         assert!(!loaded.visible_tabs.iter().any(|t| t == "stats"));
         assert!(!loaded.enabled_features.contains_key("stats"));
         assert!(loaded.extra.contains_key("play_counts"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn strips_removed_night_mode_and_ducking_keys() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("tunevia_removed_keys_test_{}.json", std::process::id()));
+        let raw = r#"{
+            "night_mode_enabled": true,
+            "nvda_ducking_enabled": true,
+            "custom_legacy_key": "kept"
+        }"#;
+        fs::write(&path, raw).unwrap();
+
+        let loaded = load_settings_from(&path);
+        assert!(!loaded.extra.contains_key("night_mode_enabled"));
+        assert!(!loaded.extra.contains_key("nvda_ducking_enabled"));
+        assert!(loaded.extra.contains_key("custom_legacy_key"));
+
+        save_settings_to(&path, &loaded).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("night_mode_enabled"));
+        assert!(!saved.contains("nvda_ducking_enabled"));
         let _ = fs::remove_file(&path);
     }
 

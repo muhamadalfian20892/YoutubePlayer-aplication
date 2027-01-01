@@ -1235,12 +1235,6 @@ msgstr "Ubah Penguatan Bass"
 msgid "Toggle Vocal Clarity Mode"
 msgstr "Nyalakan/Matikan Mode Kejernihan Vokal"
 
-msgid "Toggle Night Listening Mode"
-msgstr "Nyalakan/Matikan Mode Mendengarkan Malam"
-
-msgid "Toggle Screen Reader Audio Ducking"
-msgstr "Nyalakan/Matikan Peredaman Musik Pembaca Layar"
-
 msgid "Toggle Lossless Bit-Perfect Mode"
 msgstr "Nyalakan/Matikan Mode Lossless Bit-Perfect"
 
@@ -1255,12 +1249,6 @@ msgstr "Lossless Bit-Perfect"
 
 msgid "Vocal Clarity"
 msgstr "Kejernihan Vokal"
-
-msgid "Night Mode"
-msgstr "Mode Malam"
-
-msgid "NVDA Ducking"
-msgstr "Peredaman NVDA"
 
 msgid "Standard"
 msgstr "Standar"
@@ -1297,18 +1285,6 @@ msgstr "Mode Kejernihan Vokal diaktifkan."
 
 msgid "Vocal Clarity mode disabled."
 msgstr "Mode Kejernihan Vokal dimatikan."
-
-msgid "Night Listening mode enabled."
-msgstr "Mode Mendengarkan Malam diaktifkan."
-
-msgid "Night Listening mode disabled."
-msgstr "Mode Mendengarkan Malam dimatikan."
-
-msgid "Screen reader audio ducking enabled."
-msgstr "Peredaman musik saat pembaca layar berbicara diaktifkan."
-
-msgid "Screen reader audio ducking disabled."
-msgstr "Peredaman musik saat pembaca layar berbicara dimatikan."
 
 msgid "Loop point A set at {}."
 msgstr "Titik loop A diatur pada {}."
@@ -1521,12 +1497,6 @@ msgstr "Audio: Nyalakan/Matikan Mode Lossless Bit-Perfect (Ctrl+Shift+L)"
 msgid "Audio: Toggle Mono Audio (Ctrl+M)"
 msgstr "Audio: Nyalakan/Matikan Audio Mono (Ctrl+M)"
 
-msgid "Audio: Toggle NVDA Audio Ducking (Ctrl+Shift+D)"
-msgstr "Audio: Nyalakan/Matikan Peredaman Audio NVDA (Ctrl+Shift+D)"
-
-msgid "Audio: Toggle Night Listening Mode (Ctrl+Shift+N)"
-msgstr "Audio: Nyalakan/Matikan Mode Mendengarkan Malam (Ctrl+Shift+N)"
-
 msgid "Audio: Toggle Spatial Audio (Ctrl+Shift+S)"
 msgstr "Audio: Nyalakan/Matikan Spatial Audio (Ctrl+Shift+S)"
 
@@ -1737,17 +1707,11 @@ msgstr "Ctrl+Shift+A: Atur / Hapus Loop A-B"
 msgid "Ctrl+Shift+B: Cycle Bass Boost"
 msgstr "Ctrl+Shift+B: Ubah Penguatan Bass"
 
-msgid "Ctrl+Shift+D: Toggle NVDA Audio Ducking"
-msgstr "Ctrl+Shift+D: Nyalakan/Matikan Peredaman Audio NVDA"
-
 msgid "Ctrl+Shift+H: Search History"
 msgstr "Ctrl+Shift+H: Riwayat Pencarian"
 
 msgid "Ctrl+Shift+L: Toggle Lossless Bit-Perfect Mode"
 msgstr "Ctrl+Shift+L: Nyalakan/Matikan Mode Lossless Bit-Perfect"
-
-msgid "Ctrl+Shift+N: Toggle Night Listening Mode"
-msgstr "Ctrl+Shift+N: Nyalakan/Matikan Mode Mendengarkan Malam"
 
 msgid "Ctrl+Shift+Q: Up-Next Queue"
 msgstr "Ctrl+Shift+Q: Antrean Putar Berikutnya"
@@ -2166,12 +2130,6 @@ msgstr "Pemutar Musik"
 msgid "Music Player: Fast, lightweight setup focused on YouTube search and playback."
 msgstr "Pemutar Musik: Pengaturan cepat dan ringan yang fokus pada pencarian dan pemutaran YouTube."
 
-msgid "NVDA Audio Ducking Off"
-msgstr "Peredaman Audio NVDA Nonaktif"
-
-msgid "NVDA Audio Ducking On"
-msgstr "Peredaman Audio NVDA Aktif"
-
 msgid "NVDA Verbosity Level:"
 msgstr "Tingkat Pengumuman NVDA:"
 
@@ -2189,15 +2147,6 @@ msgstr "Berikutnya"
 
 msgid "Next Track"
 msgstr "Lagu Berikutnya"
-
-msgid "Night Listening Mode"
-msgstr "Mode Mendengarkan Malam"
-
-msgid "Night Listening Mode Off"
-msgstr "Mode Mendengarkan Malam Nonaktif"
-
-msgid "Night Listening Mode On"
-msgstr "Mode Mendengarkan Malam Aktif"
 
 msgid "No active track."
 msgstr "Tidak ada lagu yang aktif."
@@ -2766,9 +2715,6 @@ msgstr "Timer tidur selesai. Pemutaran dijeda."
 msgid "Sleep timer stopped playback at end of track."
 msgstr "Timer tidur menghentikan pemutaran di akhir lagu."
 
-msgid "Smart NVDA Audio Ducking (lower music while screen reader speaks)"
-msgstr "Peredaman Audio NVDA Cerdas (pelankan musik saat pembaca layar berbicara)"
-
 msgid "Song Title:"
 msgstr "Judul Lagu:"
 
@@ -2885,12 +2831,6 @@ msgstr "Nyalakan/Matikan Lossless Bit-Perfect\tCtrl+Shift+L"
 
 msgid "Toggle Mono Audio\tCtrl+M"
 msgstr "Nyalakan/Matikan Audio Mono\tCtrl+M"
-
-msgid "Toggle NVDA Audio Ducking\tCtrl+Shift+D"
-msgstr "Nyalakan/Matikan Peredaman Audio NVDA\tCtrl+Shift+D"
-
-msgid "Toggle Night Listening\tCtrl+Shift+N"
-msgstr "Nyalakan/Matikan Mode Mendengarkan Malam\tCtrl+Shift+N"
 
 msgid "Toggle Shuffle\tCtrl+S"
 msgstr "Nyalakan/Matikan Acak\tCtrl+S"
