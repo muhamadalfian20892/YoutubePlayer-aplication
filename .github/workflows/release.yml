@@ -108,6 +108,8 @@ jobs:
               if ($LASTEXITCODE -ge 8) { throw "Copying failed for $upgrade" }
               if ((Get-Content "$app/portable.dat" -Raw).Trim() -ne 'fixture' -or (Get-Content "$app/youtube_player_settings.json" -Raw | ConvertFrom-Json).volume -ne 19) { throw "$upgrade changed the user's files" }
               Remove-Item "$app/portable.dat", "$app/youtube_player_settings.json"
+              # Older versions had a second copy of the changelog, which the in-app updater leaves behind.
+              Remove-Item "$app/changelog" -Recurse -ErrorAction SilentlyContinue
               if (Compare-Object $wanted (Get-Tree $app)) { throw "$upgrade does not match the full package" }
               Write-Host "Upgrade OK: $upgrade"
               Remove-Item $root -Recurse -Force

@@ -46,7 +46,7 @@ This guide explains how the Tunevia native Windows codebase in the repository ro
 - `RELEASE.md`: Full release packaging, 1.7.5 upgrade path, and `gh release create` guide.
 - `.github/workflows/rust-build.yml`: GitHub Actions CI (`windows-latest`) running `cargo test --verbose`, `cargo build --release --target x86_64-pc-windows-msvc`, and uploading `Tunevia-Rust-Windows-x64`.
 - `locales/id/LC_MESSAGES/messages.po` & `messages.mo`: Bahasa Indonesia gettext catalog (100% UI string coverage).
-- `docs/`: User guides and changelogs (`readme_en.txt`, `readme_id.txt`, `changelog_en.txt`, `changelog_id.txt`), plus `changelog/en.txt`.
+- `docs/`: User guides and changelogs (`readme_en.txt`, `readme_id.txt`, `changelog_en.txt`, `changelog_id.txt`). This is the only place for changelogs.
 - `sound/`: 12 UI earcon audio files (`.wav` / `.mp3`).
 - `libs/`: Tracked `nvdaControllerClient32.dll` and `nvdaControllerClient64.dll`; gitignored runtime binaries (`libvlc.dll`, `libvlccore.dll`, `plugins/`, `ffmpeg.exe`) live here locally.
 - `legacy/`: Archived Python v1.x codebase (`wxPython` + `python-vlc` + PyInstaller). Keep as historical reference only; do not add new features there.
@@ -84,7 +84,7 @@ This guide explains how the Tunevia native Windows codebase in the repository ro
 - Wrap all user-facing strings in `t("...")` (`src/core/i18n.rs`). For text with values use `tf("Added {} to {}", &[&title, &name])`, never `format!("...")`, because a formatted string is never found in the catalog.
 - When adding or modifying UI strings, update `locales/id/LC_MESSAGES/messages.po` and recompile `locales/id/LC_MESSAGES/messages.mo` so Bahasa Indonesia stays at 100% coverage.
 - Language switches in Settings must refresh both active UI controls and the Win32 menu bar.
-- Keep user-facing changelogs (`docs/changelog_en.txt`, `docs/changelog_id.txt`, `changelog/en.txt`) in the personal, tab-indented narrative style used for v2.0.0.
+- Keep user-facing changelogs (`docs/changelog_en.txt`, `docs/changelog_id.txt`) in the personal, tab-indented narrative style used for v2.0.0.
 
 ## Runtime Assets Layout
 
@@ -96,7 +96,6 @@ When distributing `Tunevia.exe`, place these siblings next to the executable:
 - `locales/id/LC_MESSAGES/messages.mo`
 - `sound/*.wav`, `sound/*.mp3`
 - `docs/readme_en.txt`, `docs/readme_id.txt`, `docs/changelog_en.txt`, `docs/changelog_id.txt`
-- `changelog/en.txt`
 
 `yt-dlp.exe` is auto-downloaded to `%APPDATA%/tunevia/yt-dlp.exe` (or `data/yt-dlp.exe` in portable mode) on first download or fallback stream if not already present.
 

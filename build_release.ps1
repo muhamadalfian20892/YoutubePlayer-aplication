@@ -165,7 +165,6 @@ $localesDir = Join-Path $RustRoot "locales"
 $idMoPath = Join-Path $localesDir "id\LC_MESSAGES\messages.mo"
 $soundDir = Join-Path $RustRoot "sound"
 $docsDir = Join-Path $RustRoot "docs"
-$changelogDir = Join-Path $RustRoot "changelog"
 $licensesDir = Join-Path $RustRoot "licenses"
 $licensePath = Join-Path $RustRoot "LICENSE"
 
@@ -202,8 +201,7 @@ if (-not (Test-Path -LiteralPath $idMoPath -PathType Leaf)) {
 
 foreach ($dirCheck in @(
     @{ Path = $soundDir; Label = "sound\" },
-    @{ Path = $docsDir; Label = "docs\" },
-    @{ Path = $changelogDir; Label = "changelog\" }
+    @{ Path = $docsDir; Label = "docs\" }
 )) {
     if (-not (Test-Path -LiteralPath $dirCheck.Path -PathType Container)) {
         $missing.Add($dirCheck.Label)
@@ -243,9 +241,8 @@ $stagePluginsDir = Join-Path $stageLibsDir "plugins"
 $stageLocalesDir = Join-Path $StageAppDir "locales"
 $stageSoundDir = Join-Path $StageAppDir "sound"
 $stageDocsDir = Join-Path $StageAppDir "docs"
-$stageChangelogDir = Join-Path $StageAppDir "changelog"
 
-foreach ($d in @($StageAppDir, $stageLibsDir, $stagePluginsDir, $stageLocalesDir, $stageSoundDir, $stageDocsDir, $stageChangelogDir)) {
+foreach ($d in @($StageAppDir, $stageLibsDir, $stagePluginsDir, $stageLocalesDir, $stageSoundDir, $stageDocsDir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
@@ -287,11 +284,10 @@ Get-ChildItem -LiteralPath $localesDir -Recurse -File -Filter "*.mo" | ForEach-O
     Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
 }
 
-# Copy sound, docs, and changelog assets (excluding *.log)
+# Copy sound and docs assets (excluding *.log)
 foreach ($pair in @(
     @{ Src = $soundDir; Dst = $stageSoundDir },
-    @{ Src = $docsDir; Dst = $stageDocsDir },
-    @{ Src = $changelogDir; Dst = $stageChangelogDir }
+    @{ Src = $docsDir; Dst = $stageDocsDir }
 )) {
     $srcBaseLen = (Resolve-Path -LiteralPath $pair.Src).Path.TrimEnd('\', '/').Length + 1
     Get-ChildItem -LiteralPath $pair.Src -Recurse -File | Where-Object { $_.Extension -ne ".log" } | ForEach-Object {
@@ -393,7 +389,8 @@ foreach ($base in $BaseZip) {
                 $stream.Dispose()
             }
         }
-        $removed = @($previous.Keys | Where-Object { -not $current.ContainsKey($_) })
+        # Versions up to 2.0.4 had a second copy of the changelog, which may stay behind.
+        $removed = @($previous.Keys | Where-Object { -not $current.ContainsKey($_) -and $_ -ne "Tunevia/changelog/en.txt" })
     } finally {
         $archive.Dispose()
     }

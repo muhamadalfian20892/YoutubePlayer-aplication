@@ -52,6 +52,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 ; Remove legacy 1.7.5 PyInstaller _internal directory on upgrade.
 ; User data in %APPDATA%\tunevia and portable files (portable.dat, data\, cookies.txt) are untouched.
 Type: filesandordirs; Name: "{app}\_internal"
+; The changelogs are in the docs folder since 2.1.0.
+Type: files; Name: "{app}\changelog\en.txt"
+Type: dirifempty; Name: "{app}\changelog"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
