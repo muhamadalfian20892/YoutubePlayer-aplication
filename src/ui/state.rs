@@ -260,6 +260,12 @@ impl AppState {
         st
     }
 
+    /// A live broadcast has no total length, and LibVLC only reports how much of it can be replayed.
+    pub fn is_live(&self) -> bool {
+        self.current_track.as_ref().is_some_and(|track| track.duration == 0)
+            && self.current_stream_url.as_deref().is_some_and(|url| url.contains("m3u8"))
+    }
+
     pub fn dsp_params(&self) -> DspParams {
         let mut eq_bands = [0.0f32; 10];
         for (dst, &src) in eq_bands

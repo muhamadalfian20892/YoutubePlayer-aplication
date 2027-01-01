@@ -3506,3 +3506,6 @@ msgstr "Channel untuk video ini tidak ditemukan."
 
 msgid "Sign in to see your recommendations, subscriptions, playlists, and history."
 msgstr "Masuk untuk melihat rekomendasi, subscription, playlist, dan histori kamu."
+
+msgid "Live"
+msgstr "Langsung"

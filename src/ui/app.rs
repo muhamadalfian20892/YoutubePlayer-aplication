@@ -3968,9 +3968,11 @@ impl MainUi {
                 unsafe {
                     SendMessageW(self.pl_seek, TBM_SETPOS, WPARAM(1), LPARAM(pct));
                 }
-                set_text(self.pl_time, &format!("{} / {}", format_time_ms(display_pos), format_time_ms(len)));
+                let is_live = st.is_live();
+                let total = if is_live { t("Live") } else { format_time_ms(len) };
+                set_text(self.pl_time, &format!("{} / {}", format_time_ms(display_pos), total));
 
-                if st.settings.remember_playback_position && pos > 5000 {
+                if st.settings.remember_playback_position && pos > 5000 && !is_live {
                     if let Some(url) = st.current_track.as_ref().map(|t| t.url.clone()) {
                         st.settings.playback_positions.insert(url, pos);
                     }
@@ -4772,7 +4774,12 @@ impl MainUi {
                 let msg = {
                     let st = self.state.lock().unwrap();
                     st.vlc.as_ref().map(|vlc| {
-                        tf("{} of {}", &[&format_time_ms(vlc.get_time_ms()), &format_time_ms(vlc.get_length_ms())])
+                        let position = format_time_ms(vlc.get_time_ms());
+                        if st.is_live() {
+                            format!("{}, {}", position, t("Live"))
+                        } else {
+                            tf("{} of {}", &[&position, &format_time_ms(vlc.get_length_ms())])
+                        }
                     })
                 };
                 if let Some(m) = msg {
@@ -4797,7 +4804,7 @@ impl MainUi {
                             PlayerState::Stopped => t("Stopped"),
                             _ => t("Idle"),
                         };
-                        let time_info = if len_ms > 0 && pos_ms >= 0 {
+                        let time_info = if len_ms > 0 && pos_ms >= 0 && !st.is_live() {
                             let pct = ((pos_ms as f64 / len_ms as f64) * 100.0).clamp(0.0, 100.0).round() as i32;
                             let rem = (len_ms - pos_ms).max(0);
                             tf("{} of {} ({}%, {} remaining)", &[&format_time_ms(pos_ms), &format_time_ms(len_ms), &pct, &format_time_ms(rem)])
