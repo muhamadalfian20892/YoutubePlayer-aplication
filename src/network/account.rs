@@ -1,9 +1,9 @@
 //! Signed-in YouTube account: session storage, library pages, and actions such as Like and Subscribe.
 //!
-//! The normal way to sign in is a code that the user approves in their browser (`tv_account`), and it
-//! covers every page and action here. Videos that YouTube restricts need a browser session as well. For
-//! that, Google's own sign-in page runs in a separate window (`browser_login`). Tunevia never sees the
-//! password in either case, and what it keeps is encrypted for the current Windows user.
+//! The normal way to sign in is a code that the user approves in their browser (`tv_account`). When
+//! YouTube offers no code, Google's own sign-in page runs in a separate window (`browser_login`), and a
+//! cookies.txt file works too. Either one covers everything here, restricted videos included. Tunevia
+//! never sees the password, and what it keeps is encrypted for the current Windows user.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,8 +32,8 @@ const RENEW_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Returned by every call when YouTube no longer accepts the saved session.
 pub const ERR_SIGNED_OUT: &str = "Your YouTube sign-in has expired. Please sign in again.";
 pub const ERR_NOT_ALLOWED: &str = "YouTube does not allow this with your account.";
-/// Shown when the account is signed in, but without the browser session that restricted videos need.
-pub const ERR_NEEDS_BROWSER_SESSION: &str = "This video needs one more sign-in. Press Unlock Restricted Videos on the My YouTube tab, then play it again.";
+/// The last TV app that gets complete streams. Newer ones only get YouTube's own streaming protocol.
+pub(super) const TV_PLAYER_VERSION: &str = "5.20260114";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -203,7 +203,7 @@ pub fn is_signed_in() -> bool {
     tv_account::is_signed_in() || has_browser_session()
 }
 
-/// Whether restricted videos can be opened with the account.
+/// Whether the sign-in can also be handed to yt-dlp, which only works with cookies.
 pub fn has_browser_session() -> bool {
     current_session().is_some()
 }
@@ -218,10 +218,6 @@ pub fn account_name() -> String {
 /// Forgets the account on this computer, including what the sign-in window remembers.
 pub fn sign_out() {
     tv_account::sign_out();
-    forget_browser_session();
-}
-
-fn forget_browser_session() {
     *session_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
     let _ = fs::remove_file(session_path());
     std::thread::spawn(|| {
@@ -385,7 +381,7 @@ pub fn sign_in_with_google(on_step: impl Fn(SignInStep)) -> Result<String, Strin
 }
 
 /// Signs in with Google's own page in a separate browser window. Blocks until the user is done.
-pub fn sign_in_with_browser() -> Result<String, String> {
+fn sign_in_with_browser() -> Result<String, String> {
     sign_in_with_cookies(super::browser_login::sign_in(&browser_profile_dir())?)
 }
 
@@ -448,15 +444,28 @@ pub(super) fn find_key<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
-fn post(session: &Session, endpoint: &str, mut payload: Value) -> Result<Value, String> {
+/// The YouTube app that a request claims to come from.
+struct App<'a> {
+    name: &'a str,
+    id: &'a str,
+    version: &'a str,
+    user_agent: &'a str,
+}
+
+fn post(session: &Session, endpoint: &str, payload: Value) -> Result<Value, String> {
     let version = if session.client_version.is_empty() {
         FALLBACK_CLIENT_VERSION
     } else {
         &session.client_version
     };
+    post_as(session, &App { name: "WEB", id: "1", version, user_agent: UA }, endpoint, payload)
+}
+
+fn post_as(session: &Session, app: &App, endpoint: &str, mut payload: Value) -> Result<Value, String> {
+    let version = app.version;
     payload["context"] = json!({
         "client": {
-            "clientName": "WEB",
+            "clientName": app.name,
             "clientVersion": version,
             "hl": "en",
             "visitorData": session.visitor_data
@@ -470,7 +479,8 @@ fn post(session: &Session, endpoint: &str, mut payload: Value) -> Result<Value, 
         .header("Origin", ORIGIN)
         .header("X-Origin", ORIGIN)
         .header("X-Goog-AuthUser", index)
-        .header("X-Youtube-Client-Name", "1")
+        .header("User-Agent", app.user_agent)
+        .header("X-Youtube-Client-Name", app.id)
         .header("X-Youtube-Client-Version", version);
     if !session.visitor_data.is_empty() {
         req = req.header("X-Goog-Visitor-Id", &session.visitor_data);
@@ -514,28 +524,64 @@ fn call(endpoint: &str, payload: Value) -> Result<Value, String> {
 }
 
 fn call_with_cookies(endpoint: &str, payload: Value) -> Result<Value, String> {
+    with_cookies(|session| post(session, endpoint, payload.clone()))
+}
+
+/// Runs a request, and runs it again when an expired session could be renewed.
+fn with_cookies(request: impl Fn(&Session) -> Result<Value, String>) -> Result<Value, String> {
     let session = current_session().ok_or("Sign in to your YouTube account first.")?;
-    match post(&session, endpoint, payload.clone()) {
+    match request(&session) {
         Err(e) if e == ERR_SIGNED_OUT => {
             renew_session(&session)?;
-            let session = current_session().ok_or(ERR_SIGNED_OUT)?;
-            post(&session, endpoint, payload)
+            request(&current_session().ok_or(ERR_SIGNED_OUT)?)
         }
         result => result,
     }
 }
 
+fn call_tv_app(version: &str, endpoint: &str, payload: Value) -> Result<Value, String> {
+    if tv_account::is_signed_in() {
+        return tv_account::call_as(version, endpoint, &payload);
+    }
+    let app = App { name: "TVHTML5", id: "7", version, user_agent: tv_account::TV_UA };
+    with_cookies(|session| post_as(session, &app, endpoint, payload.clone()))
+}
+
+/// Asks for a video with the account. Its streams still have to be unlocked by `player_script`, whose
+/// player has the version number `timestamp`.
+pub(super) fn request_video(video_id: &str, timestamp: u64) -> Result<Value, String> {
+    call_tv_app(
+        TV_PLAYER_VERSION,
+        "player",
+        json!({
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "playbackContext": { "contentPlaybackContext": {
+                "html5Preference": "HTML5_PREF_WANTS",
+                "signatureTimestamp": timestamp
+            } }
+        }),
+    )
+}
+
+/// Title and channel of a video, which the TV player leaves out.
+pub(super) fn video_details(video_id: &str) -> Option<(String, String)> {
+    let val = call_tv_app(tv_account::FALLBACK_CLIENT_VERSION, "next", json!({ "videoId": video_id })).ok()?;
+    parse_video_details(&val)
+}
+
+fn parse_video_details(val: &Value) -> Option<(String, String)> {
+    let video = find_key(val, "videoMetadataRenderer")?;
+    let title = runs_text(video.get("title")?);
+    let owner = find_key(video, "videoOwnerRenderer").and_then(|o| o.get("title")).map(runs_text).unwrap_or_default();
+    (!title.is_empty()).then_some((title, owner))
+}
+
 /// Checks that the sign-in still works and returns it as a yt-dlp option. It is meant for yt-dlp's
 /// standard input only, so the cookies are never written to disk or visible in the process list.
 pub fn yt_dlp_login() -> Result<String, String> {
-    call_with_cookies("account/account_menu", json!({})).map_err(|e| {
-        if e != ERR_SIGNED_OUT || !tv_account::is_signed_in() {
-            return e;
-        }
-        // The account itself is still fine, so only the session for restricted videos is asked for again.
-        forget_browser_session();
-        ERR_NEEDS_BROWSER_SESSION.to_string()
-    })?;
+    call_with_cookies("account/account_menu", json!({}))?;
     let session = current_session().ok_or(ERR_SIGNED_OUT)?;
     Ok(yt_dlp_login_option(&session.cookies))
 }
@@ -823,6 +869,16 @@ mod tests {
 
     fn cookies(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn reads_title_and_channel_from_the_tv_page() {
+        let val = json!({ "contents": [{ "videoMetadataRenderer": {
+            "title": { "runs": [{ "text": "Trailer" }] },
+            "owner": { "videoOwnerRenderer": { "title": { "runs": [{ "text": "The Witcher" }] } } }
+        } }] });
+        assert_eq!(parse_video_details(&val), Some(("Trailer".to_string(), "The Witcher".to_string())));
+        assert_eq!(parse_video_details(&json!({})), None);
     }
 
     #[test]

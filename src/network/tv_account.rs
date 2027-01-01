@@ -1,8 +1,8 @@
 //! Google sign-in with a code, the way a TV does it, and the account pages for that kind of sign-in.
 //!
 //! The user approves the code in their normal browser, where they only pick an account they already
-//! use. YouTube accepts this sign-in for its TV pages only. It cannot open restricted videos, so those
-//! still need the browser session in `account.rs`.
+//! use. YouTube accepts this sign-in for its TV pages and its TV player, which also plays the account's
+//! restricted videos (see `player_script.rs`).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,8 +19,8 @@ use crate::core::settings::TrackItem;
 use crate::core::utils::parse_duration_str;
 
 const ORIGIN: &str = "https://www.youtube.com";
-const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
-const FALLBACK_CLIENT_VERSION: &str = "7.20261220.19.00";
+pub const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+pub const FALLBACK_CLIENT_VERSION: &str = "7.20261220.19.00";
 const SCOPE: &str = "http://gdata.youtube.com https://www.googleapis.com/auth/youtube-paid-content";
 const SESSION_FILE: &str = "account-tv.dat";
 /// Marks a channel that YouTube only identifies by a page of its TV app.
@@ -299,6 +299,10 @@ fn access_token(session: &Session, rejected: Option<&str>) -> Result<String, Str
 
 fn request(session: &Session, endpoint: &str, payload: &Value) -> Result<Value, String> {
     let version = if session.client_version.is_empty() { FALLBACK_CLIENT_VERSION } else { &session.client_version };
+    request_as(session, version, endpoint, payload)
+}
+
+fn request_as(session: &Session, version: &str, endpoint: &str, payload: &Value) -> Result<Value, String> {
     let mut body = payload.clone();
     body["context"] = json!({ "client": { "clientName": "TVHTML5", "clientVersion": version, "hl": "en" } });
     let mut rejected: Option<String> = None;
@@ -331,6 +335,12 @@ fn request(session: &Session, endpoint: &str, payload: &Value) -> Result<Value, 
 pub fn call(endpoint: &str, payload: &Value) -> Result<Value, String> {
     let session = current_session().ok_or(ERR_SIGNED_OUT)?;
     request(&session, endpoint, payload)
+}
+
+/// Like [`call`], but as a given version of the TV app.
+pub fn call_as(version: &str, endpoint: &str, payload: &Value) -> Result<Value, String> {
+    let session = current_session().ok_or(ERR_SIGNED_OUT)?;
+    request_as(&session, version, endpoint, payload)
 }
 
 /// Adds a video to the account's watch history, the same way the TV app does when playback starts.

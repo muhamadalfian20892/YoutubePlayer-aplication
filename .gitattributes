@@ -1,0 +1,2 @@
+# Third-party scripts, kept exactly as released.
+src/network/solver/*.js -text linguist-vendored

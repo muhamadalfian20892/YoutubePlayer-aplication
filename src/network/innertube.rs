@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::core::settings::TrackItem;
 use crate::core::utils::{get_youtube_video_id, parse_duration_str};
-use crate::network::stream_proxy;
+use crate::network::{account, player_script, stream_proxy, tv_account};
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
@@ -960,6 +960,143 @@ fn needs_account(val: &Value) -> bool {
     }
 }
 
+/// Gets a video with the signed-in account, with streams that are ready to use.
+fn account_player(video_id: &str) -> Result<Value, String> {
+    std::thread::scope(|scope| {
+        let mut details = None;
+        let mut val = player_script::unlocked(|timestamp| {
+            let val = account::request_video(video_id, timestamp)?;
+            check_account_playability(&val)?;
+            if val.pointer("/videoDetails/title").is_none() {
+                details = Some(scope.spawn(move || account::video_details(video_id)));
+            }
+            Ok(val)
+        })?;
+        if let Some((title, author)) = details.and_then(|d| d.join().ok()).flatten() {
+            if let Some(fields) = val.get_mut("videoDetails").and_then(Value::as_object_mut) {
+                fields.insert("title".to_string(), json!(title));
+                fields.insert("author".to_string(), json!(author));
+            }
+        }
+        Ok(val)
+    })
+}
+
+/// Even an account cannot play everything, for example a members-only video of a channel not joined.
+fn check_account_playability(val: &Value) -> Result<(), String> {
+    let text = |key: &str| val.pointer(&format!("/playabilityStatus/{key}")).and_then(Value::as_str);
+    match text("status") {
+        Some("OK") => Ok(()),
+        _ => Err(text("reason").filter(|r| !r.is_empty()).unwrap_or("YouTube does not allow this with your account.").to_string()),
+    }
+}
+
+/// Resolves audio that only the signed-in account may play.
+pub fn resolve_audio_with_account(
+    video_id: &str,
+    prefer_high_bitrate: bool,
+    preferred_lang: &str,
+) -> Result<FastAudioStream, String> {
+    let val = account_player(video_id)?;
+    if is_segmented_stream(&val) {
+        let mut live = parse_live_stream(&val).ok_or("No playable live stream available")?;
+        live.user_agent = tv_account::TV_UA.to_string();
+        let tracks =
+            fetch_hls_audio_tracks(fast_player_client()?, &live.stream_url, &live.user_agent, prefer_high_bitrate);
+        apply_live_audio_tracks(&mut live, tracks, preferred_lang);
+        return Ok(live);
+    }
+    let mut stream = parse_player_audio_stream_with_lang(&val, prefer_high_bitrate, preferred_lang)
+        .ok_or("YouTube did not send a playable stream for this video.")?;
+    stream.user_agent = tv_account::TV_UA.to_string();
+    if is_stream_playable(&stream.stream_url, &stream.user_agent, stream.content_length) {
+        Ok(stream)
+    } else {
+        Err("YouTube does not serve this stream to the end".to_string())
+    }
+}
+
+/// Resolves a video that only the signed-in account may play.
+pub fn resolve_video_with_account(video_id: &str) -> Result<FastVideoStream, String> {
+    let val = account_player(video_id)?;
+    let mut found = if is_segmented_stream(&val) {
+        parse_live_stream(&val).map(|video| FastVideoStream { video, audio: None })
+    } else {
+        parse_player_split_video_stream(&val)
+    }
+    .ok_or("YouTube did not send a playable stream for this video.")?;
+    for stream in std::iter::once(&mut found.video).chain(found.audio.as_mut()) {
+        stream.user_agent = tv_account::TV_UA.to_string();
+    }
+    let video = &found.video;
+    // A live broadcast has no end that could be checked.
+    if video.content_length.is_none() || is_stream_playable(&video.stream_url, &video.user_agent, video.content_length) {
+        Ok(found)
+    } else {
+        Err("YouTube does not serve this video to the end".to_string())
+    }
+}
+
+/// Describes a video for yt-dlp, which can then download it without an account of its own.
+pub fn account_download_info(video_id: &str) -> Result<Value, String> {
+    let val = account_player(video_id)?;
+    download_info(&val, video_id).ok_or_else(|| "YouTube did not send a playable stream for this video.".to_string())
+}
+
+fn download_info(val: &Value, video_id: &str) -> Option<Value> {
+    if is_segmented_stream(val) {
+        return None;
+    }
+    let number = |format: &Value, key: &str| {
+        format.get(key).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+    };
+    let formats: Vec<Value> = val
+        .pointer("/streamingData/adaptiveFormats")?
+        .as_array()?
+        .iter()
+        .filter(|format| format.get("isDrc").and_then(Value::as_bool) != Some(true))
+        .filter_map(|format| {
+            let url = format.get("url")?.as_str()?;
+            let (kind, codec) = format.get("mimeType")?.as_str()?.split_once("; codecs=\"")?;
+            let codec = codec.trim_end_matches('"');
+            let (media, container) = kind.split_once('/')?;
+            let is_audio = media == "audio";
+            let original = format.pointer("/audioTrack/audioIsDefault").and_then(Value::as_bool) != Some(false);
+            Some(json!({
+                "format_id": number(format, "itag")?.to_string(),
+                "url": url,
+                "protocol": "https",
+                "ext": if is_audio && container == "mp4" { "m4a" } else { container },
+                "acodec": if is_audio { codec } else { "none" },
+                "vcodec": if is_audio { "none" } else { codec },
+                "height": number(format, "height"),
+                "fps": number(format, "fps"),
+                "tbr": number(format, "bitrate")? as f64 / 1000.0,
+                "filesize": number(format, "contentLength"),
+                "language_preference": if original { 10 } else { -10 },
+                "http_headers": { "User-Agent": tv_account::TV_UA },
+                // Larger requests are slowed down to playback speed.
+                "downloader_options": { "http_chunk_size": 10 << 20 }
+            }))
+        })
+        .collect();
+    if formats.is_empty() {
+        return None;
+    }
+    let detail = |key: &str| val.pointer(&format!("/videoDetails/{key}")).and_then(Value::as_str).filter(|s| !s.is_empty());
+    Some(json!({
+        "id": video_id,
+        "title": detail("title").unwrap_or(video_id),
+        "uploader": detail("author"),
+        "duration": detail("lengthSeconds").and_then(|s| s.parse::<u64>().ok()),
+        "extractor": "youtube",
+        "extractor_key": "Youtube",
+        "webpage_url": format!("https://www.youtube.com/watch?v={video_id}"),
+        "thumbnail": format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+        "formats": formats
+    }))
+}
+
 fn should_refresh_visitor_for_playability(val: &Value) -> bool {
     if needs_account(val) {
         return false;
@@ -1119,6 +1256,12 @@ fn refresh_stream_url(video_id: &str, url: &str) -> Option<(String, String)> {
     for _ in 0..=MAX_VISITOR_ROTATIONS {
         let val =
             request_player(client, PlayerClientKind::VisionOs, video_id, &mut visitor_data).ok()?;
+        if needs_account(&val) {
+            let fresh = find_same_format(&account_player(video_id).ok()?, url)?;
+            let agent = tv_account::TV_UA;
+            return is_stream_playable(&fresh, agent, extract_query_u64(&fresh, "clen"))
+                .then(|| (fresh, agent.to_string()));
+        }
         let fresh = find_same_format(&val, url)?;
         if is_stream_playable(&fresh, SAFARI_UA, extract_query_u64(&fresh, "clen")) {
             mark_visitor_verified(&visitor_data);
@@ -2585,6 +2728,70 @@ pub(super) fn collect_video_renderers(val: &Value, out: &mut Vec<TrackItem>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describes_account_videos_for_the_downloader() {
+        let val = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "title": "Trailer", "author": "Studio", "lengthSeconds": "95" },
+            "streamingData": { "adaptiveFormats": [
+                { "itag": 140, "url": "https://a/1", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 130000, "contentLength": "100" },
+                { "itag": 140, "url": "https://a/2", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 130000, "isDrc": true },
+                { "itag": 134, "url": "https://a/3", "mimeType": "video/mp4; codecs=\"avc1.4d401e\"", "bitrate": 400000, "height": 360 },
+                { "itag": 135, "mimeType": "video/mp4; codecs=\"avc1.4d401e\"", "bitrate": 400000 }
+            ] }
+        });
+        let info = download_info(&val, "abc").expect("info");
+        assert_eq!((info["title"].as_str(), info["duration"].as_u64()), (Some("Trailer"), Some(95)));
+        let formats = info["formats"].as_array().expect("formats");
+        assert_eq!(formats.len(), 2);
+        assert_eq!((&formats[0]["ext"], &formats[0]["vcodec"]), (&json!("m4a"), &json!("none")));
+        assert_eq!((&formats[1]["ext"], &formats[1]["acodec"]), (&json!("mp4"), &json!("none")));
+        assert!(download_info(&json!({}), "abc").is_none());
+    }
+
+    /// Run with `cargo test -- --ignored live_`. It plays a public video the way restricted ones are played.
+    #[test]
+    #[ignore = "needs a connection to YouTube and an installed browser"]
+    fn live_unlocks_streams_in_the_browser() {
+        let client = fast_player_client().expect("client");
+        for round in ["first", "again"] {
+            let start = Instant::now();
+            let val = player_script::unlocked(|timestamp| {
+                client
+                    .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                    .header("User-Agent", tv_account::TV_UA)
+                    .json(&json!({
+                        "context": { "client": { "clientName": "TVHTML5", "clientVersion": account::TV_PLAYER_VERSION, "hl": "en" } },
+                        "videoId": "dQw4w9WgXcQ",
+                        "playbackContext": { "contentPlaybackContext": { "signatureTimestamp": timestamp } }
+                    }))
+                    .send()
+                    .and_then(|resp| resp.json::<Value>())
+                    .map_err(|e| e.to_string())
+            })
+            .expect("unlocked");
+            println!("{round}: unlocked after {:?}", start.elapsed());
+            let audio = parse_player_audio_stream(&val, true).expect("audio");
+            let video = parse_player_split_video_stream(&val).expect("video").video;
+            for stream in [audio, video] {
+                assert!(is_stream_playable(&stream.stream_url, tv_account::TV_UA, stream.content_length));
+            }
+            let info = download_info(&val, "dQw4w9WgXcQ").expect("info");
+            if let Some(path) = std::env::var_os("TUNEVIA_TEST_INFO") {
+                std::fs::write(path, info.to_string()).expect("saved");
+            }
+            println!("{round}: streams checked after {:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn repeats_why_the_account_may_not_play_a_video() {
+        assert!(check_account_playability(&json!({ "playabilityStatus": { "status": "OK" } })).is_ok());
+        let members = json!({ "playabilityStatus": { "status": "UNPLAYABLE", "reason": "Join this channel" } });
+        assert_eq!(check_account_playability(&members), Err("Join this channel".to_string()));
+        assert!(check_account_playability(&json!({})).is_err());
+    }
 
     #[test]
     fn only_restricted_videos_ask_for_an_account() {

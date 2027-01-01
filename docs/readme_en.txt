@@ -189,7 +189,7 @@ While a video is playing, you can open the Video Comments window to read comment
 
 A NOTE ON BUGS AND AGE-RESTRICTED VIDEOS
 ----------------------------------------
-I build Tunevia in my spare time, so if a YouTube video fails to play or skips, most of the time it is because the video is Age-Restricted or requires signing in. Sign in on the My YouTube tab, press Unlock Restricted Videos, and sign in once more in the separate Chrome, Edge, or Brave window that opens. Tunevia will then open those videos with your account. This takes longer than usual and needs Node.js or Deno on your computer. Your account also has to be allowed to watch the video, so YouTube may ask you to confirm your age on its website first. You can also export a `cookies.txt` file from your browser and select it in Settings.
+I build Tunevia in my spare time, so if a YouTube video fails to play or skips, most of the time it is because the video is Age-Restricted or requires signing in. Sign in on the My YouTube tab and Tunevia will open those videos with your account. This takes a little longer than usual, especially the first time. There's nothing extra to install, because Tunevia uses the Edge, Chrome, or Brave that's already on your computer in the background. Your account also has to be allowed to watch the video, so YouTube may ask you to confirm your age on its website first. You can also export a `cookies.txt` file from your browser and select it in Settings.
 
 
 CONTACT AND OPEN SOURCE

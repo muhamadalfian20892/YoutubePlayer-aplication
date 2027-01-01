@@ -189,7 +189,7 @@ Waktu video lagi diputar, kalian bisa buka jendela Komentar Video buat baca kome
 
 CATATAN SOAL BUG DAN VIDEO BATASAN USIA
 ---------------------------------------
-Aku bikin Tunevia di waktu luang, jadi kalau ada video YouTube yang gagal diputar atau ke-skip, sebagian besar penyebabnya karena video itu dibatasi usia (Age-Restricted) atau butuh login. Masuk lewat tab YouTube Saya, tekan Buka Video Terbatas, lalu masuk sekali lagi di jendela Chrome, Edge, atau Brave terpisah yang terbuka. Setelah itu Tunevia membuka video tersebut dengan akun kalian. Ini lebih lama dari biasanya dan butuh Node.js atau Deno di komputer kalian. Akun kalian juga harus diizinkan menonton videonya, jadi YouTube mungkin meminta kalian mengonfirmasi usia di situsnya dulu. Kalian juga bisa mengekspor file `cookies.txt` dari browser lalu memilihnya di tab Pengaturan.
+Aku bikin Tunevia di waktu luang, jadi kalau ada video YouTube yang gagal diputar atau ke-skip, sebagian besar penyebabnya karena video itu dibatasi usia (Age-Restricted) atau butuh login. Masuk lewat tab YouTube Saya, lalu Tunevia membuka video itu dengan akun kalian. Ini sedikit lebih lama dari biasanya, terutama yang pertama kali. Tidak ada yang perlu dipasang, karena Tunevia memakai Edge, Chrome, atau Brave yang sudah ada di komputer kalian di latar belakang. Akun kalian juga harus diizinkan menonton videonya, jadi YouTube mungkin meminta kalian mengonfirmasi usia di situsnya dulu. Kalian juga bisa mengekspor file `cookies.txt` dari browser lalu memilihnya di tab Pengaturan.
 
 
 KONTAK DAN OPEN SOURCE

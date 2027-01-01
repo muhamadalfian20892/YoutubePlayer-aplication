@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -640,9 +640,6 @@ fn build_ytdlp_fallback_attempts<'a>(fmt: &'a str, fallback_fmt: &'a str) -> [Yt
     ]
 }
 
-/// yt-dlp can only use an account together with a JavaScript runtime.
-const ERR_NO_JS_RUNTIME: &str = "Node.js or Deno is needed to play this video with your account. Install one of them, then restart Tunevia.";
-
 /// The address yt-dlp gets for a signed-in request. It sends the cookies only to the host in it.
 fn account_url(url: &str) -> String {
     match get_youtube_video_id(url) {
@@ -651,6 +648,8 @@ fn account_url(url: &str) -> String {
     }
 }
 
+/// Whether yt-dlp can sign in by itself. This is only the second choice, because it needs cookies and a
+/// JavaScript runtime. Tunevia's own way (`player_script.rs`) works for every user.
 fn can_use_account(url: &str) -> bool {
     (is_youtube_url(url) || url.trim().len() == 11)
         && reqwest::Url::parse(&account_url(url)).is_ok_and(|parsed| {
@@ -906,6 +905,34 @@ fn resolve_youtube_audio_fast_cached(
     })
 }
 
+/// Opens a restricted video with the signed-in account.
+fn resolve_youtube_with_account(
+    url: &str,
+    prefer_high_bitrate: bool,
+    video_mode: bool,
+    lang_key: &str,
+) -> Result<ResolvedStream, String> {
+    let video_id = get_youtube_video_id(url).ok_or("Could not extract YouTube video ID")?;
+    let (main, audio) = if video_mode {
+        let found = innertube::resolve_video_with_account(&video_id)?;
+        (found.video, found.audio)
+    } else {
+        (innertube::resolve_audio_with_account(&video_id, prefer_high_bitrate, lang_key)?, None)
+    };
+    Ok(ResolvedStream {
+        video_audio_url: audio.as_ref().map(|audio| proxied_url(&video_id, audio)),
+        stream_url: proxied_url(&video_id, &main),
+        title: main.title,
+        uploader: main.uploader,
+        duration_secs: main.duration_secs,
+        chapters: Vec::new(),
+        fetched_at: Instant::now(),
+        audio_tracks: main.audio_tracks,
+        active_audio_track_id: main.active_audio_track_id,
+        user_agent: main.user_agent,
+    })
+}
+
 /// Pure-Rust InnerTube video resolver (separate `VISIONOS` streams or muxed MP4).
 fn resolve_youtube_video_fast_cached(url: &str) -> Result<ResolvedStream, String> {
     if !is_youtube_url(url) && url.trim().len() != 11 {
@@ -994,15 +1021,21 @@ pub fn resolve_stream_notify(
             }
         }
         let use_account = can_use_account(url) && !js_runtime_base_args().is_empty();
-        if needs_account && !use_account && cookies.is_none() {
-            let reason = if account::has_browser_session() {
-                ERR_NO_JS_RUNTIME
-            } else if account::is_signed_in() {
-                account::ERR_NEEDS_BROWSER_SESSION
+        if needs_account {
+            let result = if account::is_signed_in() {
+                on_account();
+                resolve_youtube_with_account(url, prefer_high_bitrate, video_mode, &lang_key)
             } else {
-                innertube::ERR_NEEDS_ACCOUNT
+                Err(innertube::ERR_NEEDS_ACCOUNT.to_string())
             };
-            return Err(reason.to_string());
+            match result {
+                Ok(resolved) => {
+                    cache_resolved(cache_key.clone(), &resolved);
+                    return Ok(resolved);
+                }
+                Err(e) if !use_account && cookies.is_none() => return Err(e),
+                Err(_) => {}
+            }
         }
 
         let exe = ensure_or_update_yt_dlp(false)?;
@@ -1027,7 +1060,9 @@ pub fn resolve_stream_notify(
             attempts.swap(0, 1);
         }
         let resolve_with_account = |exe: &Path| {
-            on_account();
+            if !needs_account {
+                on_account();
+            }
             let login = account::yt_dlp_login()?;
             run_yt_dlp_resolve(exe, &account_url(url), fmt, None, Some(&login), None, video_mode, true, true)
         };
@@ -1270,19 +1305,69 @@ pub fn download_media_cancellable(
     }
     fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
 
-    let first = run_download(&exe, url, output_dir, video_mode, audio_format, cookies, None, cancel, &mut on_progress);
-    if first.is_ok() || cancel.load(Ordering::Relaxed) || !can_use_account(url) || js_runtime_base_args().is_empty() {
+    let first =
+        run_download(&exe, Source::Url(url), output_dir, video_mode, audio_format, cookies, None, cancel, &mut on_progress);
+    if first.is_ok() || cancel.load(Ordering::Relaxed) || !account::is_signed_in() {
         return first;
     }
     // It may be a video or playlist that only the account can open.
+    let video_id = get_youtube_video_id(url).filter(|_| is_youtube_url(url) || url.trim().len() == 11);
+    if let Some(info) = video_id.and_then(|id| innertube::account_download_info(&id).ok()) {
+        let file = DownloadInfo::write(&info)?;
+        let second = run_download(
+            &exe,
+            Source::Info(&file.0),
+            output_dir,
+            video_mode,
+            audio_format,
+            None,
+            None,
+            cancel,
+            &mut on_progress,
+        );
+        if second.is_ok() || cancel.load(Ordering::Relaxed) {
+            return second;
+        }
+    }
+    if !can_use_account(url) || js_runtime_base_args().is_empty() {
+        return first;
+    }
     let login = account::yt_dlp_login()?;
     let url = account_url(url);
-    run_download(&exe, &url, output_dir, video_mode, audio_format, None, Some(&login), cancel, &mut on_progress)
+    let source = Source::Url(&url);
+    run_download(&exe, source, output_dir, video_mode, audio_format, None, Some(&login), cancel, &mut on_progress)
+}
+
+/// What yt-dlp downloads: an address it looks up itself, or a file that describes the video already.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Url(&'a str),
+    Info(&'a Path),
+}
+
+/// A description file for yt-dlp. It is deleted when the download is over.
+struct DownloadInfo(PathBuf);
+
+impl DownloadInfo {
+    fn write(info: &Value) -> Result<Self, String> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let number = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("download-{}-{number}.json", std::process::id());
+        let file = Self(paths::get_app_data_dir().join(name));
+        fs::write(&file.0, info.to_string()).map_err(|e| e.to_string())?;
+        Ok(file)
+    }
+}
+
+impl Drop for DownloadInfo {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 fn run_download(
     exe: &Path,
-    url: &str,
+    source: Source,
     output_dir: &Path,
     video_mode: bool,
     audio_format: &str,
@@ -1296,7 +1381,7 @@ fn run_download(
     let mut cmd = Command::new(exe);
     cmd.args(build_download_format_args(video_mode, audio_format));
     cmd.args(["--encoding", "utf-8"]);
-    if is_single_video_url(url) {
+    if matches!(source, Source::Url(url) if is_single_video_url(url)) {
         cmd.arg("--no-playlist");
     }
     cmd.arg("-o").arg(template);
@@ -1310,8 +1395,11 @@ fn run_download(
     if let Some(c) = cookies {
         cmd.arg("--cookies").arg(c);
     }
-    cmd.arg(url)
-        .stdout(Stdio::piped())
+    match source {
+        Source::Url(url) => cmd.arg(url),
+        Source::Info(file) => cmd.arg("--load-info-json").arg(file),
+    };
+    cmd.stdout(Stdio::piped())
         // Nothing reads errors here, and a full pipe would stop the download.
         .stderr(Stdio::null());
     #[cfg(windows)]

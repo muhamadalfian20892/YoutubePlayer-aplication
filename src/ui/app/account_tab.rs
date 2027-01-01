@@ -167,9 +167,6 @@ impl MainUi {
         }
         let signed_in = acc.signed_in();
         set_text(acc.sign_in_btn, &t(if signed_in { "Sign Out" } else { "Sign in with Google" }));
-        // Signing in normally does not cover restricted videos. The same button then offers the rest.
-        let can_unlock = signed_in && !account::has_browser_session();
-        set_text(acc.cookies_btn, &t(if can_unlock { "Unlock Restricted Videos" } else { "Import cookies.txt..." }));
         let can_go_back = signed_in && !acc.back.borrow().is_empty();
         let has_more = signed_in && acc.next_page.borrow().is_some();
         let has_videos = signed_in && acc.entries.borrow().iter().any(|e| matches!(e, Entry::Video(_)));
@@ -180,7 +177,7 @@ impl MainUi {
             (acc.play_all_btn, has_videos),
             (acc.more_btn, has_more),
             (acc.sync_check, signed_in),
-            (acc.cookies_btn, !signed_in || can_unlock),
+            (acc.cookies_btn, !signed_in),
         ] {
             unsafe {
                 // Keyboard input goes nowhere when the focused control is disabled.
@@ -424,27 +421,24 @@ impl MainUi {
             }
             IDC_ACC_SIGN_IN if self.acc.signed_in() => self.sign_out_of_youtube(),
             IDC_ACC_SIGN_IN => self.start_google_sign_in(),
-            IDC_ACC_COOKIES if self.acc.signed_in() => {
-                self.start_sign_in(SIGN_IN_WINDOW, account::sign_in_with_browser);
-            }
             IDC_ACC_COOKIES => {
                 let filter = "Cookies Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
                 if let Some(path) = open_file_dialog(self.hwnd, &t("Select cookies.txt File"), filter) {
-                    self.start_sign_in("Signing in...", move || account::sign_in_with_file(&path));
+                    self.start_sign_in(move || account::sign_in_with_file(&path));
                 }
             }
             _ => {}
         }
     }
 
-    fn start_sign_in(&self, message: &str, sign_in: impl FnOnce() -> Result<String, String> + Send + 'static) {
+    fn start_sign_in(&self, sign_in: impl FnOnce() -> Result<String, String> + Send + 'static) {
         if self.acc.signing_in.replace(true) {
             nvda::speak(&t("The sign-in window is already open."));
             return;
         }
         tv_account::cancel_sign_in();
-        set_text(self.acc.status, &t(message));
-        nvda::speak(&t(message));
+        set_text(self.acc.status, &t("Signing in..."));
+        nvda::speak(&t("Signing in..."));
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {

@@ -3668,7 +3668,7 @@ impl MainUi {
                 }
                 UiEvent::StreamNeedsAccount { request_id } => {
                     if request_id == self.stream_request_id.get() {
-                        let msg = t("Opening this video with your account. This can take up to half a minute.");
+                        let msg = t("Opening this video with your account. The first time can take a little longer.");
                         self.set_status(&msg);
                         nvda::speak(&msg);
                     }

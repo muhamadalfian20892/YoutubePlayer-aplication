@@ -3539,3 +3539,18 @@ msgstr "Kode untuk masuk sudah kedaluwarsa. Silakan coba lagi."
 
 msgid "YouTube did not renew the sign-in. Please try again later."
 msgstr "YouTube tidak memperpanjang login. Coba lagi nanti."
+
+msgid "Opening this video with your account. The first time can take a little longer."
+msgstr "Membuka video ini dengan akunmu. Pertama kali bisa sedikit lebih lama."
+
+msgid "Microsoft Edge, Google Chrome, or Brave is needed to play this video."
+msgstr "Untuk memutar video ini dibutuhkan Microsoft Edge, Google Chrome, atau Brave."
+
+msgid "The browser that prepares this video did not start. Please try again."
+msgstr "Browser yang menyiapkan video ini gagal berjalan. Silakan coba lagi."
+
+msgid "YouTube changed its player, and Tunevia cannot open this video yet. Please try again later."
+msgstr "YouTube mengubah pemutarnya, jadi Tunevia belum bisa membuka video ini. Coba lagi nanti."
+
+msgid "YouTube did not send a playable stream for this video."
+msgstr "YouTube tidak mengirim aliran yang bisa diputar untuk video ini."
